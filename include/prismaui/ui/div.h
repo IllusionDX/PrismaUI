@@ -1,0 +1,305 @@
+#pragma once
+
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <type_traits>
+#include <utility>
+#include <vector>
+#include "prismaui/ui/element.h"
+#include "prismaui/ui/text.h"
+
+namespace pui {
+
+/// Hover/focus style patch builder used in `.hover([](StyleRef& s) { s.bg(...); })`.
+struct StyleRef {
+    bool has_bg = false;
+    Color bg_color{};
+    bool has_border = false;
+    Color border_col{};
+    bool has_opacity = false;
+    float opacity_val = 1.0f;
+
+    StyleRef& bg(Color c) { bg_color = c; has_bg = true; return *this; }
+    StyleRef& border_color(Color c) { border_col = c; has_border = true; return *this; }
+    StyleRef& opacity(float a) { opacity_val = a; has_opacity = true; return *this; }
+};
+
+/// Pixel unit helper: `rounded(px(6.f))`
+constexpr float px(float v) { return v; }
+
+/// Chainable declarative Flexbox container element:
+///   div().id("counter").role(Role::Button).tab_stop(true).cursor_pointer()
+///        .rounded(px(6)).px_5().py_3().bg(theme.accent)
+///        .hover([&](StyleRef& s) { s.bg(theme.accent_hover); })
+///        .text_color(theme.text_on_accent).child("Count: 0")
+///        .on_click([&](ClickEvent&, Window& w) { ++count; w.notify(); })
+class Div : public Element {
+public:
+    Div() = default;
+    Div(Div&&) noexcept = default;
+    Div& operator=(Div&&) noexcept = default;
+
+#define PUI_DIV_METHOD(name, params, ...) \
+    Div&  name params &  { __VA_ARGS__ return *this; } \
+    Div&& name params && { __VA_ARGS__ return std::move(*this); }
+
+    // ---- Identification, Accessibility & Interaction ----
+    PUI_DIV_METHOD(id, (uint64_t stable_id), { id_ = stable_id; })
+    PUI_DIV_METHOD(id, (std::string_view stable_name), { id_ = element_id(stable_name); })
+    PUI_DIV_METHOD(role, (Role r), { role_ = r; })
+    PUI_DIV_METHOD(aria_label, (std::string label), { aria_label_ = std::move(label); })
+    PUI_DIV_METHOD(tab_stop, (bool focusable = true), { tab_stop_ = focusable; })
+
+    PUI_DIV_METHOD(cursor, (CursorKind c), { cursor_ = c; })
+    PUI_DIV_METHOD(cursor_pointer, (), { cursor_ = CursorKind::Hand; })
+    PUI_DIV_METHOD(cursor_ew_resize, (), { cursor_ = CursorKind::ResizeEW; })
+    PUI_DIV_METHOD(cursor_ns_resize, (), { cursor_ = CursorKind::ResizeNS; })
+    PUI_DIV_METHOD(cursor_crosshair, (), { cursor_ = CursorKind::Crosshair; })
+
+    PUI_DIV_METHOD(on_mouse_down, (MouseDownHandler h), { on_mouse_down_ = std::move(h); })
+    PUI_DIV_METHOD(on_mouse_move, (MouseMoveHandler h), { on_mouse_move_ = std::move(h); })
+    PUI_DIV_METHOD(on_mouse_up, (MouseUpHandler h), { on_mouse_up_ = std::move(h); })
+    PUI_DIV_METHOD(on_mouse_wheel, (MouseWheelHandler h), { on_mouse_wheel_ = std::move(h); })
+    PUI_DIV_METHOD(on_pointer, (PointerHandler h), { on_pointer_ = std::move(h); })
+    PUI_DIV_METHOD(on_click, (ClickHandler h), { on_click_ = std::move(h); })
+    PUI_DIV_METHOD(on_key, (KeyHandler h), { on_key_ = std::move(h); })
+    PUI_DIV_METHOD(on_text_input, (TextInputHandler h), { on_text_input_ = std::move(h); })
+    PUI_DIV_METHOD(on_dismiss, (std::function<void()> h), { on_dismiss_ = std::move(h); })
+    PUI_DIV_METHOD(on_layout, (std::function<void(Rect bounds, float content_height)> h), { on_layout_ = std::move(h); })
+
+    // ---- Positioning (in-flow vs out-of-flow absolute overlays) ----
+    PUI_DIV_METHOD(absolute, (), { style_.absolute = true; })
+    PUI_DIV_METHOD(left, (float px_val), { style_.abs_left = px_val; })
+    PUI_DIV_METHOD(top, (float px_val), { style_.abs_top = px_val; })
+    PUI_DIV_METHOD(inset_0, (), {
+        style_.absolute = true;
+        style_.abs_left = 0.0f;
+        style_.abs_top = 0.0f;
+        style_.width = Length::percent(100.0f);
+        style_.height = Length::percent(100.0f);
+    })
+    PUI_DIV_METHOD(clamp_to_parent, (bool enabled = true), { style_.clamp_to_parent = enabled; })
+
+    // ---- Flexbox layout ----
+    PUI_DIV_METHOD(flex, (), {})
+    PUI_DIV_METHOD(flex_row, (), { style_.direction = FlexDirection::Row; })
+    PUI_DIV_METHOD(flex_col, (), { style_.direction = FlexDirection::Column; })
+    PUI_DIV_METHOD(flex_1, (), { style_.flex_grow = 1.0f; style_.flex_shrink = 1.0f; })
+    PUI_DIV_METHOD(flex_auto, (), { style_.flex_grow = 1.0f; style_.flex_shrink = 1.0f; })
+    PUI_DIV_METHOD(flex_grow, (float v = 1.0f), { style_.flex_grow = v; })
+    PUI_DIV_METHOD(flex_shrink, (float v = 1.0f), { style_.flex_shrink = v; })
+    PUI_DIV_METHOD(flex_none, (), { style_.flex_grow = 0.0f; style_.flex_shrink = 0.0f; })
+
+    PUI_DIV_METHOD(items_stretch, (), { style_.align_items = AlignItems::Stretch; })
+    PUI_DIV_METHOD(items_start, (), { style_.align_items = AlignItems::Start; })
+    PUI_DIV_METHOD(items_center, (), { style_.align_items = AlignItems::Center; })
+    PUI_DIV_METHOD(items_end, (), { style_.align_items = AlignItems::End; })
+
+    PUI_DIV_METHOD(justify_start, (), { style_.justify_content = JustifyContent::Start; })
+    PUI_DIV_METHOD(justify_center, (), { style_.justify_content = JustifyContent::Center; })
+    PUI_DIV_METHOD(justify_end, (), { style_.justify_content = JustifyContent::End; })
+    PUI_DIV_METHOD(justify_between, (), { style_.justify_content = JustifyContent::SpaceBetween; })
+    PUI_DIV_METHOD(justify_around, (), { style_.justify_content = JustifyContent::SpaceAround; })
+
+    // ---- Sizing ----
+    PUI_DIV_METHOD(w, (float px_val), { style_.width = Length::px(px_val); })
+    PUI_DIV_METHOD(h, (float px_val), { style_.height = Length::px(px_val); })
+    PUI_DIV_METHOD(size, (float px_val), { style_.width = Length::px(px_val); style_.height = Length::px(px_val); })
+    PUI_DIV_METHOD(w_pct, (float pct), { style_.width = Length::percent(pct); })
+    PUI_DIV_METHOD(h_pct, (float pct), { style_.height = Length::percent(pct); })
+    PUI_DIV_METHOD(w_full, (), { style_.width = Length::percent(100.0f); })
+    PUI_DIV_METHOD(h_full, (), { style_.height = Length::percent(100.0f); })
+    PUI_DIV_METHOD(size_full, (), { style_.width = Length::percent(100.0f); style_.height = Length::percent(100.0f); })
+    PUI_DIV_METHOD(min_w, (float px_val), { style_.min_width = px_val; })
+    PUI_DIV_METHOD(min_h, (float px_val), { style_.min_height = px_val; })
+    PUI_DIV_METHOD(max_w, (float px_val), { style_.max_width = px_val; })
+    PUI_DIV_METHOD(max_h, (float px_val), { style_.max_height = px_val; })
+
+    // ---- Spacing (explicit px + 4px scale shortcuts) ----
+    PUI_DIV_METHOD(gap, (float px_val), { style_.gap = px_val; })
+    PUI_DIV_METHOD(gap_1, (), { style_.gap = 4.0f; })
+    PUI_DIV_METHOD(gap_2, (), { style_.gap = 8.0f; })
+    PUI_DIV_METHOD(gap_3, (), { style_.gap = 12.0f; })
+    PUI_DIV_METHOD(gap_4, (), { style_.gap = 16.0f; })
+
+    PUI_DIV_METHOD(p, (float px_val), { style_.padding = Edges::all(px_val); })
+    PUI_DIV_METHOD(p_1, (), { style_.padding = Edges::all(4.0f); })
+    PUI_DIV_METHOD(p_2, (), { style_.padding = Edges::all(8.0f); })
+    PUI_DIV_METHOD(p_3, (), { style_.padding = Edges::all(12.0f); })
+    PUI_DIV_METHOD(p_4, (), { style_.padding = Edges::all(16.0f); })
+    PUI_DIV_METHOD(px, (float h_px), { style_.padding.left = h_px; style_.padding.right = h_px; })
+    PUI_DIV_METHOD(py, (float v_px), { style_.padding.top = v_px; style_.padding.bottom = v_px; })
+    PUI_DIV_METHOD(px_2, (), { style_.padding.left = 8.0f; style_.padding.right = 8.0f; })
+    PUI_DIV_METHOD(px_3, (), { style_.padding.left = 12.0f; style_.padding.right = 12.0f; })
+    PUI_DIV_METHOD(px_4, (), { style_.padding.left = 16.0f; style_.padding.right = 16.0f; })
+    PUI_DIV_METHOD(px_5, (), { style_.padding.left = 20.0f; style_.padding.right = 20.0f; })
+    PUI_DIV_METHOD(py_1, (), { style_.padding.top = 4.0f; style_.padding.bottom = 4.0f; })
+    PUI_DIV_METHOD(py_2, (), { style_.padding.top = 8.0f; style_.padding.bottom = 8.0f; })
+    PUI_DIV_METHOD(py_3, (), { style_.padding.top = 12.0f; style_.padding.bottom = 12.0f; })
+    PUI_DIV_METHOD(pt, (float px_val), { style_.padding.top = px_val; })
+    PUI_DIV_METHOD(pr, (float px_val), { style_.padding.right = px_val; })
+    PUI_DIV_METHOD(pb, (float px_val), { style_.padding.bottom = px_val; })
+    PUI_DIV_METHOD(pl, (float px_val), { style_.padding.left = px_val; })
+
+    PUI_DIV_METHOD(m, (float px_val), { style_.margin = Edges::all(px_val); })
+    PUI_DIV_METHOD(mx, (float h_px), { style_.margin.left = h_px; style_.margin.right = h_px; })
+    PUI_DIV_METHOD(my, (float v_px), { style_.margin.top = v_px; style_.margin.bottom = v_px; })
+    PUI_DIV_METHOD(mt, (float px_val), { style_.margin.top = px_val; })
+    PUI_DIV_METHOD(mr, (float px_val), { style_.margin.right = px_val; })
+    PUI_DIV_METHOD(mb, (float px_val), { style_.margin.bottom = px_val; })
+    PUI_DIV_METHOD(ml, (float px_val), { style_.margin.left = px_val; })
+
+    // ---- Backgrounds, gradients, text inheritance & hover closures ----
+    PUI_DIV_METHOD(bg, (Color c), { bg_ = c; gradient_ = GradientDirection::None; })
+    PUI_DIV_METHOD(bg_gradient_v, (Color top, Color bottom), {
+        bg_ = top; bg_end_ = bottom; gradient_ = GradientDirection::Vertical;
+    })
+    PUI_DIV_METHOD(bg_gradient_h, (Color left, Color right), {
+        bg_ = left; bg_end_ = right; gradient_ = GradientDirection::Horizontal;
+    })
+    PUI_DIV_METHOD(hover_bg, (Color c), { hover_style_.bg(c); })
+    PUI_DIV_METHOD(hover_border, (Color c), { hover_style_.border_color(c); })
+    PUI_DIV_METHOD(hover, (const std::function<void(StyleRef&)>& fn), { if (fn) fn(hover_style_); })
+
+    PUI_DIV_METHOD(text_color, (Color c), { text_color_ = c; has_text_color_ = true; })
+    PUI_DIV_METHOD(text_size, (float px_val), { text_size_ = px_val; })
+    PUI_DIV_METHOD(font_bold, (bool b = true), { text_bold_ = b; })
+
+    // ---- Borders & independent corner radii ----
+    PUI_DIV_METHOD(border, (float width, Color c), { border_width_ = width; border_color_ = c; })
+    PUI_DIV_METHOD(border_1, (Color c), { border_width_ = 1.0f; border_color_ = c; })
+    PUI_DIV_METHOD(border_2, (Color c), { border_width_ = 2.0f; border_color_ = c; })
+
+    PUI_DIV_METHOD(rounded, (float radius), { corners_ = Corners::all(radius); })
+    PUI_DIV_METHOD(rounded_none, (), { corners_ = Corners::all(0.0f); })
+    PUI_DIV_METHOD(rounded_sm, (), { corners_ = Corners::all(3.0f); })
+    PUI_DIV_METHOD(rounded_md, (), { corners_ = Corners::all(6.0f); })
+    PUI_DIV_METHOD(rounded_lg, (), { corners_ = Corners::all(8.0f); })
+    PUI_DIV_METHOD(rounded_xl, (), { corners_ = Corners::all(12.0f); })
+    PUI_DIV_METHOD(rounded_full, (), { corners_ = Corners::all(9999.0f); })
+    PUI_DIV_METHOD(rounded_t, (float r), { corners_.tl = r; corners_.tr = r; })
+    PUI_DIV_METHOD(rounded_b, (float r), { corners_.bl = r; corners_.br = r; })
+    PUI_DIV_METHOD(rounded_l, (float r), { corners_.tl = r; corners_.bl = r; })
+    PUI_DIV_METHOD(rounded_r, (float r), { corners_.tr = r; corners_.br = r; })
+    PUI_DIV_METHOD(rounded_corners, (float tl, float tr, float br, float bl), { corners_ = {tl, tr, br, bl}; })
+
+    // ---- Analytical SDF drop shadows ----
+    PUI_DIV_METHOD(shadow, (ShadowSpec s), { shadow_ = s; })
+    PUI_DIV_METHOD(shadow_sm, (), { shadow_ = {{0.0f, 1.0f}, 3.0f, 0.0f, {0, 0, 0, 0.35f}}; })
+    PUI_DIV_METHOD(shadow_md, (), { shadow_ = {{0.0f, 4.0f}, 10.0f, -1.0f, {0, 0, 0, 0.42f}}; })
+    PUI_DIV_METHOD(shadow_lg, (), { shadow_ = {{0.0f, 8.0f}, 20.0f, -2.0f, {0, 0, 0, 0.48f}}; })
+    PUI_DIV_METHOD(shadow_xl, (), { shadow_ = {{0.0f, 14.0f}, 32.0f, -4.0f, {0, 0, 0, 0.55f}}; })
+
+    // ---- Opacity, clipping, low-level scroll offset, pixel-snapping & damping transitions ----
+    PUI_DIV_METHOD(opacity, (float a), { opacity_ = a; })
+    PUI_DIV_METHOD(clip, (), { clip_children_ = true; })
+    PUI_DIV_METHOD(overflow_hidden, (), { clip_children_ = true; })
+    PUI_DIV_METHOD(overflow_y_scroll, (), { style_.overflow_y_scroll = true; clip_children_ = true; })
+    PUI_DIV_METHOD(scroll_offset, (Vec2 off), { scroll_offset_ = off; })
+    PUI_DIV_METHOD(scroll_y, (float y), { scroll_offset_.y = y; })
+    PUI_DIV_METHOD(snap_pixels, (bool enabled = true), { snap_to_pixel_ = enabled; })
+    PUI_DIV_METHOD(transition, (float speed = 18.0f), { transition_speed_ = speed; })
+    PUI_DIV_METHOD(transition_fast, (), { transition_speed_ = 28.0f; })
+    PUI_DIV_METHOD(transition_slow, (), { transition_speed_ = 10.0f; })
+
+#undef PUI_DIV_METHOD
+
+    // ---- Children (accepts Element subclasses, ElementPtr, or string shorthand) ----
+    template <typename TElement,
+              std::enable_if_t<std::is_base_of_v<Element, std::decay_t<TElement>>, int> = 0>
+    Div& child(TElement&& elem) & {
+        children_.push_back(std::make_unique<std::decay_t<TElement>>(std::forward<TElement>(elem)));
+        return *this;
+    }
+
+    template <typename TElement,
+              std::enable_if_t<std::is_base_of_v<Element, std::decay_t<TElement>>, int> = 0>
+    Div&& child(TElement&& elem) && {
+        children_.push_back(std::make_unique<std::decay_t<TElement>>(std::forward<TElement>(elem)));
+        return std::move(*this);
+    }
+
+    Div& child(ElementPtr elem) & {
+        if (elem) children_.push_back(std::move(elem));
+        return *this;
+    }
+
+    Div&& child(ElementPtr elem) && {
+        if (elem) children_.push_back(std::move(elem));
+        return std::move(*this);
+    }
+
+    Div& child(std::string_view label) & {
+        auto t = text(std::string(label)).size(text_size_).bold(text_bold_);
+        if (has_text_color_) t.color(text_color_);
+        children_.push_back(std::move(t).into_any());
+        return *this;
+    }
+
+    Div&& child(std::string_view label) && {
+        child(label);
+        return std::move(*this);
+    }
+
+    ElementPtr into_any() && {
+        return std::make_unique<Div>(std::move(*this));
+    }
+
+    // ---- Element lifecycle ----
+    LayoutNodeId request_layout(LayoutNodeId parent, LayoutContext& cx) override;
+    void prepaint(Rect bounds, Window& window, PrepaintContext& cx) override;
+    void paint(Rect bounds, Scene& scene, PaintContext& cx) override;
+
+private:
+    uint64_t id_ = 0;
+    Role role_ = Role::None;
+    std::string aria_label_;
+    bool tab_stop_ = false;
+
+    FlexStyle style_{};
+    Color bg_ = Color::transparent();
+    Color bg_end_ = Color::transparent();
+    GradientDirection gradient_ = GradientDirection::None;
+    StyleRef hover_style_{};
+    bool is_hovered_ = false;
+    bool is_focused_ = false;
+
+    Color text_color_ = rgb(0xEDEDEF);
+    bool has_text_color_ = false;
+    float text_size_ = 13.0f;
+    bool text_bold_ = false;
+
+    Color border_color_ = Color::transparent();
+    float border_width_ = 0.0f;
+    Corners corners_{};
+    ShadowSpec shadow_{};
+    float opacity_ = 1.0f;
+    float transition_speed_ = 0.0f;
+    bool clip_children_ = false;
+    Vec2 scroll_offset_{};
+    bool snap_to_pixel_ = true;
+    CursorKind cursor_ = CursorKind::Default;
+
+    MouseDownHandler on_mouse_down_;
+    MouseMoveHandler on_mouse_move_;
+    MouseUpHandler on_mouse_up_;
+    MouseWheelHandler on_mouse_wheel_;
+    PointerHandler on_pointer_;
+    ClickHandler on_click_;
+    KeyHandler on_key_;
+    TextInputHandler on_text_input_;
+    std::function<void()> on_dismiss_;
+    std::function<void(Rect, float)> on_layout_;
+
+    LayoutNodeId layout_id_ = kInvalidLayoutNode;
+    std::vector<LayoutNodeId> child_layout_ids_;
+    std::vector<ElementPtr> children_;
+};
+
+/// Constructor helper: `div().flex()...`
+inline Div div() { return Div{}; }
+
+} // namespace pui

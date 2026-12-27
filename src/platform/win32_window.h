@@ -1,0 +1,76 @@
+#pragma once
+
+#ifdef _WIN32
+
+#include <windows.h>
+#include <memory>
+#include <string>
+#include <string_view>
+#include "prismaui/platform/platform_window.h"
+
+namespace pui {
+
+class Win32Window final : public PlatformWindow {
+public:
+    Win32Window();
+    ~Win32Window() override;
+
+    bool create_toplevel(const std::string& title, int dip_w, int dip_h,
+                         PlatformWindowCallbacks cbs) override;
+    bool create_embedded(void* native_parent, int dip_w, int dip_h,
+                         PlatformWindowCallbacks cbs) override;
+    void set_bounds(int dip_w, int dip_h) override;
+    void show() override;
+    void close() override;
+    void set_cursor(CursorKind kind) override;
+    void set_capture(bool capture) override;
+    void set_wintab_enabled(bool enabled) override;
+    void invalidate() override;
+    void set_animation_timer(bool active) override;
+
+    void* native_handle() const override { return hwnd_; }
+    int phys_width() const override { return phys_w_; }
+    int phys_height() const override { return phys_h_; }
+    float dpi_scale() const override { return dpi_scale_; }
+    bool is_open() const override { return open_; }
+    bool is_embedded() const override { return is_child_; }
+
+    WindowAppearance appearance() const override;
+    std::string clipboard_text() const override;
+    void set_clipboard_text(std::string_view text) const override;
+
+    std::optional<std::string> open_file_dialog(const FileDialogOptions& opts) const override;
+    std::optional<std::string> save_file_dialog(const FileDialogOptions& opts) const override;
+    void wake_event_loop() const override;
+
+    void pump_events() override;
+    void wait_events() override;
+
+private:
+    struct WinTabState;
+    static LRESULT CALLBACK static_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
+    LRESULT handle_msg(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
+    bool handle_wm_pointer(HWND hwnd, UINT msg, WPARAM wParam);
+    bool handle_wintab_packet(HWND hwnd, WPARAM wParam, LPARAM lParam);
+    void apply_cursor();
+
+    HWND hwnd_ = nullptr;
+    int phys_w_ = 1280;
+    int phys_h_ = 760;
+    float dpi_scale_ = 1.0f;
+    bool open_ = false;
+    bool is_child_ = false;
+    bool timer_active_ = false;
+    bool wintab_enabled_ = false;
+    bool wintab_in_proximity_ = false;
+    std::unique_ptr<WinTabState> wintab_;
+    CursorKind cursor_ = CursorKind::Default;
+    uint16_t pending_high_surrogate_ = 0;
+    Vec2 last_mouse_{};
+    bool has_last_mouse_ = false;
+    PlatformWindowCallbacks cbs_{};
+};
+
+} // namespace pui
+
+#endif // _WIN32

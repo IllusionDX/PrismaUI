@@ -1,0 +1,107 @@
+#pragma once
+
+#if defined(__linux__) && defined(PRISMAUI_HAS_X11)
+
+#include <X11/Xlib.h>
+#include <cstdint>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include "prismaui/platform/platform_window.h"
+
+namespace pui {
+
+/// Linux X11 implementation of `PlatformWindow` (standalone top-level + embedded VST3 child Window).
+/// Zero singletons / zero global state: owns its X11 Display connection and wakeup pipe per instance.
+class X11Window final : public PlatformWindow {
+public:
+    X11Window() = default;
+    ~X11Window() override;
+
+    bool create_toplevel(const std::string& title, int dip_w, int dip_h,
+                         PlatformWindowCallbacks cbs) override;
+    bool create_embedded(void* native_parent, int dip_w, int dip_h,
+                         PlatformWindowCallbacks cbs) override;
+    void set_bounds(int dip_w, int dip_h) override;
+    void show() override;
+    void close() override;
+    void set_cursor(CursorKind kind) override;
+    void set_capture(bool capture) override;
+    void invalidate() override;
+    void set_animation_timer(bool active) override;
+
+    void* native_handle() const override { return reinterpret_cast<void*>(static_cast<uintptr_t>(window_)); }
+    Display* x11_display() const { return display_; }
+    ::Window x11_window() const { return window_; }
+
+    int phys_width() const override { return phys_w_; }
+    int phys_height() const override { return phys_h_; }
+    float dpi_scale() const override { return dpi_scale_; }
+    bool is_open() const override { return open_; }
+    bool is_embedded() const override { return is_child_; }
+
+    WindowAppearance appearance() const override;
+    std::string clipboard_text() const override;
+    void set_clipboard_text(std::string_view text) const override;
+    std::optional<std::string> open_file_dialog(const FileDialogOptions& opts) const override;
+    std::optional<std::string> save_file_dialog(const FileDialogOptions& opts) const override;
+
+    void wake_event_loop() const override;
+    void pump_events() override;
+    void wait_events() override;
+
+private:
+    bool init_common(int dip_w, int dip_h, ::Window parent, bool embedded,
+                     const std::string& title, PlatformWindowCallbacks cbs);
+    void detect_dpi();
+    void init_xinput2();
+    void scan_xi2_devices();
+    void handle_xi2_event(const void* cookie_data, int evtype);
+    void handle_event(XEvent& ev);
+
+    struct XiDeviceInfo {
+        PointerType type = PointerType::Mouse;
+        int pressure_axis = -1;
+        double pressure_min = 0.0;
+        double pressure_max = 1.0;
+        int tilt_x_axis = -1;
+        double tilt_x_min = -60.0;
+        double tilt_x_max = 60.0;
+        int tilt_y_axis = -1;
+        double tilt_y_min = -60.0;
+        double tilt_y_max = 60.0;
+        int twist_axis = -1;
+        double twist_min = 0.0;
+        double twist_max = 360.0;
+    };
+
+    Display* display_ = nullptr;
+    ::Window window_ = 0;
+    int xi_opcode_ = -1;
+    bool xi2_active_ = false;
+    std::unordered_map<int, XiDeviceInfo> xi_devices_;
+    Atom wm_delete_ = 0;
+    Atom atom_clipboard_ = 0;
+    Atom atom_utf8_ = 0;
+    Atom atom_targets_ = 0;
+    Atom atom_xdnd_aware_ = 0;
+
+    int wake_pipe_[2] = {-1, -1};
+    int phys_w_ = 1280;
+    int phys_h_ = 760;
+    float dpi_scale_ = 1.0f;
+    bool open_ = false;
+    bool is_child_ = false;
+    bool captured_ = false;
+    bool anim_timer_ = false;
+    CursorKind cursor_ = CursorKind::Default;
+    ::Cursor active_xcursor_ = 0;
+    Vec2 last_mouse_{};
+    bool has_last_mouse_ = false;
+    mutable std::string owned_clipboard_;
+    PlatformWindowCallbacks cbs_{};
+};
+
+} // namespace pui
+
+#endif // __linux__ && PRISMAUI_HAS_X11

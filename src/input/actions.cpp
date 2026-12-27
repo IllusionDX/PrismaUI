@@ -1,0 +1,101 @@
+#include "prismaui/input/actions.h"
+
+#include <cctype>
+
+namespace pui {
+
+namespace {
+
+std::string to_lower_ascii(std::string_view sv) {
+    std::string s;
+    s.reserve(sv.size());
+    for (char c : sv) s.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+    return s;
+}
+
+} // namespace
+
+KeyChord KeyChord::parse(std::string_view spec) {
+    KeyChord out{};
+    size_t start = 0;
+    while (start <= spec.size()) {
+        size_t dash = spec.find('-', start);
+        std::string_view part = (dash == std::string_view::npos)
+                                    ? spec.substr(start)
+                                    : spec.substr(start, dash - start);
+        std::string low = to_lower_ascii(part);
+
+        if (low == "ctrl" || low == "control" || low == "secondary" || low == "cmd") {
+            out.mods.ctrl = true;
+        } else if (low == "shift") {
+            out.mods.shift = true;
+        } else if (low == "alt" || low == "option") {
+            out.mods.alt = true;
+        } else if (low == "escape" || low == "esc") {
+            out.key_code = key::Escape;
+        } else if (low == "enter" || low == "return") {
+            out.key_code = key::Enter;
+        } else if (low == "tab") {
+            out.key_code = key::Tab;
+        } else if (low == "space") {
+            out.key_code = key::Space;
+        } else if (low == "backspace") {
+            out.key_code = key::Backspace;
+        } else if (low == "delete" || low == "del") {
+            out.key_code = key::Delete;
+        } else if (low == "left") {
+            out.key_code = key::Left;
+        } else if (low == "up") {
+            out.key_code = key::Up;
+        } else if (low == "right") {
+            out.key_code = key::Right;
+        } else if (low == "down") {
+            out.key_code = key::Down;
+        } else if (low.size() == 1) {
+            out.key_code = static_cast<uint32_t>(std::toupper(static_cast<unsigned char>(low[0])));
+        } else if (low.size() >= 2 && low[0] == 'f') {
+            int fnum = std::atoi(low.c_str() + 1);
+            if (fnum >= 1 && fnum <= 12) {
+                out.key_code = 0x70u + static_cast<uint32_t>(fnum - 1); // VK_F1..VK_F12
+            }
+        }
+
+        if (dash == std::string_view::npos) break;
+        start = dash + 1;
+    }
+    return out;
+}
+
+void ActionRegistry::bind_key(KeyBinding binding) {
+    bindings_.push_back(std::move(binding));
+}
+
+void ActionRegistry::on_action(std::string action_name, ActionHandler handler) {
+    handlers_[std::move(action_name)] = std::move(handler);
+}
+
+bool ActionRegistry::dispatch_action(std::string_view action_name, Window& window) const {
+    auto it = handlers_.find(std::string(action_name));
+    if (it == handlers_.end() || !it->second) return false;
+    it->second(window);
+    return true;
+}
+
+bool ActionRegistry::handle_key(const KeyEvent& ev, Window& window, std::string_view active_context) const {
+    if (!ev.pressed) return false;
+    KeyChord pressed{ev.key_code, ev.mods};
+
+    // Match most-recently-registered bindings first
+    for (int i = static_cast<int>(bindings_.size()) - 1; i >= 0; --i) {
+        const auto& b = bindings_[i];
+        if (!b.context.empty() && b.context != active_context) continue;
+        if (b.chord == pressed) {
+            if (dispatch_action(b.action, window)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+} // namespace pui

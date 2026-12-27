@@ -1,0 +1,154 @@
+#include "prismaui/ui/div.h"
+#include "prismaui/ui/app.h"
+
+namespace pui {
+
+LayoutNodeId Div::request_layout(LayoutNodeId parent, LayoutContext& cx) {
+    layout_id_ = cx.tree.add_node(style_, parent);
+    child_layout_ids_.clear();
+    child_layout_ids_.reserve(children_.size());
+    for (auto& ch : children_) {
+        child_layout_ids_.push_back(ch->request_layout(layout_id_, cx));
+    }
+    return layout_id_;
+}
+
+void Div::prepaint(Rect bounds, Window& window, PrepaintContext& cx) {
+    if (on_layout_) {
+        on_layout_(bounds, cx.tree.content_height(layout_id_));
+    }
+
+    // Intersect with ancestor clip rect so scrolled-out / clipped elements never steal hits or hovers
+    Rect visible = cx.clip_rect.empty() ? bounds : bounds.intersect(cx.clip_rect);
+    is_hovered_ = !visible.empty() && visible.contains(cx.mouse_pos);
+    is_focused_ = (id_ != 0 && id_ == cx.focused_id && cx.focus_visible);
+
+    const bool interactive = (id_ != 0) || (cursor_ != CursorKind::Default) ||
+                             tab_stop_ || (role_ != Role::None) ||
+                             static_cast<bool>(on_click_) ||
+                             static_cast<bool>(on_key_) ||
+                             static_cast<bool>(on_text_input_) ||
+                             static_cast<bool>(on_dismiss_) ||
+                             static_cast<bool>(on_mouse_down_) ||
+                             static_cast<bool>(on_mouse_move_) ||
+                             static_cast<bool>(on_mouse_up_) ||
+                             static_cast<bool>(on_mouse_wheel_) ||
+                             static_cast<bool>(on_pointer_);
+    if (interactive && !visible.empty()) {
+        Hitbox hb{};
+        hb.id = id_;
+        hb.bounds = visible;
+        hb.cursor = cursor_;
+        hb.role = role_;
+        hb.aria_label = aria_label_;
+        hb.tab_stop = tab_stop_;
+        hb.on_mouse_down = on_mouse_down_;
+        hb.on_mouse_move = on_mouse_move_;
+        hb.on_mouse_up = on_mouse_up_;
+        hb.on_mouse_wheel = on_mouse_wheel_;
+        hb.on_pointer = on_pointer_;
+        hb.on_click = on_click_;
+        hb.on_key = on_key_;
+        hb.on_text_input = on_text_input_;
+        hb.on_dismiss = on_dismiss_;
+        cx.hitboxes.insert(std::move(hb));
+    }
+
+    // Propagate nested clip rect and accumulated scroll offset to all descendants
+    PrepaintContext child_cx = cx;
+    if (clip_children_) {
+        child_cx.clip_rect = visible;
+    }
+    child_cx.offset = cx.offset - scroll_offset_;
+
+    if (!clip_children_ || !visible.empty()) {
+        for (size_t i = 0; i < children_.size(); ++i) {
+            Rect cb = cx.tree.bounds(child_layout_ids_[i]);
+            cb.x += child_cx.offset.x;
+            cb.y += child_cx.offset.y;
+            children_[i]->prepaint(cb, window, child_cx);
+        }
+    }
+}
+
+void Div::paint(Rect bounds, Scene& scene, PaintContext& cx) {
+    Color target_bg = (hover_style_.has_bg && is_hovered_) ? hover_style_.bg_color : bg_;
+    Color target_bg_end = (gradient_ != GradientDirection::None)
+                              ? ((hover_style_.has_bg && is_hovered_) ? hover_style_.bg_color : bg_end_)
+                              : target_bg;
+    Color target_border = (hover_style_.has_border && is_hovered_) ? hover_style_.border_col : border_color_;
+    float target_opacity = (hover_style_.has_opacity && is_hovered_) ? hover_style_.opacity_val : opacity_;
+    float effective_bw = border_width_;
+
+    if (is_focused_ && tab_stop_) {
+        target_border = rgb(0x6BA4FF);
+        effective_bw = std::max(effective_bw, 2.0f);
+    }
+
+    if (transition_speed_ > 0.0f && id_ != 0 && cx.transitions) {
+        const uint64_t kBgKey = id_ * 0x9E3779B97F4A7C15ull ^ 1ull;
+        const uint64_t kEndKey = id_ * 0x9E3779B97F4A7C15ull ^ 2ull;
+        const uint64_t kBorderKey = id_ * 0x9E3779B97F4A7C15ull ^ 3ull;
+        target_bg = cx.transitions->damp_color(kBgKey, target_bg, transition_speed_, cx.dt);
+        if (gradient_ != GradientDirection::None) {
+            target_bg_end = cx.transitions->damp_color(kEndKey, target_bg_end, transition_speed_, cx.dt);
+        } else {
+            target_bg_end = target_bg;
+        }
+        if (effective_bw > 0.0f) {
+            target_border = cx.transitions->damp_color(kBorderKey, target_border, transition_speed_, cx.dt);
+        }
+    }
+
+    target_bg = target_bg.mul_alpha(target_opacity);
+    target_bg_end = target_bg_end.mul_alpha(target_opacity);
+    target_border = target_border.mul_alpha(target_opacity);
+
+    if (shadow_.is_visible()) {
+        ShadowPrimitive sp{};
+        sp.bounds = bounds;
+        sp.corner_radii = corners_;
+        sp.shadow = shadow_;
+        sp.shadow.color = sp.shadow.color.mul_alpha(target_opacity);
+        scene.paint_shadow(sp);
+    }
+
+    if (!target_bg.is_transparent() || !target_bg_end.is_transparent() ||
+        (effective_bw > 0.0f && !target_border.is_transparent())) {
+        QuadPrimitive q{};
+        q.bounds = bounds;
+        q.background = target_bg;
+        q.background_end = target_bg_end;
+        q.gradient = gradient_;
+        q.border_color = target_border;
+        q.border_width = effective_bw;
+        q.corner_radii = corners_;
+        q.snap_to_pixel = snap_to_pixel_;
+        scene.paint_quad(q);
+    }
+
+    if (clip_children_) {
+        scene.push_clip(bounds, corners_);
+    }
+
+    PaintContext child_cx = cx;
+    child_cx.offset = cx.offset - scroll_offset_;
+
+    for (size_t i = 0; i < children_.size(); ++i) {
+        Rect cb = cx.tree.bounds(child_layout_ids_[i]);
+        cb.x += child_cx.offset.x;
+        cb.y += child_cx.offset.y;
+        // Cull children completely outside clipped viewport
+        if (clip_children_ && (cb.bottom() < bounds.y || cb.y > bounds.bottom() ||
+                               cb.right() < bounds.x || cb.x > bounds.right())) {
+            continue;
+        }
+        children_[i]->paint(cb, scene, child_cx);
+    }
+
+    if (clip_children_) {
+        scene.pop_clip();
+    }
+}
+
+} // namespace pui
