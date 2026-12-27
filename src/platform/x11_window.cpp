@@ -1,0 +1,702 @@
+#if defined(__linux__) && defined(PRISMAUI_HAS_X11)
+
+#include "x11_window.h"
+
+#include <X11/Xatom.h>
+#include <X11/Xresource.h>
+#include <X11/Xutil.h>
+#include <X11/cursorfont.h>
+#include <X11/keysym.h>
+#ifdef PRISMAUI_HAS_XI2
+#include <X11/extensions/XInput2.h>
+#endif
+#include <fcntl.h>
+#include <poll.h>
+#include <unistd.h>
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include "prismaui/input/actions.h"
+
+namespace pui {
+
+namespace {
+
+Modifiers x11_mods(unsigned int state) {
+    Modifiers m{};
+    m.shift = (state & ShiftMask) != 0;
+    m.ctrl  = (state & ControlMask) != 0;
+    m.alt   = (state & Mod1Mask) != 0;
+    return m;
+}
+
+uint32_t keysym_to_key_code(KeySym ks) {
+    switch (ks) {
+        case XK_Escape:    return key::Escape;
+        case XK_Return:    return key::Enter;
+        case XK_Tab:
+        case XK_ISO_Left_Tab: return key::Tab;
+        case XK_space:     return key::Space;
+        case XK_BackSpace: return key::Backspace;
+        case XK_Delete:    return key::Delete;
+        case XK_Home:      return key::Home;
+        case XK_End:       return key::End;
+        case XK_Left:      return key::Left;
+        case XK_Up:        return key::Up;
+        case XK_Right:     return key::Right;
+        case XK_Down:      return key::Down;
+        default: break;
+    }
+    if (ks >= XK_a && ks <= XK_z) return static_cast<uint32_t>('A' + (ks - XK_a));
+    if (ks >= XK_A && ks <= XK_Z) return static_cast<uint32_t>(ks);
+    if (ks >= XK_0 && ks <= XK_9) return static_cast<uint32_t>(ks);
+    if (ks >= XK_F1 && ks <= XK_F12) return 0x70u + static_cast<uint32_t>(ks - XK_F1);
+    return 0;
+}
+
+std::optional<std::string> run_zenity_dialog(bool save, const FileDialogOptions& opts) {
+    std::string cmd = save ? "zenity --file-selection --save --confirm-overwrite"
+                           : "zenity --file-selection";
+    if (!opts.title.empty()) {
+        cmd += " --title=\"" + opts.title + "\"";
+    }
+    if (!opts.default_name.empty()) {
+        cmd += " --filename=\"" + opts.default_name + "\"";
+    }
+    FILE* p = popen(cmd.c_str(), "r");
+    if (!p) return std::nullopt;
+    char buf[4096]{};
+    std::string out;
+    while (std::fgets(buf, sizeof(buf), p)) out += buf;
+    int rc = pclose(p);
+    if (rc != 0) return std::nullopt;
+    while (!out.empty() && (out.back() == '\n' || out.back() == '\r')) out.pop_back();
+    return out.empty() ? std::nullopt : std::optional<std::string>(std::move(out));
+}
+
+} // namespace
+
+X11Window::~X11Window() {
+    if (display_) {
+        if (active_xcursor_) XFreeCursor(display_, active_xcursor_);
+        if (window_) XDestroyWindow(display_, window_);
+        XCloseDisplay(display_);
+        display_ = nullptr;
+    }
+    if (wake_pipe_[0] >= 0) ::close(wake_pipe_[0]);
+    if (wake_pipe_[1] >= 0) ::close(wake_pipe_[1]);
+}
+
+void X11Window::detect_dpi() {
+    dpi_scale_ = 1.0f;
+    if (const char* scale_env = std::getenv("GDK_SCALE")) {
+        float s = std::strtof(scale_env, nullptr);
+        if (s >= 1.0f && s <= 4.0f) { dpi_scale_ = s; return; }
+    }
+    if (display_) {
+        if (char* rms = XResourceManagerString(display_)) {
+            XrmInitialize();
+            if (XrmDatabase db = XrmGetStringDatabase(rms)) {
+                XrmValue val{};
+                char* type = nullptr;
+                if (XrmGetResource(db, "Xft.dpi", "Xft.Dpi", &type, &val) && val.addr) {
+                    float dpi = std::strtof(val.addr, nullptr);
+                    if (dpi >= 96.0f && dpi <= 480.0f) {
+                        dpi_scale_ = dpi / 96.0f;
+                    }
+                }
+                XrmDestroyDatabase(db);
+            }
+        }
+    }
+}
+
+bool X11Window::init_common(int dip_w, int dip_h, ::Window parent, bool embedded,
+                            const std::string& title, PlatformWindowCallbacks cbs) {
+    cbs_ = std::move(cbs);
+    is_child_ = embedded;
+
+    if (pipe(wake_pipe_) == 0) {
+        fcntl(wake_pipe_[0], F_SETFL, O_NONBLOCK);
+        fcntl(wake_pipe_[1], F_SETFL, O_NONBLOCK);
+    }
+
+    display_ = XOpenDisplay(nullptr);
+    if (!display_) return false;
+    detect_dpi();
+
+    int screen = DefaultScreen(display_);
+    ::Window root = embedded ? parent : RootWindow(display_, screen);
+    phys_w_ = std::max(1, static_cast<int>(std::lround(dip_w * dpi_scale_)));
+    phys_h_ = std::max(1, static_cast<int>(std::lround(dip_h * dpi_scale_)));
+
+    XSetWindowAttributes swa{};
+    swa.event_mask = ExposureMask | StructureNotifyMask | KeyPressMask | KeyReleaseMask |
+                     ButtonPressMask | ButtonReleaseMask | PointerMotionMask | FocusChangeMask;
+    swa.background_pixmap = None; // Zero background erase flicker
+
+    window_ = XCreateWindow(
+        display_, root, 0, 0,
+        static_cast<unsigned int>(phys_w_), static_cast<unsigned int>(phys_h_),
+        0, CopyFromParent, InputOutput, CopyFromParent,
+        CWEventMask | CWBackPixmap, &swa);
+    if (!window_) return false;
+
+    wm_delete_      = XInternAtom(display_, "WM_DELETE_WINDOW", False);
+    atom_clipboard_ = XInternAtom(display_, "CLIPBOARD", False);
+    atom_utf8_      = XInternAtom(display_, "UTF8_STRING", False);
+    atom_targets_   = XInternAtom(display_, "TARGETS", False);
+    atom_xdnd_aware_= XInternAtom(display_, "XdndAware", False);
+
+    if (!embedded) {
+        XSetWMProtocols(display_, window_, &wm_delete_, 1);
+        XStoreName(display_, window_, title.c_str());
+        Atom net_wm_name = XInternAtom(display_, "_NET_WM_NAME", False);
+        XChangeProperty(display_, window_, net_wm_name, atom_utf8_, 8, PropModeReplace,
+                        reinterpret_cast<const unsigned char*>(title.c_str()),
+                        static_cast<int>(title.size()));
+    }
+
+    // Advertise XDND v5 support for file drag-and-drop
+    unsigned long xdnd_ver = 5;
+    XChangeProperty(display_, window_, atom_xdnd_aware_, XA_ATOM, 32, PropModeReplace,
+                    reinterpret_cast<const unsigned char*>(&xdnd_ver), 1);
+
+    init_xinput2();
+
+    open_ = true;
+    return true;
+}
+
+bool X11Window::create_toplevel(const std::string& title, int dip_w, int dip_h, PlatformWindowCallbacks cbs) {
+    return init_common(dip_w, dip_h, 0, false, title, std::move(cbs));
+}
+
+bool X11Window::create_embedded(void* native_parent, int dip_w, int dip_h, PlatformWindowCallbacks cbs) {
+    ::Window parent = static_cast<::Window>(reinterpret_cast<uintptr_t>(native_parent));
+    if (!parent) return false;
+    bool ok = init_common(dip_w, dip_h, parent, true, "", std::move(cbs));
+    if (ok) show();
+    return ok;
+}
+
+void X11Window::set_bounds(int dip_w, int dip_h) {
+    if (!display_ || !window_) return;
+    phys_w_ = std::max(1, static_cast<int>(std::lround(dip_w * dpi_scale_)));
+    phys_h_ = std::max(1, static_cast<int>(std::lround(dip_h * dpi_scale_)));
+    XResizeWindow(display_, window_, static_cast<unsigned int>(phys_w_), static_cast<unsigned int>(phys_h_));
+    XFlush(display_);
+}
+
+void X11Window::show() {
+    if (display_ && window_) {
+        XMapWindow(display_, window_);
+        XFlush(display_);
+    }
+}
+
+void X11Window::close() {
+    open_ = false;
+    wake_event_loop();
+}
+
+void X11Window::set_cursor(CursorKind kind) {
+    if (!display_ || !window_ || cursor_ == kind) return;
+    cursor_ = kind;
+    if (active_xcursor_) {
+        XFreeCursor(display_, active_xcursor_);
+        active_xcursor_ = 0;
+    }
+    unsigned int shape = XC_left_ptr;
+    switch (kind) {
+        case CursorKind::Hand:      shape = XC_hand2; break;
+        case CursorKind::IBeam:     shape = XC_xterm; break;
+        case CursorKind::ResizeEW:  shape = XC_sb_h_double_arrow; break;
+        case CursorKind::ResizeNS:  shape = XC_sb_v_double_arrow; break;
+        case CursorKind::Crosshair: shape = XC_crosshair; break;
+        default:                    shape = XC_left_ptr; break;
+    }
+    active_xcursor_ = XCreateFontCursor(display_, shape);
+    XDefineCursor(display_, window_, active_xcursor_);
+    XFlush(display_);
+}
+
+void X11Window::set_capture(bool capture) {
+    if (!display_ || !window_ || captured_ == capture) return;
+    captured_ = capture;
+    if (capture) {
+        XGrabPointer(display_, window_, False,
+                     ButtonPressMask | ButtonReleaseMask | PointerMotionMask,
+                     GrabModeAsync, GrabModeAsync, None, active_xcursor_, CurrentTime);
+    } else {
+        XUngrabPointer(display_, CurrentTime);
+    }
+    XFlush(display_);
+}
+
+void X11Window::invalidate() {
+    wake_event_loop();
+}
+
+void X11Window::set_animation_timer(bool active) {
+    anim_timer_ = active;
+}
+
+WindowAppearance X11Window::appearance() const {
+    if (const char* theme = std::getenv("GTK_THEME")) {
+        std::string s(theme);
+        if (s.find("light") != std::string::npos || s.find("Light") != std::string::npos) {
+            return WindowAppearance::Light;
+        }
+    }
+    return WindowAppearance::Dark;
+}
+
+std::string X11Window::clipboard_text() const {
+    return owned_clipboard_;
+}
+
+void X11Window::set_clipboard_text(std::string_view text) const {
+    owned_clipboard_ = std::string(text);
+    if (display_ && window_) {
+        XSetSelectionOwner(display_, atom_clipboard_, window_, CurrentTime);
+        XFlush(display_);
+    }
+}
+
+std::optional<std::string> X11Window::open_file_dialog(const FileDialogOptions& opts) const {
+    return run_zenity_dialog(false, opts);
+}
+
+std::optional<std::string> X11Window::save_file_dialog(const FileDialogOptions& opts) const {
+    return run_zenity_dialog(true, opts);
+}
+
+void X11Window::wake_event_loop() const {
+    if (wake_pipe_[1] >= 0) {
+        char b = 1;
+        (void)::write(wake_pipe_[1], &b, 1);
+    }
+}
+
+void X11Window::pump_events() {
+    if (!display_) return;
+    // Drain wakeup pipe
+    if (wake_pipe_[0] >= 0) {
+        char buf[64];
+        bool woke = false;
+        while (::read(wake_pipe_[0], buf, sizeof(buf)) > 0) woke = true;
+        if (woke && cbs_.on_wake) cbs_.on_wake();
+    }
+    while (XPending(display_) > 0) {
+        XEvent ev{};
+        XNextEvent(display_, &ev);
+        handle_event(ev);
+    }
+}
+
+void X11Window::wait_events() {
+    if (!display_) return;
+    struct pollfd fds[2]{};
+    fds[0].fd = ConnectionNumber(display_);
+    fds[0].events = POLLIN;
+    int nfds = 1;
+    if (wake_pipe_[0] >= 0) {
+        fds[1].fd = wake_pipe_[0];
+        fds[1].events = POLLIN;
+        nfds = 2;
+    }
+    // Sleep at 0% CPU until X11 event or worker-thread wakeup pipe fires
+    poll(fds, static_cast<nfds_t>(nfds), anim_timer_ ? 8 : -1);
+}
+
+void X11Window::init_xinput2() {
+#ifdef PRISMAUI_HAS_XI2
+    if (!display_ || !window_) return;
+    int event = 0, error = 0;
+    if (!XQueryExtension(display_, "XInputExtension", &xi_opcode_, &event, &error)) {
+        xi_opcode_ = -1;
+        return;
+    }
+    int major = 2, minor = 2;
+    if (XIQueryVersion(display_, &major, &minor) != Success || major < 2) {
+        xi_opcode_ = -1;
+        return;
+    }
+
+    scan_xi2_devices();
+
+    unsigned char mask_bytes[XIMaskLen(XI_LASTEVENT)] = {};
+    XISetMask(mask_bytes, XI_ButtonPress);
+    XISetMask(mask_bytes, XI_ButtonRelease);
+    XISetMask(mask_bytes, XI_Motion);
+    XISetMask(mask_bytes, XI_HierarchyChanged);
+#ifdef XI_TouchBegin
+    if (minor >= 2) {
+        XISetMask(mask_bytes, XI_TouchBegin);
+        XISetMask(mask_bytes, XI_TouchUpdate);
+        XISetMask(mask_bytes, XI_TouchEnd);
+    }
+#endif
+    XIEventMask evmask{};
+    evmask.deviceid = XIAllMasterDevices;
+    evmask.mask_len = sizeof(mask_bytes);
+    evmask.mask = mask_bytes;
+    XISelectEvents(display_, window_, &evmask, 1);
+
+    // Disable legacy core pointer events on this window so XI2 is the single source of truth (no duplicates)
+    XSelectInput(display_, window_,
+                 ExposureMask | StructureNotifyMask | KeyPressMask | KeyReleaseMask | FocusChangeMask);
+    xi2_active_ = true;
+#endif
+}
+
+void X11Window::scan_xi2_devices() {
+#ifdef PRISMAUI_HAS_XI2
+    if (!display_) return;
+    xi_devices_.clear();
+
+    auto to_lower = [](const char* s) {
+        std::string out;
+        if (!s) return out;
+        while (*s) {
+            out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(*s++))));
+        }
+        return out;
+    };
+
+    int count = 0;
+    XIDeviceInfo* devs = XIQueryDevice(display_, XIAllDevices, &count);
+    if (!devs) return;
+
+    for (int i = 0; i < count; ++i) {
+        const XIDeviceInfo& d = devs[i];
+        if (d.use != XISlavePointer && d.use != XIFloatingSlave) continue;
+
+        XiDeviceInfo info{};
+        std::string lname = to_lower(d.name);
+        if (lname.find("eraser") != std::string::npos) {
+            info.type = PointerType::Eraser;
+        } else if (lname.find("stylus") != std::string::npos || lname.find("pen") != std::string::npos) {
+            info.type = PointerType::Pen;
+        }
+
+        for (int c = 0; c < d.num_classes; ++c) {
+            const XIAnyClassInfo* cls = d.classes[c];
+#ifdef XITouchClass
+            if (cls->type == XITouchClass) {
+                if (info.type == PointerType::Mouse) info.type = PointerType::Touch;
+            }
+#endif
+            if (cls->type == XIValuatorClass) {
+                const auto* v = reinterpret_cast<const XIValuatorClassInfo*>(cls);
+                if (v->label == None) continue;
+                char* aname = XGetAtomName(display_, v->label);
+                if (!aname) continue;
+                std::string la = to_lower(aname);
+                XFree(aname);
+
+                if (la.find("pressure") != std::string::npos) {
+                    info.pressure_axis = v->number;
+                    info.pressure_min = v->min;
+                    info.pressure_max = (v->max > v->min) ? v->max : (v->min + 1.0);
+                    if (info.type == PointerType::Mouse) info.type = PointerType::Pen;
+                } else if (la.find("tilt x") != std::string::npos) {
+                    info.tilt_x_axis = v->number;
+                    info.tilt_x_min = v->min;
+                    info.tilt_x_max = (v->max > v->min) ? v->max : 60.0;
+                } else if (la.find("tilt y") != std::string::npos) {
+                    info.tilt_y_axis = v->number;
+                    info.tilt_y_min = v->min;
+                    info.tilt_y_max = (v->max > v->min) ? v->max : 60.0;
+                } else if (la.find("rotation") != std::string::npos || la.find("twist") != std::string::npos) {
+                    info.twist_axis = v->number;
+                    info.twist_min = v->min;
+                    info.twist_max = (v->max > v->min) ? v->max : 360.0;
+                }
+            }
+        }
+        xi_devices_[d.deviceid] = info;
+    }
+    XIFreeDeviceInfo(devs);
+#endif
+}
+
+void X11Window::handle_xi2_event(const void* cookie_data, int evtype) {
+#ifdef PRISMAUI_HAS_XI2
+    if (evtype == XI_HierarchyChanged) {
+        scan_xi2_devices();
+        return;
+    }
+
+    const auto* xie = static_cast<const XIDeviceEvent*>(cookie_data);
+    if (!xie) return;
+
+    Vec2 pos{static_cast<float>(xie->event_x) / dpi_scale_,
+             static_cast<float>(xie->event_y) / dpi_scale_};
+    Modifiers mods = x11_mods(static_cast<unsigned int>(xie->mods.effective));
+
+    // Handle touch events as PointerType::Touch
+#ifdef XI_TouchBegin
+    if (evtype == XI_TouchBegin || evtype == XI_TouchUpdate || evtype == XI_TouchEnd) {
+        if (!cbs_.on_pointer) return;
+        PointerEvent pe{};
+        pe.pointer_id = static_cast<uint32_t>(xie->detail);
+        pe.pointer_type = PointerType::Touch;
+        pe.action = (evtype == XI_TouchBegin) ? PointerAction::Down
+                  : (evtype == XI_TouchEnd) ? PointerAction::Up : PointerAction::Move;
+        pe.is_primary = true;
+        if (evtype != XI_TouchEnd) pe.buttons_mask |= pointer_buttons::Left;
+        pe.sample.position = pos;
+        pe.sample.pressure = (evtype == XI_TouchEnd) ? 0.0f : 1.0f;
+        pe.sample.timestamp_us = static_cast<uint64_t>(xie->time) * 1000ull;
+        pe.coalesced.push_back(pe.sample);
+        pe.mods = mods;
+        last_mouse_ = pos;
+        has_last_mouse_ = true;
+        cbs_.on_pointer(pe);
+        return;
+    }
+#endif
+
+    // Check if source device is a stylus/eraser
+    auto dev_it = xi_devices_.find(xie->sourceid);
+    const bool is_stylus = (dev_it != xi_devices_.end() &&
+                            (dev_it->second.type == PointerType::Pen || dev_it->second.type == PointerType::Eraser));
+
+    if (is_stylus && cbs_.on_pointer) {
+        const XiDeviceInfo& dev = dev_it->second;
+        PointerEvent pe{};
+        pe.pointer_id = static_cast<uint32_t>(xie->sourceid);
+        pe.pointer_type = dev.type;
+        pe.action = (evtype == XI_ButtonPress) ? PointerAction::Down
+                  : (evtype == XI_ButtonRelease) ? PointerAction::Up : PointerAction::Move;
+        pe.is_primary = true;
+        pe.mods = mods;
+        pe.button = (xie->detail == 3) ? MouseButton::Right
+                  : (xie->detail == 2) ? MouseButton::Middle : MouseButton::Left;
+
+        // Read button bitmask from XI2 state
+        if (xie->buttons.mask_len > 0) {
+            if (XIMaskIsSet(xie->buttons.mask, 1)) pe.buttons_mask |= pointer_buttons::Left;
+            if (XIMaskIsSet(xie->buttons.mask, 2)) pe.buttons_mask |= pointer_buttons::Middle;
+            if (XIMaskIsSet(xie->buttons.mask, 3)) pe.buttons_mask |= pointer_buttons::Right;
+            if (XIMaskIsSet(xie->buttons.mask, 8) || XIMaskIsSet(xie->buttons.mask, 9)) {
+                pe.buttons_mask |= pointer_buttons::Barrel;
+            }
+        }
+        if (evtype == XI_ButtonPress && xie->detail == 1) pe.buttons_mask |= pointer_buttons::Left;
+        if (dev.type == PointerType::Eraser) pe.buttons_mask |= pointer_buttons::Eraser;
+
+        PointerSample s{};
+        s.position = pos;
+        s.pressure = (pe.buttons_mask & pointer_buttons::Left) ? 1.0f : 0.0f;
+        s.timestamp_us = static_cast<uint64_t>(xie->time) * 1000ull;
+
+        const double* val = xie->valuators.values;
+        for (int axis = 0; axis < xie->valuators.mask_len * 8; ++axis) {
+            if (!XIMaskIsSet(xie->valuators.mask, axis)) continue;
+            double v = *val++;
+            if (axis == dev.pressure_axis) {
+                s.pressure = static_cast<float>(std::clamp(
+                    (v - dev.pressure_min) / (dev.pressure_max - dev.pressure_min), 0.0, 1.0));
+            } else if (axis == dev.tilt_x_axis) {
+                double norm = (v - dev.tilt_x_min) / (dev.tilt_x_max - dev.tilt_x_min);
+                s.tilt_x = static_cast<float>(norm * 120.0 - 60.0);
+            } else if (axis == dev.tilt_y_axis) {
+                double norm = (v - dev.tilt_y_min) / (dev.tilt_y_max - dev.tilt_y_min);
+                s.tilt_y = static_cast<float>(norm * 120.0 - 60.0);
+            } else if (axis == dev.twist_axis) {
+                double norm = (v - dev.twist_min) / (dev.twist_max - dev.twist_min);
+                s.twist = static_cast<float>(std::clamp(norm * 360.0, 0.0, 360.0));
+            }
+        }
+
+        pe.sample = s;
+        pe.coalesced.push_back(s);
+        last_mouse_ = pos;
+        has_last_mouse_ = true;
+        cbs_.on_pointer(pe);
+        return;
+    }
+
+    // Standard mouse under XI2
+    if (evtype == XI_ButtonPress) {
+        last_mouse_ = pos;
+        has_last_mouse_ = true;
+        if (xie->detail == 4 || xie->detail == 5) {
+            if (cbs_.on_mouse_wheel) {
+                MouseWheelEvent wev{pos, xie->detail == 4 ? 1.0f : -1.0f, mods, false};
+                cbs_.on_mouse_wheel(wev);
+            }
+            return;
+        }
+        if (cbs_.on_mouse_down) {
+            MouseDownEvent mde{};
+            mde.position = pos;
+            mde.button = (xie->detail == 1) ? MouseButton::Left
+                       : (xie->detail == 3) ? MouseButton::Right : MouseButton::Middle;
+            mde.mods = mods;
+            cbs_.on_mouse_down(mde);
+        }
+    } else if (evtype == XI_ButtonRelease) {
+        if (xie->detail == 4 || xie->detail == 5) return;
+        if (cbs_.on_mouse_up) {
+            MouseUpEvent mue{};
+            mue.position = pos;
+            mue.button = (xie->detail == 1) ? MouseButton::Left
+                       : (xie->detail == 3) ? MouseButton::Right : MouseButton::Middle;
+            mue.mods = mods;
+            cbs_.on_mouse_up(mue);
+        }
+    } else if (evtype == XI_Motion) {
+        Vec2 delta = has_last_mouse_ ? (pos - last_mouse_) : Vec2{};
+        last_mouse_ = pos;
+        has_last_mouse_ = true;
+        if (cbs_.on_mouse_move) {
+            MouseMoveEvent mme{};
+            mme.position = pos;
+            mme.delta = delta;
+            if (xie->buttons.mask_len > 0) {
+                mme.left_down   = XIMaskIsSet(xie->buttons.mask, 1) != 0;
+                mme.middle_down = XIMaskIsSet(xie->buttons.mask, 2) != 0;
+                mme.right_down  = XIMaskIsSet(xie->buttons.mask, 3) != 0;
+            }
+            mme.mods = mods;
+            cbs_.on_mouse_move(mme);
+        }
+    }
+#else
+    (void)cookie_data;
+    (void)evtype;
+#endif
+}
+
+void X11Window::handle_event(XEvent& ev) {
+#ifdef PRISMAUI_HAS_XI2
+    if (xi2_active_ && ev.type == GenericEvent && ev.xcookie.extension == xi_opcode_) {
+        if (XGetEventData(display_, &ev.xcookie)) {
+            handle_xi2_event(ev.xcookie.data, ev.xcookie.evtype);
+            XFreeEventData(display_, &ev.xcookie);
+        }
+        return;
+    }
+#endif
+    switch (ev.type) {
+        case ConfigureNotify: {
+            int nw = std::max(1, ev.xconfigure.width);
+            int nh = std::max(1, ev.xconfigure.height);
+            if (nw != phys_w_ || nh != phys_h_) {
+                phys_w_ = nw;
+                phys_h_ = nh;
+                if (cbs_.on_resize) cbs_.on_resize(phys_w_, phys_h_, dpi_scale_);
+            }
+            break;
+        }
+        case Expose:
+            if (ev.xexpose.count == 0 && cbs_.on_paint) cbs_.on_paint();
+            break;
+
+        case ButtonPress: {
+            Vec2 pos{ev.xbutton.x / dpi_scale_, ev.xbutton.y / dpi_scale_};
+            last_mouse_ = pos;
+            has_last_mouse_ = true;
+            if (ev.xbutton.button == Button4 || ev.xbutton.button == Button5) {
+                MouseWheelEvent wev{pos, ev.xbutton.button == Button4 ? 1.0f : -1.0f, x11_mods(ev.xbutton.state), false};
+                if (cbs_.on_mouse_wheel) cbs_.on_mouse_wheel(wev);
+                break;
+            }
+            MouseDownEvent mde{};
+            mde.position = pos;
+            mde.button = (ev.xbutton.button == Button1) ? MouseButton::Left
+                       : (ev.xbutton.button == Button3) ? MouseButton::Right : MouseButton::Middle;
+            mde.mods = x11_mods(ev.xbutton.state);
+            if (cbs_.on_mouse_down) cbs_.on_mouse_down(mde);
+            break;
+        }
+        case ButtonRelease: {
+            if (ev.xbutton.button == Button4 || ev.xbutton.button == Button5) break;
+            Vec2 pos{ev.xbutton.x / dpi_scale_, ev.xbutton.y / dpi_scale_};
+            MouseUpEvent mue{};
+            mue.position = pos;
+            mue.button = (ev.xbutton.button == Button1) ? MouseButton::Left
+                       : (ev.xbutton.button == Button3) ? MouseButton::Right : MouseButton::Middle;
+            mue.mods = x11_mods(ev.xbutton.state);
+            if (cbs_.on_mouse_up) cbs_.on_mouse_up(mue);
+            break;
+        }
+        case MotionNotify: {
+            Vec2 pos{ev.xmotion.x / dpi_scale_, ev.xmotion.y / dpi_scale_};
+            Vec2 delta = has_last_mouse_ ? (pos - last_mouse_) : Vec2{};
+            last_mouse_ = pos;
+            has_last_mouse_ = true;
+            MouseMoveEvent mme{};
+            mme.position = pos;
+            mme.delta = delta;
+            mme.left_down   = (ev.xmotion.state & Button1Mask) != 0;
+            mme.middle_down = (ev.xmotion.state & Button2Mask) != 0;
+            mme.right_down  = (ev.xmotion.state & Button3Mask) != 0;
+            mme.mods = x11_mods(ev.xmotion.state);
+            if (cbs_.on_mouse_move) cbs_.on_mouse_move(mme);
+            break;
+        }
+        case KeyPress:
+        case KeyRelease: {
+            char buf[16]{};
+            KeySym ks = NoSymbol;
+            int n = XLookupString(&ev.xkey, buf, sizeof(buf) - 1, &ks, nullptr);
+            KeyEvent ke{};
+            ke.key_code = keysym_to_key_code(ks);
+            ke.pressed = (ev.type == KeyPress);
+            ke.mods = x11_mods(ev.xkey.state);
+            if (ke.key_code != 0 && cbs_.on_key) cbs_.on_key(ke);
+            if (ev.type == KeyPress && !ke.mods.ctrl && !ke.mods.alt && n > 0 && cbs_.on_text_input) {
+                unsigned char ch = static_cast<unsigned char>(buf[0]);
+                if (ch >= 0x20u && ch != 0x7Fu) {
+                    TextInputEvent te{ch, false};
+                    cbs_.on_text_input(te);
+                }
+            }
+            break;
+        }
+        case SelectionRequest: {
+            XSelectionRequestEvent* req = &ev.xselectionrequest;
+            XSelectionEvent reply{};
+            reply.type = SelectionNotify;
+            reply.display = req->display;
+            reply.requestor = req->requestor;
+            reply.selection = req->selection;
+            reply.target = req->target;
+            reply.time = req->time;
+            reply.property = None;
+            if (req->target == atom_utf8_ || req->target == XA_STRING) {
+                XChangeProperty(display_, req->requestor, req->property, req->target, 8, PropModeReplace,
+                                reinterpret_cast<const unsigned char*>(owned_clipboard_.data()),
+                                static_cast<int>(owned_clipboard_.size()));
+                reply.property = req->property;
+            } else if (req->target == atom_targets_) {
+                Atom targets[2] = {atom_utf8_, XA_STRING};
+                XChangeProperty(display_, req->requestor, req->property, XA_ATOM, 32, PropModeReplace,
+                                reinterpret_cast<const unsigned char*>(targets), 2);
+                reply.property = req->property;
+            }
+            XSendEvent(display_, req->requestor, False, 0, reinterpret_cast<XEvent*>(&reply));
+            XFlush(display_);
+            break;
+        }
+        case ClientMessage:
+            if (static_cast<Atom>(ev.xclient.data.l[0]) == wm_delete_) {
+                open_ = false;
+                if (cbs_.on_close) cbs_.on_close();
+            }
+            break;
+        default: break;
+    }
+}
+
+} // namespace pui
+
+#endif // __linux__ && PRISMAUI_HAS_X11

@@ -1,0 +1,891 @@
+#ifdef _WIN32
+
+#include "win32_window.h"
+
+#include <commdlg.h>
+#include <dwmapi.h>
+#include <shellapi.h>
+#include <windowsx.h>
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstring>
+#include <vector>
+
+namespace pui {
+
+namespace {
+
+std::wstring utf8_to_wide(const std::string& s) {
+    if (s.empty()) return {};
+    int len = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), nullptr, 0);
+    std::wstring out(static_cast<size_t>(len), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), out.data(), len);
+    return out;
+}
+
+Modifiers read_modifiers() {
+    Modifiers m{};
+    m.shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+    m.ctrl  = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+    m.alt   = (GetKeyState(VK_MENU) & 0x8000) != 0;
+    return m;
+}
+
+std::string wide_to_utf8(const wchar_t* ws, int wlen = -1) {
+    if (!ws || wlen == 0) return {};
+    int len = WideCharToMultiByte(CP_UTF8, 0, ws, wlen, nullptr, 0, nullptr, nullptr);
+    if (len <= 0) return {};
+    if (wlen == -1 && len > 0) --len; // exclude NUL terminator
+    std::string out(static_cast<size_t>(len), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, ws, wlen, out.data(), len, nullptr, nullptr);
+    return out;
+}
+
+std::wstring build_win32_filter(const std::vector<FileFilter>& filters) {
+    std::wstring out;
+    for (const auto& f : filters) {
+        out += utf8_to_wide(f.label);
+        out.push_back(L'\0');
+        out += utf8_to_wide(f.extensions);
+        out.push_back(L'\0');
+    }
+    if (out.empty()) {
+        out = std::wstring(L"All Files\0*.*\0", 14);
+    }
+    out.push_back(L'\0');
+    return out;
+}
+
+constexpr wchar_t kWinClassName[] = L"PrismaUIWindowClass";
+constexpr UINT_PTR kAnimTimerId = 1;
+constexpr UINT kMsgWakeLoop = WM_APP + 1;
+
+// Minimal Wintab 1.4 ABI constants & structs (loaded dynamically via LoadLibraryW(L"wintab32.dll"))
+constexpr UINT kWT_PACKET = 0x7FF0u;
+constexpr UINT kWT_PROXIMITY = 0x7FF5u;
+constexpr UINT kWTI_DEFSYSCTX = 4u;
+constexpr UINT kWTI_DEVICES = 100u;
+constexpr UINT kDVC_NPRESSURE = 15u;
+constexpr UINT kCXO_SYSTEM = 0x0001u;
+constexpr UINT kCXO_MESSAGES = 0x0004u;
+constexpr DWORD kPK_STATUS = 0x0002u;
+constexpr DWORD kPK_TIME = 0x0004u;
+constexpr DWORD kPK_BUTTONS = 0x0040u;
+constexpr DWORD kPK_X = 0x0080u;
+constexpr DWORD kPK_Y = 0x0100u;
+constexpr DWORD kPK_NORMAL_PRESSURE = 0x0400u;
+constexpr DWORD kPK_ORIENTATION = 0x1000u;
+constexpr UINT kTPS_INVERT = 0x0010u;
+
+using HCTX = HANDLE;
+using WTPKT = DWORD;
+using FIX32 = DWORD;
+
+struct WtAxis {
+    LONG axMin;
+    LONG axMax;
+    UINT axUnits;
+    FIX32 axResolution;
+};
+
+struct WtLogContextW {
+    WCHAR lcName[40];
+    UINT lcOptions;
+    UINT lcStatus;
+    UINT lcLocks;
+    UINT lcMsgBase;
+    UINT lcDevice;
+    UINT lcPktRate;
+    WTPKT lcPktData;
+    WTPKT lcPktMode;
+    WTPKT lcMoveMask;
+    DWORD lcBtnDnMask;
+    DWORD lcBtnUpMask;
+    LONG lcInOrgX;
+    LONG lcInOrgY;
+    LONG lcInOrgZ;
+    LONG lcInExtX;
+    LONG lcInExtY;
+    LONG lcInExtZ;
+    LONG lcOutOrgX;
+    LONG lcOutOrgY;
+    LONG lcOutOrgZ;
+    LONG lcOutExtX;
+    LONG lcOutExtY;
+    LONG lcOutExtZ;
+    FIX32 lcSensX;
+    FIX32 lcSensY;
+    FIX32 lcSensZ;
+    BOOL lcSysMode;
+    int lcSysOrgX;
+    int lcSysOrgY;
+    int lcSysExtX;
+    int lcSysExtY;
+    FIX32 lcSysSensX;
+    FIX32 lcSysSensY;
+};
+
+struct WtOrientation {
+    int orAzimuth;
+    int orAltitude;
+    int orTwist;
+};
+
+// Exact packet layout matching kPK_STATUS | kPK_TIME | kPK_BUTTONS | kPK_X | kPK_Y | kPK_NORMAL_PRESSURE | kPK_ORIENTATION
+struct WtPacket {
+    UINT pkStatus;
+    DWORD pkTime;
+    DWORD pkButtons;
+    LONG pkX;
+    LONG pkY;
+    UINT pkNormalPressure;
+    WtOrientation pkOrientation;
+};
+
+using PFN_WTInfoW = UINT(WINAPI*)(UINT, UINT, LPVOID);
+using PFN_WTOpenW = HCTX(WINAPI*)(HWND, WtLogContextW*, BOOL);
+using PFN_WTClose = BOOL(WINAPI*)(HCTX);
+using PFN_WTPacketsGet = int(WINAPI*)(HCTX, int, LPVOID);
+using PFN_WTQueueSizeSet = BOOL(WINAPI*)(HCTX, int);
+
+using PFN_GetPointerType = BOOL(WINAPI*)(UINT32, POINTER_INPUT_TYPE*);
+using PFN_GetPointerInfo = BOOL(WINAPI*)(UINT32, POINTER_INFO*);
+using PFN_GetPointerPenInfo = BOOL(WINAPI*)(UINT32, POINTER_PEN_INFO*);
+using PFN_GetPointerPenInfoHistory = BOOL(WINAPI*)(UINT32, UINT32*, POINTER_PEN_INFO*);
+using PFN_GetPointerTouchInfo = BOOL(WINAPI*)(UINT32, POINTER_TOUCH_INFO*);
+
+uint64_t monotonic_now_us() {
+    using namespace std::chrono;
+    return static_cast<uint64_t>(duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count());
+}
+
+bool is_synthetic_pen_or_touch_mouse() {
+    // Windows tags synthetic mouse messages generated from pen/touch with 0xFF515700
+    return (static_cast<uint32_t>(GetMessageExtraInfo()) & 0xFF515700u) == 0xFF515700u;
+}
+
+bool ensure_window_class(HINSTANCE hinst, WNDPROC proc) {
+    WNDCLASSEXW existing{};
+    if (GetClassInfoExW(hinst, kWinClassName, &existing)) {
+        return true;
+    }
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(WNDCLASSEXW);
+    wc.style = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS;
+    wc.lpfnWndProc = proc;
+    wc.hInstance = hinst;
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.hbrBackground = nullptr; // Zero GDI background erase flicker!
+    wc.lpszClassName = kWinClassName;
+    return RegisterClassExW(&wc) != 0;
+}
+
+} // namespace
+
+struct Win32Window::WinTabState {
+    HMODULE dll = nullptr;
+    HCTX ctx = nullptr;
+    PFN_WTInfoW WTInfoW = nullptr;
+    PFN_WTOpenW WTOpenW = nullptr;
+    PFN_WTClose WTClose = nullptr;
+    PFN_WTPacketsGet WTPacketsGet = nullptr;
+    PFN_WTQueueSizeSet WTQueueSizeSet = nullptr;
+    LONG max_pressure = 1024;
+    bool was_down = false;
+
+    ~WinTabState() {
+        if (ctx && WTClose) {
+            WTClose(ctx);
+            ctx = nullptr;
+        }
+        if (dll) {
+            FreeLibrary(dll);
+            dll = nullptr;
+        }
+    }
+
+    bool open(HWND hwnd) {
+        dll = LoadLibraryW(L"wintab32.dll");
+        if (!dll) return false;
+        WTInfoW = reinterpret_cast<PFN_WTInfoW>(GetProcAddress(dll, "WTInfoW"));
+        WTOpenW = reinterpret_cast<PFN_WTOpenW>(GetProcAddress(dll, "WTOpenW"));
+        WTClose = reinterpret_cast<PFN_WTClose>(GetProcAddress(dll, "WTClose"));
+        WTPacketsGet = reinterpret_cast<PFN_WTPacketsGet>(GetProcAddress(dll, "WTPacketsGet"));
+        WTQueueSizeSet = reinterpret_cast<PFN_WTQueueSizeSet>(GetProcAddress(dll, "WTQueueSizeSet"));
+        if (!WTInfoW || !WTOpenW || !WTClose || !WTPacketsGet) return false;
+
+        WtLogContextW lc{};
+        if (!WTInfoW(kWTI_DEFSYSCTX, 0, &lc)) return false;
+
+        lc.lcOptions |= kCXO_SYSTEM | kCXO_MESSAGES;
+        lc.lcPktData = kPK_STATUS | kPK_TIME | kPK_BUTTONS | kPK_X | kPK_Y | kPK_NORMAL_PRESSURE | kPK_ORIENTATION;
+        lc.lcPktMode = 0; // absolute
+        lc.lcMoveMask = lc.lcPktData;
+        lc.lcBtnUpMask = lc.lcBtnDnMask;
+
+        // Map output range to virtual desktop coordinates (Y-down to match Win32 ScreenToClient)
+        lc.lcOutOrgX = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        lc.lcOutOrgY = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        lc.lcOutExtX = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        lc.lcOutExtY = -GetSystemMetrics(SM_CYVIRTUALSCREEN);
+
+        WtAxis pressure_axis{};
+        if (WTInfoW(kWTI_DEVICES, kDVC_NPRESSURE, &pressure_axis) && pressure_axis.axMax > 0) {
+            max_pressure = pressure_axis.axMax;
+        }
+
+        ctx = WTOpenW(hwnd, &lc, TRUE);
+        if (!ctx) return false;
+        if (WTQueueSizeSet) WTQueueSizeSet(ctx, 128);
+        return true;
+    }
+};
+
+Win32Window::Win32Window() = default;
+
+Win32Window::~Win32Window() {
+    wintab_.reset();
+    if (hwnd_) {
+        if (timer_active_) KillTimer(hwnd_, kAnimTimerId);
+        DestroyWindow(hwnd_);
+        hwnd_ = nullptr;
+    }
+}
+
+void Win32Window::set_wintab_enabled(bool enabled) {
+    wintab_enabled_ = enabled;
+    if (!enabled) {
+        wintab_.reset();
+        wintab_in_proximity_ = false;
+        return;
+    }
+    if (hwnd_ && !wintab_) {
+        auto wt = std::make_unique<WinTabState>();
+        if (wt->open(hwnd_)) {
+            wintab_ = std::move(wt);
+        }
+    }
+}
+
+bool Win32Window::create_toplevel(const std::string& title, int dip_w, int dip_h, PlatformWindowCallbacks cbs) {
+    cbs_ = std::move(cbs);
+    is_child_ = false;
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+
+    HINSTANCE hinst = GetModuleHandleW(nullptr);
+    if (!ensure_window_class(hinst, &Win32Window::static_wnd_proc)) return false;
+
+    UINT dpi = GetDpiForSystem();
+    dpi_scale_ = std::max(1.0f, static_cast<float>(dpi) / 96.0f);
+    RECT wr{0, 0, static_cast<LONG>(dip_w * dpi_scale_), static_cast<LONG>(dip_h * dpi_scale_)};
+    AdjustWindowRectExForDpi(&wr, WS_OVERLAPPEDWINDOW, FALSE, 0, dpi);
+
+    std::wstring wtitle = utf8_to_wide(title);
+    hwnd_ = CreateWindowExW(
+        0, kWinClassName, wtitle.c_str(),
+        WS_OVERLAPPEDWINDOW,
+        CW_USEDEFAULT, CW_USEDEFAULT,
+        wr.right - wr.left, wr.bottom - wr.top,
+        nullptr, nullptr, hinst, this);
+    if (!hwnd_) return false;
+
+    // Dark title bar on Windows 10/11 + OS file drag-and-drop
+    BOOL dark = TRUE;
+    DwmSetWindowAttribute(hwnd_, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &dark, sizeof(dark));
+    DragAcceptFiles(hwnd_, TRUE);
+
+    RECT cr{};
+    GetClientRect(hwnd_, &cr);
+    phys_w_ = std::max(1, static_cast<int>(cr.right - cr.left));
+    phys_h_ = std::max(1, static_cast<int>(cr.bottom - cr.top));
+    open_ = true;
+    return true;
+}
+
+bool Win32Window::create_embedded(void* native_parent, int dip_w, int dip_h, PlatformWindowCallbacks cbs) {
+    HWND parent = static_cast<HWND>(native_parent);
+    if (!parent) return false;
+    cbs_ = std::move(cbs);
+    is_child_ = true;
+
+    HINSTANCE hinst = GetModuleHandleW(nullptr);
+    if (!ensure_window_class(hinst, &Win32Window::static_wnd_proc)) return false;
+
+    UINT dpi = GetDpiForWindow(parent);
+    if (dpi == 0) dpi = 96;
+    dpi_scale_ = std::max(1.0f, static_cast<float>(dpi) / 96.0f);
+    int pw = std::max(1, static_cast<int>(std::lround(dip_w * dpi_scale_)));
+    int ph = std::max(1, static_cast<int>(std::lround(dip_h * dpi_scale_)));
+
+    hwnd_ = CreateWindowExW(
+        0, kWinClassName, L"",
+        WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
+        0, 0, pw, ph,
+        parent, nullptr, hinst, this);
+    if (!hwnd_) return false;
+
+    phys_w_ = pw;
+    phys_h_ = ph;
+    open_ = true;
+    return true;
+}
+
+void Win32Window::set_bounds(int dip_w, int dip_h) {
+    if (!hwnd_) return;
+    int pw = std::max(1, static_cast<int>(std::lround(dip_w * dpi_scale_)));
+    int ph = std::max(1, static_cast<int>(std::lround(dip_h * dpi_scale_)));
+    SetWindowPos(hwnd_, nullptr, 0, 0, pw, ph, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+void Win32Window::set_animation_timer(bool active) {
+    if (!hwnd_ || timer_active_ == active) return;
+    timer_active_ = active;
+    if (active) {
+        SetTimer(hwnd_, kAnimTimerId, 8, nullptr);
+    } else {
+        KillTimer(hwnd_, kAnimTimerId);
+    }
+}
+
+void Win32Window::show() {
+    if (hwnd_) {
+        ShowWindow(hwnd_, SW_SHOW);
+        UpdateWindow(hwnd_);
+    }
+}
+
+void Win32Window::close() {
+    if (hwnd_) {
+        PostMessageW(hwnd_, WM_CLOSE, 0, 0);
+    }
+}
+
+WindowAppearance Win32Window::appearance() const {
+    DWORD value = 0; // 0 = Dark, 1 = Light
+    DWORD size = sizeof(value);
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER,
+                      L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                      0, KEY_READ, &key) == ERROR_SUCCESS) {
+        RegQueryValueExW(key, L"AppsUseLightTheme", nullptr, nullptr,
+                         reinterpret_cast<LPBYTE>(&value), &size);
+        RegCloseKey(key);
+        return value == 1 ? WindowAppearance::Light : WindowAppearance::Dark;
+    }
+    return WindowAppearance::Dark;
+}
+
+std::string Win32Window::clipboard_text() const {
+    if (!OpenClipboard(hwnd_)) return {};
+    std::string result;
+    if (HANDLE h = GetClipboardData(CF_UNICODETEXT)) {
+        if (const wchar_t* wstr = static_cast<const wchar_t*>(GlobalLock(h))) {
+            int len = WideCharToMultiByte(CP_UTF8, 0, wstr, -1, nullptr, 0, nullptr, nullptr);
+            if (len > 1) {
+                result.resize(static_cast<size_t>(len - 1));
+                WideCharToMultiByte(CP_UTF8, 0, wstr, -1, result.data(), len - 1, nullptr, nullptr);
+            }
+            GlobalUnlock(h);
+        }
+    }
+    CloseClipboard();
+    return result;
+}
+
+void Win32Window::set_clipboard_text(std::string_view text) const {
+    if (!OpenClipboard(hwnd_)) return;
+    EmptyClipboard();
+    std::wstring w = utf8_to_wide(std::string(text));
+    size_t bytes = (w.size() + 1) * sizeof(wchar_t);
+    if (HGLOBAL h = GlobalAlloc(GMEM_MOVEABLE, bytes)) {
+        if (void* dst = GlobalLock(h)) {
+            std::memcpy(dst, w.c_str(), bytes);
+            GlobalUnlock(h);
+            SetClipboardData(CF_UNICODETEXT, h);
+        } else {
+            GlobalFree(h);
+        }
+    }
+    CloseClipboard();
+}
+
+void Win32Window::set_cursor(CursorKind kind) {
+    if (cursor_ == kind) return;
+    cursor_ = kind;
+    apply_cursor();
+}
+
+void Win32Window::apply_cursor() {
+    if (cursor_ == CursorKind::Hidden) {
+        SetCursor(nullptr);
+        return;
+    }
+    LPCWSTR idc = IDC_ARROW;
+    switch (cursor_) {
+        case CursorKind::Hand:      idc = IDC_HAND; break;
+        case CursorKind::IBeam:     idc = IDC_IBEAM; break;
+        case CursorKind::ResizeEW:  idc = IDC_SIZEWE; break;
+        case CursorKind::ResizeNS:  idc = IDC_SIZENS; break;
+        case CursorKind::Crosshair: idc = IDC_CROSS; break;
+        default:                    idc = IDC_ARROW; break;
+    }
+    SetCursor(LoadCursorW(nullptr, idc));
+}
+
+void Win32Window::set_capture(bool capture) {
+    if (!hwnd_) return;
+    if (capture) SetCapture(hwnd_);
+    else if (GetCapture() == hwnd_) ReleaseCapture();
+}
+
+void Win32Window::invalidate() {
+    if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void Win32Window::pump_events() {
+    MSG msg{};
+    while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+        if (msg.message == WM_QUIT) {
+            open_ = false;
+            return;
+        }
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+}
+
+void Win32Window::wait_events() {
+    WaitMessage();
+}
+
+void Win32Window::wake_event_loop() const {
+    if (hwnd_) {
+        PostMessageW(hwnd_, kMsgWakeLoop, 0, 0);
+    }
+}
+
+std::optional<std::string> Win32Window::open_file_dialog(const FileDialogOptions& opts) const {
+    wchar_t file_buf[4096] = {};
+    if (!opts.default_name.empty()) {
+        std::wstring def = utf8_to_wide(opts.default_name);
+        wcsncpy_s(file_buf, def.c_str(), _TRUNCATE);
+    }
+    std::wstring filter = build_win32_filter(opts.filters);
+    std::wstring title = utf8_to_wide(opts.title);
+
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = hwnd_;
+    ofn.lpstrFilter = filter.c_str();
+    ofn.lpstrFile = file_buf;
+    ofn.nMaxFile = static_cast<DWORD>(std::size(file_buf));
+    ofn.lpstrTitle = title.empty() ? nullptr : title.c_str();
+    ofn.Flags = OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR;
+    if (GetOpenFileNameW(&ofn)) {
+        return wide_to_utf8(file_buf);
+    }
+    return std::nullopt;
+}
+
+std::optional<std::string> Win32Window::save_file_dialog(const FileDialogOptions& opts) const {
+    wchar_t file_buf[4096] = {};
+    if (!opts.default_name.empty()) {
+        std::wstring def = utf8_to_wide(opts.default_name);
+        wcsncpy_s(file_buf, def.c_str(), _TRUNCATE);
+    }
+    std::wstring filter = build_win32_filter(opts.filters);
+    std::wstring title = utf8_to_wide(opts.title);
+
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = hwnd_;
+    ofn.lpstrFilter = filter.c_str();
+    ofn.lpstrFile = file_buf;
+    ofn.nMaxFile = static_cast<DWORD>(std::size(file_buf));
+    ofn.lpstrTitle = title.empty() ? nullptr : title.c_str();
+    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR;
+    if (GetSaveFileNameW(&ofn)) {
+        return wide_to_utf8(file_buf);
+    }
+    return std::nullopt;
+}
+
+LRESULT CALLBACK Win32Window::static_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    Win32Window* self = nullptr;
+    if (msg == WM_NCCREATE) {
+        auto* cs = reinterpret_cast<CREATESTRUCTW*>(lParam);
+        self = static_cast<Win32Window*>(cs->lpCreateParams);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
+    } else {
+        self = reinterpret_cast<Win32Window*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    }
+    if (self) return self->handle_msg(hwnd, msg, wParam, lParam);
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+bool Win32Window::handle_wm_pointer(HWND hwnd, UINT msg, WPARAM wParam) {
+    if (!cbs_.on_pointer) return false;
+    if (wintab_ && wintab_in_proximity_) return true; // WinTab owns active stylus stream
+
+    HMODULE user32 = GetModuleHandleW(L"user32.dll");
+    if (!user32) return false;
+    auto pGetPointerType = reinterpret_cast<PFN_GetPointerType>(GetProcAddress(user32, "GetPointerType"));
+    auto pGetPointerPenInfo = reinterpret_cast<PFN_GetPointerPenInfo>(GetProcAddress(user32, "GetPointerPenInfo"));
+    auto pGetPointerPenInfoHistory = reinterpret_cast<PFN_GetPointerPenInfoHistory>(GetProcAddress(user32, "GetPointerPenInfoHistory"));
+    auto pGetPointerTouchInfo = reinterpret_cast<PFN_GetPointerTouchInfo>(GetProcAddress(user32, "GetPointerTouchInfo"));
+    if (!pGetPointerType) return false;
+
+    const UINT32 pid = GET_POINTERID_WPARAM(wParam);
+    POINTER_INPUT_TYPE ptype = PT_POINTER;
+    if (!pGetPointerType(pid, &ptype)) return false;
+    if (ptype != PT_PEN && ptype != PT_TOUCH) return false;
+
+    PointerEvent ev{};
+    ev.pointer_id = pid;
+    ev.mods = read_modifiers();
+    ev.action = (msg == WM_POINTERDOWN) ? PointerAction::Down
+              : (msg == WM_POINTERUP) ? PointerAction::Up
+              : (msg == WM_POINTERCAPTURECHANGED) ? PointerAction::Cancel
+              : PointerAction::Move;
+
+    auto fill_from_pen = [&](const POINTER_PEN_INFO& pen) -> PointerSample {
+        POINT pt = pen.pointerInfo.ptPixelLocation;
+        ScreenToClient(hwnd, &pt);
+        PointerSample s{};
+        s.position = {pt.x / dpi_scale_, pt.y / dpi_scale_};
+        s.pressure = (pen.penMask & PEN_MASK_PRESSURE)
+                         ? std::clamp(static_cast<float>(pen.pressure) / 1024.0f, 0.0f, 1.0f)
+                         : ((pen.pointerInfo.pointerFlags & POINTER_FLAG_INCONTACT) ? 1.0f : 0.0f);
+        s.tilt_x = (pen.penMask & PEN_MASK_TILT_X) ? static_cast<float>(pen.tiltX) : 0.0f;
+        s.tilt_y = (pen.penMask & PEN_MASK_TILT_Y) ? static_cast<float>(pen.tiltY) : 0.0f;
+        s.twist  = (pen.penMask & PEN_MASK_ROTATION) ? static_cast<float>(pen.rotation) : 0.0f;
+        s.timestamp_us = pen.pointerInfo.PerformanceCount ? pen.pointerInfo.PerformanceCount : monotonic_now_us();
+        return s;
+    };
+
+    if (ptype == PT_PEN && pGetPointerPenInfo) {
+        POINTER_PEN_INFO pen{};
+        if (!pGetPointerPenInfo(pid, &pen)) return false;
+
+        const bool is_eraser = (pen.penFlags & (PEN_FLAG_ERASER | PEN_FLAG_INVERTED)) != 0;
+        ev.pointer_type = is_eraser ? PointerType::Eraser : PointerType::Pen;
+        ev.is_primary = (pen.pointerInfo.pointerFlags & POINTER_FLAG_PRIMARY) != 0;
+        if (pen.pointerInfo.pointerFlags & POINTER_FLAG_FIRSTBUTTON)  ev.buttons_mask |= pointer_buttons::Left;
+        if (pen.pointerInfo.pointerFlags & POINTER_FLAG_SECONDBUTTON) ev.buttons_mask |= pointer_buttons::Right;
+        if (pen.penFlags & PEN_FLAG_BARREL) ev.buttons_mask |= pointer_buttons::Barrel;
+        if (is_eraser) ev.buttons_mask |= pointer_buttons::Eraser;
+        ev.button = (pen.pointerInfo.pointerFlags & POINTER_FLAG_SECONDBUTTON) ? MouseButton::Right : MouseButton::Left;
+
+        ev.sample = fill_from_pen(pen);
+
+        // Coalesced high-frequency history (Win32 returns newest-first -> reverse to chronological order)
+        if (pGetPointerPenInfoHistory && pen.pointerInfo.historyCount > 1) {
+            UINT32 count = std::min<UINT32>(pen.pointerInfo.historyCount, 64u);
+            std::vector<POINTER_PEN_INFO> hist(count);
+            if (pGetPointerPenInfoHistory(pid, &count, hist.data()) && count > 0) {
+                ev.coalesced.reserve(count);
+                for (UINT32 i = count; i > 0; --i) {
+                    ev.coalesced.push_back(fill_from_pen(hist[i - 1]));
+                }
+            }
+        }
+        if (ev.coalesced.empty()) ev.coalesced.push_back(ev.sample);
+    } else if (ptype == PT_TOUCH && pGetPointerTouchInfo) {
+        POINTER_TOUCH_INFO touch{};
+        if (!pGetPointerTouchInfo(pid, &touch)) return false;
+        POINT pt = touch.pointerInfo.ptPixelLocation;
+        ScreenToClient(hwnd, &pt);
+        ev.pointer_type = PointerType::Touch;
+        ev.is_primary = (touch.pointerInfo.pointerFlags & POINTER_FLAG_PRIMARY) != 0;
+        if (touch.pointerInfo.pointerFlags & POINTER_FLAG_INCONTACT) ev.buttons_mask |= pointer_buttons::Left;
+        ev.sample.position = {pt.x / dpi_scale_, pt.y / dpi_scale_};
+        ev.sample.pressure = (touch.touchMask & TOUCH_MASK_PRESSURE)
+                                 ? std::clamp(static_cast<float>(touch.pressure) / 1024.0f, 0.0f, 1.0f)
+                                 : ((touch.pointerInfo.pointerFlags & POINTER_FLAG_INCONTACT) ? 1.0f : 0.0f);
+        ev.sample.timestamp_us = monotonic_now_us();
+        ev.coalesced.push_back(ev.sample);
+    } else {
+        return false;
+    }
+
+    last_mouse_ = ev.sample.position;
+    has_last_mouse_ = true;
+    cbs_.on_pointer(ev);
+    return true;
+}
+
+bool Win32Window::handle_wintab_packet(HWND hwnd, WPARAM, LPARAM) {
+    if (!wintab_ || !wintab_->ctx || !wintab_->WTPacketsGet || !cbs_.on_pointer) return false;
+    WtPacket pkts[64]{};
+    int count = wintab_->WTPacketsGet(wintab_->ctx, 64, pkts);
+    if (count <= 0) return true;
+
+    PointerEvent ev{};
+    ev.pointer_id = 1;
+    ev.is_primary = true;
+    ev.mods = read_modifiers();
+    ev.coalesced.reserve(static_cast<size_t>(count));
+
+    bool any_down = false;
+    bool is_eraser = false;
+    DWORD last_buttons = 0;
+
+    for (int i = 0; i < count; ++i) {
+        const WtPacket& p = pkts[i];
+        POINT pt{p.pkX, p.pkY};
+        ScreenToClient(hwnd, &pt);
+
+        PointerSample s{};
+        s.position = {pt.x / dpi_scale_, pt.y / dpi_scale_};
+        s.pressure = std::clamp(
+            static_cast<float>(p.pkNormalPressure) / static_cast<float>(std::max<LONG>(1, wintab_->max_pressure)),
+            0.0f, 1.0f);
+        // Convert WinTab azimuth/altitude (tenths of a degree) into tilt_x / tilt_y degrees
+        constexpr float kDegToRad = 3.14159265f / 180.0f;
+        float az_rad = (static_cast<float>(p.pkOrientation.orAzimuth) * 0.1f) * kDegToRad;
+        float alt_deg = 90.0f - std::abs(static_cast<float>(p.pkOrientation.orAltitude) * 0.1f);
+        s.tilt_x = std::sin(az_rad) * alt_deg;
+        s.tilt_y = -std::cos(az_rad) * alt_deg;
+        s.twist = static_cast<float>(p.pkOrientation.orTwist) * 0.1f;
+        s.timestamp_us = static_cast<uint64_t>(p.pkTime) * 1000ull;
+
+        ev.coalesced.push_back(s);
+        if ((p.pkButtons & 1u) != 0 || p.pkNormalPressure > 0) any_down = true;
+        is_eraser = (p.pkStatus & kTPS_INVERT) != 0;
+        last_buttons = p.pkButtons;
+    }
+
+    ev.pointer_type = is_eraser ? PointerType::Eraser : PointerType::Pen;
+    ev.sample = ev.coalesced.back();
+    if (any_down) ev.buttons_mask |= pointer_buttons::Left;
+    if (last_buttons & 2u) ev.buttons_mask |= pointer_buttons::Barrel;
+    if (last_buttons & 4u) ev.buttons_mask |= pointer_buttons::Right;
+    if (is_eraser) ev.buttons_mask |= pointer_buttons::Eraser;
+
+    if (any_down && !wintab_->was_down) {
+        ev.action = PointerAction::Down;
+    } else if (!any_down && wintab_->was_down) {
+        ev.action = PointerAction::Up;
+    } else {
+        ev.action = PointerAction::Move;
+    }
+    wintab_->was_down = any_down;
+
+    last_mouse_ = ev.sample.position;
+    has_last_mouse_ = true;
+    cbs_.on_pointer(ev);
+    return true;
+}
+
+LRESULT Win32Window::handle_msg(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+        case kWT_PROXIMITY:
+            wintab_in_proximity_ = (LOWORD(lParam) != 0);
+            if (!wintab_in_proximity_ && wintab_) wintab_->was_down = false;
+            return 0;
+
+        case kWT_PACKET:
+            if (handle_wintab_packet(hwnd, wParam, lParam)) return 0;
+            break;
+
+        case WM_POINTERDOWN:
+        case WM_POINTERUPDATE:
+        case WM_POINTERUP:
+        case WM_POINTERCAPTURECHANGED:
+            if (handle_wm_pointer(hwnd, msg, wParam)) return 0;
+            break;
+
+        case WM_ERASEBKGND:
+            return 1; // Fully handled by atomic D3D11/Software present.
+
+        case WM_SETCURSOR:
+            if (LOWORD(lParam) == HTCLIENT || GetCapture() == hwnd) {
+                apply_cursor();
+                return TRUE;
+            }
+            break;
+
+        case WM_DPICHANGED: {
+            UINT new_dpi = HIWORD(wParam);
+            dpi_scale_ = std::max(1.0f, static_cast<float>(new_dpi) / 96.0f);
+            auto* suggested = reinterpret_cast<const RECT*>(lParam);
+            SetWindowPos(hwnd, nullptr, suggested->left, suggested->top,
+                         suggested->right - suggested->left, suggested->bottom - suggested->top,
+                         SWP_NOZORDER | SWP_NOACTIVATE);
+            return 0;
+        }
+
+        case WM_SIZE: {
+            phys_w_ = std::max(1, static_cast<int>(LOWORD(lParam)));
+            phys_h_ = std::max(1, static_cast<int>(HIWORD(lParam)));
+            if (cbs_.on_resize) cbs_.on_resize(phys_w_, phys_h_, dpi_scale_);
+            if (cbs_.on_paint) cbs_.on_paint();
+            return 0;
+        }
+
+        case WM_PAINT: {
+            PAINTSTRUCT ps{};
+            BeginPaint(hwnd, &ps);
+            if (cbs_.on_paint) cbs_.on_paint();
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+
+        case WM_LBUTTONDOWN:
+        case WM_LBUTTONDBLCLK:
+        case WM_RBUTTONDOWN:
+        case WM_RBUTTONDBLCLK:
+        case WM_MBUTTONDOWN:
+        case WM_MBUTTONDBLCLK: {
+            if ((wintab_ && wintab_in_proximity_) || (cbs_.on_pointer && is_synthetic_pen_or_touch_mouse())) {
+                return 0;
+            }
+            Vec2 pos{GET_X_LPARAM(lParam) / dpi_scale_, GET_Y_LPARAM(lParam) / dpi_scale_};
+            last_mouse_ = pos;
+            has_last_mouse_ = true;
+            MouseDownEvent ev{};
+            ev.position = pos;
+            ev.button = (msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK) ? MouseButton::Left
+                      : (msg == WM_RBUTTONDOWN || msg == WM_RBUTTONDBLCLK) ? MouseButton::Right : MouseButton::Middle;
+            ev.mods = read_modifiers();
+            if (cbs_.on_mouse_down) cbs_.on_mouse_down(ev);
+            return 0;
+        }
+
+        case WM_MOUSEMOVE: {
+            if ((wintab_ && wintab_in_proximity_) || (cbs_.on_pointer && is_synthetic_pen_or_touch_mouse())) {
+                return 0;
+            }
+            Vec2 pos{GET_X_LPARAM(lParam) / dpi_scale_, GET_Y_LPARAM(lParam) / dpi_scale_};
+            Vec2 delta = has_last_mouse_ ? (pos - last_mouse_) : Vec2{};
+            last_mouse_ = pos;
+            has_last_mouse_ = true;
+            MouseMoveEvent ev{};
+            ev.position = pos;
+            ev.delta = delta;
+            ev.left_down   = (wParam & MK_LBUTTON) != 0;
+            ev.right_down  = (wParam & MK_RBUTTON) != 0;
+            ev.middle_down = (wParam & MK_MBUTTON) != 0;
+            ev.mods = read_modifiers();
+            if (cbs_.on_mouse_move) cbs_.on_mouse_move(ev);
+            return 0;
+        }
+
+        case WM_LBUTTONUP:
+        case WM_RBUTTONUP:
+        case WM_MBUTTONUP: {
+            if ((wintab_ && wintab_in_proximity_) || (cbs_.on_pointer && is_synthetic_pen_or_touch_mouse())) {
+                return 0;
+            }
+            Vec2 pos{GET_X_LPARAM(lParam) / dpi_scale_, GET_Y_LPARAM(lParam) / dpi_scale_};
+            MouseUpEvent ev{};
+            ev.position = pos;
+            ev.button = (msg == WM_LBUTTONUP) ? MouseButton::Left
+                      : (msg == WM_RBUTTONUP) ? MouseButton::Right : MouseButton::Middle;
+            ev.mods = read_modifiers();
+            if (cbs_.on_mouse_up) cbs_.on_mouse_up(ev);
+            return 0;
+        }
+
+        case WM_CAPTURECHANGED: {
+            if (reinterpret_cast<HWND>(lParam) != hwnd && cbs_.on_mouse_up) {
+                MouseUpEvent ev{};
+                ev.position = last_mouse_;
+                ev.button = MouseButton::Left;
+                ev.mods = read_modifiers();
+                cbs_.on_mouse_up(ev);
+            }
+            return 0;
+        }
+
+        case WM_MOUSEWHEEL: {
+            POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            ScreenToClient(hwnd, &pt);
+            MouseWheelEvent ev{};
+            ev.position = {pt.x / dpi_scale_, pt.y / dpi_scale_};
+            ev.delta_y = static_cast<float>(GET_WHEEL_DELTA_WPARAM(wParam)) / static_cast<float>(WHEEL_DELTA);
+            ev.mods = read_modifiers();
+            if (cbs_.on_mouse_wheel) cbs_.on_mouse_wheel(ev);
+            return 0;
+        }
+
+        case WM_KEYDOWN:
+        case WM_KEYUP: {
+            KeyEvent ev{};
+            ev.key_code = static_cast<uint32_t>(wParam);
+            ev.pressed = (msg == WM_KEYDOWN);
+            ev.mods = read_modifiers();
+            if (cbs_.on_key) cbs_.on_key(ev);
+            return 0;
+        }
+
+        case WM_CHAR: {
+            uint16_t ch = static_cast<uint16_t>(wParam);
+            if (ch >= 0xD800u && ch <= 0xDBFFu) {
+                pending_high_surrogate_ = ch;
+                return 0;
+            }
+            uint32_t cp = ch;
+            if (ch >= 0xDC00u && ch <= 0xDFFFu && pending_high_surrogate_ != 0) {
+                cp = 0x10000u + ((static_cast<uint32_t>(pending_high_surrogate_ - 0xD800u) << 10) |
+                                 static_cast<uint32_t>(ch - 0xDC00u));
+                pending_high_surrogate_ = 0;
+            } else {
+                pending_high_surrogate_ = 0;
+            }
+            if (cp >= 0x20u && cp != 0x7Fu && cbs_.on_text_input) {
+                TextInputEvent ev{cp, false};
+                cbs_.on_text_input(ev);
+            }
+            return 0;
+        }
+
+        case kMsgWakeLoop:
+            if (cbs_.on_wake) cbs_.on_wake();
+            return 0;
+
+        case WM_DROPFILES: {
+            HDROP hdrop = reinterpret_cast<HDROP>(wParam);
+            UINT count = DragQueryFileW(hdrop, 0xFFFFFFFFu, nullptr, 0);
+            std::vector<std::string> paths;
+            paths.reserve(count);
+            for (UINT i = 0; i < count; ++i) {
+                UINT len = DragQueryFileW(hdrop, i, nullptr, 0);
+                if (len > 0) {
+                    std::wstring buf(len + 1, L'\0');
+                    DragQueryFileW(hdrop, i, buf.data(), len + 1);
+                    paths.push_back(wide_to_utf8(buf.c_str(), static_cast<int>(len)));
+                }
+            }
+            DragFinish(hdrop);
+            if (!paths.empty() && cbs_.on_file_drop) {
+                cbs_.on_file_drop(std::move(paths));
+            }
+            return 0;
+        }
+
+        case WM_TIMER:
+            if (wParam == kAnimTimerId && cbs_.on_paint) {
+                cbs_.on_paint();
+                return 0;
+            }
+            break;
+
+        case WM_CLOSE:
+            open_ = false;
+            if (cbs_.on_close) cbs_.on_close();
+            DestroyWindow(hwnd);
+            hwnd_ = nullptr;
+            return 0;
+
+        case WM_DESTROY:
+            open_ = false;
+            return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+} // namespace pui
+
+#endif // _WIN32

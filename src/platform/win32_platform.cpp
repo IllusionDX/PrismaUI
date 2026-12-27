@@ -1,0 +1,49 @@
+#ifdef _WIN32
+
+#include "platform_factory.h"
+
+#include <windows.h>
+#include "../gfx/d3d11_backend.h"
+#include "../gfx/gl3_backend.h"
+#include "../gfx/software_backend.h"
+#include "dwrite_rasterizer.h"
+#include "win32_window.h"
+
+namespace pui {
+
+std::unique_ptr<PlatformWindow> create_platform_window() {
+    return std::make_unique<Win32Window>();
+}
+
+std::unique_ptr<Renderer> create_platform_renderer(PlatformWindow& window, PreferredBackend preferred) {
+    HWND hwnd = static_cast<HWND>(window.native_handle());
+    if (preferred == PreferredBackend::OpenGL3) {
+        auto gl3 = std::make_unique<GL3Backend>();
+        if (gl3->initialize(hwnd, window.phys_width(), window.phys_height())) {
+            return gl3;
+        }
+    }
+    if (preferred == PreferredBackend::Auto || preferred == PreferredBackend::D3D11) {
+        auto d3d = std::make_unique<D3D11Backend>();
+        if (d3d->initialize(hwnd, window.phys_width(), window.phys_height())) {
+            return d3d;
+        }
+        if (preferred == PreferredBackend::Auto) {
+            auto gl3 = std::make_unique<GL3Backend>();
+            if (gl3->initialize(hwnd, window.phys_width(), window.phys_height())) {
+                return gl3;
+            }
+        }
+    }
+    auto soft = std::make_unique<SoftwareBackend>(hwnd);
+    soft->resize(window.phys_width(), window.phys_height());
+    return soft;
+}
+
+std::unique_ptr<FontRasterizer> create_platform_font_rasterizer() {
+    return std::make_unique<DWriteFontRasterizer>();
+}
+
+} // namespace pui
+
+#endif // _WIN32

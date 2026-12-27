@@ -1,0 +1,187 @@
+cmake_minimum_required(VERSION 3.20)
+project(PrismaUI LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+add_library(prismaui STATIC
+    src/input/actions.cpp
+    src/layout/flexbox.cpp
+    src/gfx/msdf_atlas.cpp
+    src/gfx/software_backend.cpp
+    src/text/glyph_cache.cpp
+    src/ui/div.cpp
+    src/ui/canvas.cpp
+    src/ui/text.cpp
+    src/ui/app.cpp
+)
+
+if (WIN32)
+    target_sources(prismaui PRIVATE
+        src/gfx/d3d11_backend.cpp
+        src/gfx/gl3_backend.cpp
+        src/platform/dwrite_rasterizer.cpp
+        src/platform/win32_platform.cpp
+        src/platform/win32_window.cpp
+    )
+    target_link_libraries(prismaui PUBLIC
+        user32 gdi32 shell32 comdlg32 d3d11 dxgi d3dcompiler opengl32 dwrite winmm dwmapi
+    )
+    target_compile_definitions(prismaui PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE)
+elseif (UNIX AND NOT APPLE)
+    find_package(PkgConfig REQUIRED)
+    pkg_check_modules(PUI_X11 x11)
+    pkg_check_modules(PUI_XI xi)
+    pkg_check_modules(PUI_WAYLAND wayland-client)
+    pkg_check_modules(PUI_WAYLAND_EGL wayland-egl)
+    pkg_check_modules(PUI_WAYLAND_PROTOCOLS wayland-protocols)
+    pkg_check_modules(PUI_FREETYPE freetype2)
+    pkg_check_modules(PUI_FONTCONFIG fontconfig)
+    pkg_check_modules(PUI_GL gl)
+    pkg_check_modules(PUI_EGL egl)
+
+    target_sources(prismaui PRIVATE
+        src/platform/linux_platform.cpp
+    )
+
+    if (PUI_X11_FOUND)
+        target_sources(prismaui PRIVATE src/platform/x11_window.cpp)
+        target_compile_definitions(prismaui PRIVATE PRISMAUI_HAS_X11)
+        target_include_directories(prismaui PRIVATE ${PUI_X11_INCLUDE_DIRS})
+        target_link_libraries(prismaui PUBLIC ${PUI_X11_LIBRARIES})
+        if (PUI_XI_FOUND)
+            target_compile_definitions(prismaui PRIVATE PRISMAUI_HAS_XI2)
+            target_include_directories(prismaui PRIVATE ${PUI_XI_INCLUDE_DIRS})
+            target_link_libraries(prismaui PUBLIC ${PUI_XI_LIBRARIES})
+        endif()
+    endif()
+
+    if (PUI_WAYLAND_FOUND)
+        target_sources(prismaui PRIVATE src/platform/wayland_window.cpp)
+        target_compile_definitions(prismaui PRIVATE PRISMAUI_HAS_WAYLAND)
+        target_include_directories(prismaui PRIVATE ${PUI_WAYLAND_INCLUDE_DIRS})
+        target_link_libraries(prismaui PUBLIC ${PUI_WAYLAND_LIBRARIES})
+
+        find_program(WAYLAND_SCANNER wayland-scanner)
+        if (WAYLAND_SCANNER AND PUI_WAYLAND_PROTOCOLS_FOUND)
+            pkg_get_variable(WL_PROTO_DIR wayland-protocols pkgdatadir)
+            set(XDG_SHELL_XML "${WL_PROTO_DIR}/stable/xdg-shell/xdg-shell.xml")
+            if (EXISTS "${XDG_SHELL_XML}")
+                set(XDG_SHELL_H "${CMAKE_CURRENT_BINARY_DIR}/xdg-shell-client-protocol.h")
+                set(XDG_SHELL_C "${CMAKE_CURRENT_BINARY_DIR}/xdg-shell-client-protocol.c")
+                add_custom_command(
+                    OUTPUT "${XDG_SHELL_H}" "${XDG_SHELL_C}"
+                    COMMAND ${WAYLAND_SCANNER} client-header "${XDG_SHELL_XML}" "${XDG_SHELL_H}"
+                    COMMAND ${WAYLAND_SCANNER} private-code "${XDG_SHELL_XML}" "${XDG_SHELL_C}"
+                    DEPENDS "${XDG_SHELL_XML}"
+                    COMMENT "Generating Wayland xdg-shell client protocol"
+                )
+                set_source_files_properties("${XDG_SHELL_C}" PROPERTIES LANGUAGE C)
+                enable_language(C)
+                target_sources(prismaui PRIVATE "${XDG_SHELL_C}")
+                target_include_directories(prismaui PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+                target_compile_definitions(prismaui PRIVATE PRISMAUI_HAS_WAYLAND_XDG)
+            endif()
+        endif()
+    endif()
+
+    if (PUI_FREETYPE_FOUND)
+        target_sources(prismaui PRIVATE src/platform/freetype_rasterizer.cpp)
+        target_compile_definitions(prismaui PRIVATE PRISMAUI_HAS_FREETYPE)
+        target_include_directories(prismaui PRIVATE ${PUI_FREETYPE_INCLUDE_DIRS})
+        target_link_libraries(prismaui PUBLIC ${PUI_FREETYPE_LIBRARIES})
+        if (PUI_FONTCONFIG_FOUND)
+            target_compile_definitions(prismaui PRIVATE PRISMAUI_HAS_FONTCONFIG)
+            target_include_directories(prismaui PRIVATE ${PUI_FONTCONFIG_INCLUDE_DIRS})
+            target_link_libraries(prismaui PUBLIC ${PUI_FONTCONFIG_LIBRARIES})
+        endif()
+    endif()
+
+    set(PUI_LINUX_HAS_GL3 OFF)
+    if (PUI_X11_FOUND AND PUI_GL_FOUND)
+        target_compile_definitions(prismaui PRIVATE PRISMAUI_HAS_GLX)
+        target_include_directories(prismaui PRIVATE ${PUI_GL_INCLUDE_DIRS})
+        target_link_libraries(prismaui PUBLIC ${PUI_GL_LIBRARIES})
+        set(PUI_LINUX_HAS_GL3 ON)
+    endif()
+    if (PUI_WAYLAND_FOUND AND PUI_WAYLAND_EGL_FOUND AND PUI_EGL_FOUND AND PUI_GL_FOUND)
+        target_compile_definitions(prismaui PRIVATE PRISMAUI_HAS_EGL)
+        target_include_directories(prismaui PRIVATE ${PUI_WAYLAND_EGL_INCLUDE_DIRS} ${PUI_EGL_INCLUDE_DIRS} ${PUI_GL_INCLUDE_DIRS})
+        target_link_libraries(prismaui PUBLIC ${PUI_WAYLAND_EGL_LIBRARIES} ${PUI_EGL_LIBRARIES} ${PUI_GL_LIBRARIES})
+        set(PUI_LINUX_HAS_GL3 ON)
+    endif()
+    if (PUI_LINUX_HAS_GL3)
+        target_sources(prismaui PRIVATE src/gfx/gl3_linux_backend.cpp)
+    endif()
+elseif (EMSCRIPTEN)
+    option(PRISMAUI_ENABLE_WEBGPU "Enable WebGPU backend under Emscripten" ON)
+    target_sources(prismaui PRIVATE
+        src/gfx/webgl2_backend.cpp
+        src/platform/wasm_font_rasterizer.cpp
+        src/platform/wasm_platform.cpp
+        src/platform/wasm_window.cpp
+    )
+    target_link_options(prismaui PUBLIC
+        -sUSE_WEBGL2=1
+        -sFULL_ES3=1
+        -sALLOW_MEMORY_GROWTH=1
+    )
+    if (PRISMAUI_ENABLE_WEBGPU)
+        target_sources(prismaui PRIVATE src/gfx/webgpu_backend.cpp)
+        target_compile_definitions(prismaui PRIVATE PRISMAUI_HAS_WEBGPU)
+        target_link_options(prismaui PUBLIC -sUSE_WEBGPU=1)
+    endif()
+elseif (APPLE)
+    enable_language(OBJCXX)
+    target_sources(prismaui PRIVATE
+        src/gfx/metal_backend.mm
+        src/platform/cocoa_window.mm
+        src/platform/coretext_rasterizer.mm
+        src/platform/macos_platform.mm
+    )
+    set_source_files_properties(
+        src/gfx/metal_backend.mm
+        src/platform/cocoa_window.mm
+        src/platform/coretext_rasterizer.mm
+        src/platform/macos_platform.mm
+        PROPERTIES COMPILE_FLAGS "-fobjc-arc"
+    )
+    target_link_libraries(prismaui PUBLIC
+        "-framework Cocoa"
+        "-framework Metal"
+        "-framework QuartzCore"
+        "-framework CoreText"
+        "-framework CoreGraphics"
+        "-framework Foundation"
+    )
+endif()
+
+target_include_directories(prismaui PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+
+if (MSVC)
+    target_compile_options(prismaui PRIVATE /W4 /permissive- /utf-8)
+else()
+    target_compile_options(prismaui PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
+# Interactive studio demo (Flexbox + live splitters + zero-copy custom GPU/CPU canvas)
+if (WIN32)
+    add_executable(prismaui_studio_demo WIN32 examples/studio_demo.cpp)
+else()
+    add_executable(prismaui_studio_demo examples/studio_demo.cpp)
+endif()
+target_link_libraries(prismaui_studio_demo PRIVATE prismaui)
+if (EMSCRIPTEN)
+    set_target_properties(prismaui_studio_demo PROPERTIES SUFFIX ".html")
+endif()
+
+# Headless C++17 unit test suite
+enable_testing()
+add_executable(prismaui_tests
+    tests/prismaui_tests.cpp
+)
+target_link_libraries(prismaui_tests PRIVATE prismaui)
+add_test(NAME prismaui_tests COMMAND prismaui_tests)

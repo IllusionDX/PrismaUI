@@ -1,0 +1,1045 @@
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <thread>
+#include <vector>
+
+#include "prismaui/prismaui.h"
+#include "../src/gfx/software_backend.h"
+#ifdef _WIN32
+#include "../src/gfx/d3d11_backend.h"
+#include "../src/gfx/gl3_backend.h"
+#include "../src/platform/dwrite_rasterizer.h"
+#endif
+
+using namespace pui;
+
+namespace {
+
+int g_failed = 0;
+
+void check(bool cond, const char* expr, int line) {
+    if (!cond) {
+        std::fprintf(stderr, "FAIL line %d: %s\n", line, expr);
+        ++g_failed;
+    }
+}
+
+#define CHECK(expr) check((expr), #expr, __LINE__)
+#define CHECK_NEAR(a, b, eps) CHECK(std::fabs((a) - (b)) <= (eps))
+
+class HeadlessWindow : public Window {
+public:
+    explicit HeadlessWindow(GpuContext& gpu) : gpu_(gpu) {}
+    Size viewport_size() const override { return {800, 600}; }
+    float dpi_scale() const override { return 1.0f; }
+    GpuContext& gpu() override { return gpu_; }
+    Vec2 mouse_position() const override { return mouse_; }
+    void set_cursor(CursorKind c) override { cursor_ = c; }
+    void capture_mouse(uint64_t id) override { captured_ = id; }
+    void release_mouse() override { captured_ = 0; }
+    uint64_t captured_hitbox() const override { return captured_; }
+    void request_redraw() override {}
+
+    Vec2 mouse_{};
+    CursorKind cursor_ = CursorKind::Default;
+    uint64_t captured_ = 0;
+private:
+    GpuContext& gpu_;
+};
+
+void test_frame_arena() {
+    FrameArena arena(256);
+    int* a = arena.create<int>(42);
+    double* b = arena.create<double>(3.14);
+    CHECK(*a == 42);
+    CHECK_NEAR(*b, 3.14, 1e-6);
+    CHECK(arena.bytes_used() >= sizeof(int) + sizeof(double));
+    arena.reset();
+    CHECK(arena.bytes_used() == 0);
+}
+
+void test_flexbox_three_column_studio_layout() {
+    LayoutTree tree;
+    FlexStyle root_s{};
+    root_s.direction = FlexDirection::Row;
+    root_s.width = Length::percent(100.0f);
+    root_s.height = Length::percent(100.0f);
+    auto root = tree.add_node(root_s);
+
+    FlexStyle left_s{};  left_s.width = Length::px(200); left_s.height = Length::percent(100);
+    FlexStyle sp1_s{};   sp1_s.width = Length::px(3);    sp1_s.height = Length::percent(100);
+    FlexStyle mid_s{};   mid_s.flex_grow = 1.0f;         mid_s.height = Length::percent(100);
+    FlexStyle sp2_s{};   sp2_s.width = Length::px(3);    sp2_s.height = Length::percent(100);
+    FlexStyle right_s{}; right_s.width = Length::px(240); right_s.height = Length::percent(100);
+
+    auto left  = tree.add_node(left_s, root);
+    auto sp1   = tree.add_node(sp1_s, root);
+    auto mid   = tree.add_node(mid_s, root);
+    auto sp2   = tree.add_node(sp2_s, root);
+    auto right = tree.add_node(right_s, root);
+
+    tree.compute(root, {1000.0f, 600.0f});
+
+    CHECK_NEAR(tree.bounds(left).x, 0.0f, 0.01f);
+    CHECK_NEAR(tree.bounds(left).w, 200.0f, 0.01f);
+    CHECK_NEAR(tree.bounds(sp1).x, 200.0f, 0.01f);
+    CHECK_NEAR(tree.bounds(mid).x, 203.0f, 0.01f);
+    CHECK_NEAR(tree.bounds(mid).w, 554.0f, 0.01f); // 1000 - 200 - 3 - 3 - 240
+    CHECK_NEAR(tree.bounds(sp2).x, 757.0f, 0.01f);
+    CHECK_NEAR(tree.bounds(right).x, 760.0f, 0.01f);
+    CHECK_NEAR(tree.bounds(right).w, 240.0f, 0.01f);
+}
+
+void test_flexbox_gap_padding_and_justify() {
+    LayoutTree tree;
+    FlexStyle root_s{};
+    root_s.direction = FlexDirection::Row;
+    root_s.width = Length::px(400);
+    root_s.height = Length::px(100);
+    root_s.padding = Edges::all(10);
+    root_s.gap = 20;
+    root_s.justify_content = JustifyContent::Center;
+    root_s.align_items = AlignItems::Center;
+    auto root = tree.add_node(root_s);
+
+    FlexStyle c_s{};
+    c_s.width = Length::px(50);
+    c_s.height = Length::px(40);
+    auto c1 = tree.add_node(c_s, root);
+    auto c2 = tree.add_node(c_s, root);
+
+    tree.compute(root, {400, 100});
+    // inner_w = 380, used = 50 + 20 + 50 = 120, free = 260, start = 10 + 130 = 140
+    CHECK_NEAR(tree.bounds(c1).x, 140.0f, 0.01f);
+    CHECK_NEAR(tree.bounds(c1).y, 30.0f, 0.01f); // 10 + (80 - 40)/2
+    CHECK_NEAR(tree.bounds(c2).x, 210.0f, 0.01f);
+}
+
+void test_div_and_custom_canvas_atomic_paint_and_z_order() {
+    SoftwareBackend backend;
+    backend.resize(400, 200);
+    HeadlessWindow win(backend);
+
+    // Create an external 4x4 bright green texture via the shared GpuContext
+    std::vector<uint8_t> green(4 * 4 * 4);
+    for (size_t i = 0; i < 16; ++i) {
+        green[i * 4 + 0] = 0x20; // R
+        green[i * 4 + 1] = 0xE0; // G
+        green[i * 4 + 2] = 0x40; // B
+        green[i * 4 + 3] = 0xFF; // A
+    }
+    TextureHandle tex = backend.create_rgba8_texture(4, 4, green.data());
+    CHECK(tex.valid());
+
+    bool prepaint_called = false;
+    bool paint_called = false;
+    Rect canvas_bounds{};
+
+    auto root = div()
+        .flex().flex_row().size_full().bg(rgb(0x141414))
+        .child(div().id(1).w(100).h_full().bg(rgb(0xC03030)))
+        .child(div().id(2).w(4).h_full().bg(rgb(0x5B8DD6))) // splitter highlight
+        .child(
+            canvas(
+                [&](Rect b, Window&, PrepaintContext& cx) {
+                    prepaint_called = true;
+                    canvas_bounds = b;
+                    Hitbox hb{};
+                    hb.id = 3;
+                    hb.bounds = b;
+                    hb.cursor = CursorKind::Crosshair;
+                    cx.hitboxes.insert(std::move(hb));
+                },
+                [&](Rect b, Scene& scene, PaintContext&) {
+                    paint_called = true;
+                    scene.paint_texture(b, tex);
+                }
+            ).flex_grow(1.0f).h_full()
+        );
+
+    LayoutTree layout;
+    LayoutContext lcx{layout};
+    auto root_id = root.request_layout(kInvalidLayoutNode, lcx);
+    layout.compute(root_id, {400, 200});
+
+    HitboxRegistry hitboxes;
+    PrepaintContext pcx{layout, hitboxes, {200, 100}, 0};
+    root.prepaint(layout.bounds(root_id), win, pcx);
+
+    Scene scene;
+    scene.clear({0, 0, 400, 200});
+    PaintContext paint_cx{layout, backend.gpu(), 1.0f, {200, 100}};
+    root.paint(layout.bounds(root_id), scene, paint_cx);
+
+    backend.render(scene, rgb(0x141414), 1.0f);
+
+    CHECK(prepaint_called);
+    CHECK(paint_called);
+    CHECK_NEAR(canvas_bounds.x, 104.0f, 0.01f);
+    CHECK_NEAR(canvas_bounds.w, 296.0f, 0.01f);
+
+    // Hitbox Z-order & cursor
+    const Hitbox* hit_canvas = hitboxes.top_hit({200, 100});
+    CHECK(hit_canvas != nullptr && hit_canvas->id == 3 && hit_canvas->cursor == CursorKind::Crosshair);
+    const Hitbox* hit_splitter = hitboxes.top_hit({102, 100});
+    CHECK(hit_splitter != nullptr && hit_splitter->id == 2);
+
+    // Exact atomic pixel verification (BGRA8 = 0xAARRGGBB):
+    // Left panel = #C03030, Splitter = #5B8DD6, Custom Canvas external texture = #20E040!
+    CHECK(backend.pixel_bgra(50, 100) == 0xFFC03030u);
+    CHECK(backend.pixel_bgra(102, 100) == 0xFF5B8DD6u);
+    CHECK(backend.pixel_bgra(200, 100) == 0xFF20E040u);
+
+    backend.destroy_texture(tex);
+    CHECK(!tex.valid());
+}
+
+void test_shadows_gradients_and_independent_corners() {
+    const Theme theme = Theme::dark();
+    SoftwareBackend backend;
+    backend.resize(200, 120);
+    HeadlessWindow win(backend);
+
+    auto root = div()
+        .flex().size_full().bg(rgb(0xFFFFFF)).items_center().justify_center()
+        .child(
+            div().w(100).h(60)
+                .bg_gradient_v(theme.accent, theme.success)
+                .rounded_corners(12.0f, 0.0f, 12.0f, 0.0f)
+                .shadow_md()
+        );
+
+    LayoutTree layout;
+    LayoutContext lcx{layout};
+    auto root_id = root.request_layout(kInvalidLayoutNode, lcx);
+    layout.compute(root_id, {200, 120});
+
+    HitboxRegistry hitboxes;
+    PrepaintContext pcx{layout, hitboxes, {}, 0};
+    root.prepaint(layout.bounds(root_id), win, pcx);
+
+    Scene scene;
+    scene.clear({0, 0, 200, 120});
+    PaintContext paint_cx{layout, backend.gpu(), 1.0f, {}};
+    root.paint(layout.bounds(root_id), scene, paint_cx);
+
+    backend.render(scene, rgb(0xFFFFFF), 1.0f);
+
+    // Shadow should darken pixels right below the card (card y is 30..90, so y=94 is in the shadow)
+    uint32_t below_card = backend.pixel_bgra(100, 94);
+    uint8_t below_r = static_cast<uint8_t>((below_card >> 16) & 0xFF);
+    CHECK(below_r < 245); // darkened by analytical drop shadow on white background
+
+    // Vertical gradient: top inside card (y=35) is bluer than bottom (y=85) which is greener
+    uint32_t top_px = backend.pixel_bgra(100, 35);
+    uint32_t bot_px = backend.pixel_bgra(100, 85);
+    uint8_t top_b = static_cast<uint8_t>(top_px & 0xFF);
+    uint8_t bot_g = static_cast<uint8_t>((bot_px >> 8) & 0xFF);
+    uint8_t top_g = static_cast<uint8_t>((top_px >> 8) & 0xFF);
+    CHECK(top_b > 180);
+    CHECK(bot_g > top_g);
+}
+
+void test_exponential_damping_converges_and_sleeps() {
+    const Theme theme = Theme::dark();
+    TransitionStore store;
+    constexpr uint64_t kBtn = 42;
+
+    // Initial frame seeds immediately without animation
+    store.begin_frame();
+    Color c0 = store.damp_color(kBtn, theme.bg_control, 18.0f, 0.016f);
+    store.end_frame();
+    CHECK(!store.has_active_animations());
+    CHECK_NEAR(c0.r, theme.bg_control.r, 0.001f);
+
+    // Target changes -> starts animating smoothly
+    store.begin_frame();
+    Color c1 = store.damp_color(kBtn, theme.accent, 18.0f, 0.016f);
+    store.end_frame();
+    CHECK(store.has_active_animations());
+    CHECK(c1.b > theme.bg_control.b && c1.b < theme.accent.b);
+
+    // After enough steps, converges and reports idle (sleep at 0% CPU/GPU)
+    Color last = c1;
+    for (int i = 0; i < 60; ++i) {
+        store.begin_frame();
+        last = store.damp_color(kBtn, theme.accent, 18.0f, 0.016f);
+        store.end_frame();
+    }
+    CHECK(!store.has_active_animations());
+    CHECK_NEAR(last.b, theme.accent.b, 0.001f);
+}
+
+void test_msdf_atlas_lookup_and_median_rendering() {
+    SoftwareBackend backend;
+    backend.resize(120, 120);
+    HeadlessWindow win(backend);
+
+    // Build a synthetic pre-baked 64x32 MSDF atlas (2 icons: 32x32 square on left, 32x32 circle on right).
+    // In MSDF, signed distance is mapped to [0..1] where 0.5 is the edge and px_range = 4.0.
+    constexpr int kAtlasW = 64, kAtlasH = 32;
+    constexpr float kPxRange = 4.0f;
+    std::vector<uint8_t> pixels(kAtlasW * kAtlasH * 4, 255);
+    for (int y = 0; y < kAtlasH; ++y) {
+        for (int x = 0; x < 32; ++x) {
+            // Left icon: centered 16x16 square (x in [8..24], y in [8..24])
+            float dx = std::abs((x + 0.5f) - 16.0f) - 8.0f;
+            float dy = std::abs((y + 0.5f) - 16.0f) - 8.0f;
+            float sd = -(std::max(dx, dy)); // positive inside, negative outside
+            float norm = std::clamp(0.5f + sd / kPxRange, 0.0f, 1.0f);
+            uint8_t v = static_cast<uint8_t>(std::lround(norm * 255.0f));
+            // Deliberately perturb R up and B down on interior while keeping median == v to test median3!
+            size_t idx = (static_cast<size_t>(y) * kAtlasW + x) * 4;
+            pixels[idx + 0] = static_cast<uint8_t>(std::min(255, static_cast<int>(v) + 12));
+            pixels[idx + 1] = v;
+            pixels[idx + 2] = static_cast<uint8_t>(std::max(0, static_cast<int>(v) - 12));
+            pixels[idx + 3] = 255;
+        }
+        for (int x = 32; x < 64; ++x) {
+            // Right icon: circle of radius 8 centered at (48, 16)
+            float rx = (x + 0.5f) - 48.0f;
+            float ry = (y + 0.5f) - 16.0f;
+            float sd = 8.0f - std::sqrt(rx * rx + ry * ry);
+            float norm = std::clamp(0.5f + sd / kPxRange, 0.0f, 1.0f);
+            uint8_t v = static_cast<uint8_t>(std::lround(norm * 255.0f));
+            size_t idx = (static_cast<size_t>(y) * kAtlasW + x) * 4;
+            pixels[idx + 0] = v;
+            pixels[idx + 1] = v;
+            pixels[idx + 2] = v;
+            pixels[idx + 3] = 255;
+        }
+    }
+
+    MsdfAtlas atlas;
+    bool loaded = atlas.load_from_rgba8(
+        backend.gpu(), kAtlasW, kAtlasH, pixels.data(), kPxRange,
+        {
+            {1, "square", {0.0f, 0.0f, 0.5f, 1.0f}},
+            {2, "circle", {0.5f, 0.0f, 0.5f, 1.0f}}
+        });
+    CHECK(loaded);
+    CHECK(atlas.icon_count() == 2);
+    CHECK(atlas.icon(1).valid());
+    CHECK(atlas.icon("square").valid());
+    CHECK(atlas.icon("circle").valid());
+    CHECK(!atlas.icon("missing").valid());
+
+    // Render upscaled 64x64 MSDF icon (2x atlas resolution) tinted #FF4080 on #101010 background
+    auto root = div()
+        .flex().size_full().bg(rgb(0x101010)).items_center().justify_center()
+        .child(icon(atlas.icon("square")).size(64).color(rgb(0xFF4080)));
+
+    LayoutTree layout;
+    LayoutContext lcx{layout};
+    auto root_id = root.request_layout(kInvalidLayoutNode, lcx);
+    layout.compute(root_id, {120, 120});
+
+    Scene scene;
+    scene.clear({0, 0, 120, 120});
+    PaintContext pcx{layout, backend.gpu(), 1.0f, {}};
+    root.paint(layout.bounds(root_id), scene, pcx);
+    backend.render(scene, rgb(0x101010), 1.0f);
+
+    // Center of icon (60, 60) must be solidly tinted #FF4080
+    CHECK(backend.pixel_bgra(60, 60) == 0xFFFF4080u);
+    // Corner of icon quad (30, 30) is outside the square SDF -> untouched background #101010
+    CHECK(backend.pixel_bgra(30, 30) == 0xFF101010u);
+}
+
+class MockFontRasterizer final : public FontRasterizer {
+public:
+    int rasterize_calls = 0;
+
+    FontMetrics measure_font(const FontKey& font, float /*dpi_scale*/) override {
+        return {font.size_px * 0.8f, font.size_px * 0.2f, font.size_px * 1.25f};
+    }
+
+    RasterizedGlyph rasterize_glyph(const FontKey& font, uint32_t codepoint, float dpi_scale) override {
+        ++rasterize_calls;
+        RasterizedGlyph g{};
+        g.metrics.advance_x = font.size_px * 0.6f;
+        if (codepoint <= 0x20u) return g;
+        int w = std::max(1, static_cast<int>(std::lround(font.size_px * 0.5f * dpi_scale)));
+        int h = std::max(1, static_cast<int>(std::lround(font.size_px * 0.7f * dpi_scale)));
+        g.metrics.width_px = w;
+        g.metrics.height_px = h;
+        g.metrics.bearing_x_px = 0.0f;
+        g.metrics.bearing_y_px = static_cast<float>(h);
+        g.alpha8.assign(static_cast<size_t>(w) * h, 255);
+        return g;
+    }
+};
+
+void test_glyph_cache_dpi_exact_and_reuse() {
+    SoftwareBackend backend;
+    backend.resize(200, 80);
+    HeadlessWindow win(backend);
+
+    MockFontRasterizer mock;
+    GlyphCache cache(mock, backend.gpu(), 256);
+    FontKey font{"TestSans", 16.0f, false};
+
+    // Layout "ABA" at 1.0x DPI -> 'A' and 'B' rasterized once each
+    TextLayout l1 = cache.layout_text("ABA", font, 1.0f);
+    CHECK(mock.rasterize_calls == 2);
+    CHECK(cache.cached_glyph_count() == 2);
+    CHECK(l1.glyphs.size() == 3);
+
+    // Repeating at 1.0x DPI hits cache (0 new rasterizations)
+    (void)cache.layout_text("AABB", font, 1.0f);
+    CHECK(mock.rasterize_calls == 2);
+
+    // Switching to 2.0x DPI rasterizes at exact 2x physical size and caches separately
+    const CachedGlyph& g1 = cache.get_glyph(font, 'A', 1.0f);
+    const CachedGlyph& g2 = cache.get_glyph(font, 'A', 2.0f);
+    CHECK(mock.rasterize_calls == 3);
+    CHECK(g2.metrics.width_px == g1.metrics.width_px * 2);
+    CHECK(g2.metrics.height_px == g1.metrics.height_px * 2);
+
+    // End-to-end TextElement paint into SoftwareBackend
+    auto root = div()
+        .flex().size_full().bg(rgb(0x101010)).p(10)
+        .child(text("A").family("TestSans").size(16.0f).color(rgb(0x40D0FF)));
+
+    LayoutTree layout;
+    LayoutContext lcx{layout, &cache, 1.0f};
+    auto root_id = root.request_layout(kInvalidLayoutNode, lcx);
+    layout.compute(root_id, {200, 80});
+
+    Scene scene;
+    scene.clear({0, 0, 200, 80});
+    PaintContext pcx{layout, backend.gpu(), 1.0f, {}, 0.016f, nullptr, &cache};
+    root.paint(layout.bounds(root_id), scene, pcx);
+    backend.render(scene, rgb(0x101010), 1.0f);
+
+    // Glyph 'A' starts at x=10, y=10 + (ascent - h) -> pixel (12, 16) must be tinted #40D0FF
+    CHECK(backend.pixel_bgra(12, 16) == 0xFF40D0FFu);
+}
+
+#ifdef _WIN32
+void test_dwrite_rasterizer_dpi_scaling() {
+    DWriteFontRasterizer dw;
+    CHECK(dw.is_valid());
+    FontKey font{"Segoe UI", 14.0f, false};
+    RasterizedGlyph g1 = dw.rasterize_glyph(font, 'A', 1.0f);
+    RasterizedGlyph g2 = dw.rasterize_glyph(font, 'A', 2.0f);
+    CHECK(g1.metrics.width_px > 0 && g1.metrics.height_px > 0);
+    CHECK(g2.metrics.width_px > g1.metrics.width_px);
+    CHECK(g2.metrics.height_px > g1.metrics.height_px);
+    bool has_ink = false;
+    for (uint8_t a : g2.alpha8) {
+        if (a > 128) { has_ink = true; break; }
+    }
+    CHECK(has_ink);
+}
+
+void test_d3d11_pipeline_initializes_on_desktop() {
+    // Creates a tiny hidden Win32 window and verifies D3D11Backend + FL10 instanced shaders compile & init!
+    HWND dummy = CreateWindowExW(0, L"STATIC", L"", WS_POPUP, 0, 0, 64, 64, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+    CHECK(dummy != nullptr);
+    D3D11Backend d3d;
+    bool ok = d3d.initialize(dummy, 64, 64);
+    CHECK(ok);
+
+    // Verify instanced batching: 100 TextureQuads + 20 MsdfIcons -> exactly 2 DrawInstanced calls!
+    std::vector<uint8_t> px(4 * 4 * 4, 255);
+    TextureHandle tex = d3d.create_rgba8_texture(4, 4, px.data());
+    CHECK(tex.valid());
+    Scene sc;
+    sc.clear({0, 0, 64, 64});
+    for (int i = 0; i < 100; ++i) {
+        sc.paint_texture({static_cast<float>(i % 32), 0.0f, 8.0f, 8.0f}, tex, {0, 0, 1, 1}, true, rgb(0xFFFFFF));
+    }
+    for (int i = 0; i < 20; ++i) {
+        sc.paint_msdf_icon({static_cast<float>(i % 32), 16.0f, 16.0f, 16.0f}, tex, {0, 0, 1, 1}, rgb(0x5B8DD6), 4.0f);
+    }
+    d3d.render(sc, rgb(0x141414), 1.0f);
+    CHECK(d3d.last_draw_call_count() == 2u);
+    d3d.destroy_texture(tex);
+    DestroyWindow(dummy);
+}
+
+void test_ui_surface_post_to_ui_from_worker_thread() {
+    HWND host = CreateWindowExW(0, L"STATIC", L"", WS_POPUP, 0, 0, 120, 80, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+    CHECK(host != nullptr);
+    UiSurface surface;
+    WindowOptions opts{};
+    opts.width = 120;
+    opts.height = 80;
+    opts.backend = PreferredBackend::Software;
+    bool attached = surface.attach_to_parent(host, opts, [](Window&) {
+        return div().size_full().bg(rgb(0x141414)).into_any();
+    });
+    CHECK(attached && surface.window() != nullptr);
+
+    int counter = 0;
+    std::thread worker([&]() {
+        surface.window()->post_to_ui([&]() { counter += 42; });
+    });
+    worker.join();
+    surface.drain_tasks();
+    CHECK(counter == 42);
+    DestroyWindow(host);
+}
+
+void test_gl3_backend_init_and_batched_rendering() {
+    HWND dummy = CreateWindowExW(0, L"STATIC", L"", WS_POPUP, 0, 0, 128, 128, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+    CHECK(dummy != nullptr);
+    GL3Backend gl3;
+    bool ok = gl3.initialize(dummy, 128, 128);
+    CHECK(ok);
+    CHECK(gl3.backend_kind() == GpuBackendKind::OpenGL3);
+
+    std::vector<uint8_t> px(4 * 4 * 4, 255);
+    TextureHandle tex = gl3.create_rgba8_texture(4, 4, px.data());
+    CHECK(tex.valid());
+
+    Scene sc;
+    sc.clear({0, 0, 128, 128});
+    // 10 rounded quads + shadow -> 1 batch
+    for (int i = 0; i < 10; ++i) {
+        sc.paint_quad({{static_cast<float>(i * 4), 0.0f, 32.0f, 24.0f}, rgb(0x282830), rgb(0x18181E),
+                       GradientDirection::Vertical, rgb(0x40404C), 1.0f, Corners::all(6.0f), true});
+    }
+    // 100 text glyph TextureQuads -> 1 batch
+    for (int i = 0; i < 100; ++i) {
+        sc.paint_texture({static_cast<float>(i % 64), 32.0f, 8.0f, 8.0f}, tex, {0, 0, 1, 1}, true, rgb(0xFFFFFF));
+    }
+    // 20 MSDF icons -> 1 batch
+    for (int i = 0; i < 20; ++i) {
+        sc.paint_msdf_icon({static_cast<float>(i % 64), 64.0f, 16.0f, 16.0f}, tex, {0, 0, 1, 1}, rgb(0x5B8DD6), 4.0f);
+    }
+
+    gl3.render(sc, rgb(0x141414), 1.0f);
+    CHECK(gl3.last_draw_call_count() == 3u);
+    CHECK(!gl3.has_gl_error());
+    gl3.destroy_texture(tex);
+    DestroyWindow(dummy);
+}
+#endif
+
+void test_actions_and_keybindings() {
+    SoftwareBackend backend;
+    HeadlessWindow win(backend);
+    ActionRegistry reg;
+
+    int open_count = 0;
+    int undo_count = 0;
+    reg.bind_key(KeyBinding("secondary-o", "editor::open"));
+    reg.bind_key(KeyBinding("ctrl-shift-z", "editor::redo", "canvas"));
+    reg.on_action("editor::open", [&](Window&) { ++open_count; });
+    reg.on_action("editor::redo", [&](Window&) { ++undo_count; });
+
+    // Ctrl+O dispatches global action
+    KeyEvent ctrl_o{'O', true, {false, true, false}};
+    CHECK(reg.handle_key(ctrl_o, win));
+    CHECK(open_count == 1);
+
+    // Ctrl+Shift+Z only dispatches in "canvas" context
+    KeyEvent ctrl_shift_z{'Z', true, {true, true, false}};
+    CHECK(!reg.handle_key(ctrl_shift_z, win, "sidebar"));
+    CHECK(undo_count == 0);
+    CHECK(reg.handle_key(ctrl_shift_z, win, "canvas"));
+    CHECK(undo_count == 1);
+}
+
+void test_string_id_hover_closure_focus_and_click() {
+    SoftwareBackend backend;
+    backend.resize(200, 80);
+    HeadlessWindow win(backend);
+    MockFontRasterizer mock;
+    GlyphCache cache(mock, backend.gpu(), 256);
+
+    int clicks = 0;
+    auto root = div()
+        .flex().flex_row().size_full().p_2().gap_2().bg(rgb(0x141414))
+        .child(
+            div().id("btn-inc").role(Role::Button).aria_label("Increment").tab_stop(true)
+                .w(80).h(40).bg(rgb(0x202020))
+                .hover([](StyleRef& s) { s.bg(rgb(0x4080FF)); })
+                .text_color(rgb(0xFFFFFF))
+                .child("Inc")
+                .on_click([&](ClickEvent&, Window&) { ++clicks; })
+        )
+        .child(
+            div().id("btn-reset").role(Role::Button).aria_label("Reset").tab_stop(true)
+                .w(80).h(40).bg(rgb(0x202020))
+                .child("Reset")
+        );
+
+    LayoutTree layout;
+    LayoutContext lcx{layout, &cache, 1.0f};
+    auto root_id = root.request_layout(kInvalidLayoutNode, lcx);
+    layout.compute(root_id, {200, 80});
+
+    // Hover over "btn-inc" at (20, 20)
+    HitboxRegistry hitboxes;
+    PrepaintContext pcx{layout, hitboxes, {20, 20}, 0, element_id("btn-inc"), false};
+    root.prepaint(layout.bounds(root_id), win, pcx);
+
+    const Hitbox* hb = hitboxes.find_by_id(element_id("btn-inc"));
+    CHECK(hb != nullptr);
+    CHECK(hb->role == Role::Button);
+    CHECK(hb->aria_label == "Increment");
+    CHECK(hb->tab_stop);
+
+    // Tab focus traversal cycles between btn-inc and btn-reset
+    CHECK(hitboxes.next_focus_id(element_id("btn-inc"), false) == element_id("btn-reset"));
+    CHECK(hitboxes.next_focus_id(element_id("btn-reset"), false) == element_id("btn-inc"));
+    CHECK(hitboxes.next_focus_id(element_id("btn-inc"), true) == element_id("btn-reset"));
+
+    // Click handler fires cleanly
+    ClickEvent ce{{20, 20}, {}, false};
+    hb->on_click(ce, win);
+    CHECK(clicks == 1);
+
+    // Paint verifies hover closure applied #4080FF background to btn-inc
+    Scene scene;
+    scene.clear({0, 0, 200, 80});
+    PaintContext paint_cx{layout, backend.gpu(), 1.0f, {20, 20}, 0.016f, nullptr, &cache};
+    root.paint(layout.bounds(root_id), scene, paint_cx);
+    backend.render(scene, rgb(0x141414), 1.0f);
+    CHECK(backend.pixel_bgra(70, 35) == 0xFF4080FFu);
+}
+
+void test_scroll_offset_clipping_and_hittest_primitive() {
+    SoftwareBackend backend;
+    backend.resize(120, 160);
+    HeadlessWindow win(backend);
+
+    float scroll_y = 0.0f;
+    float reported_content_h = 0.0f;
+
+    auto build_tree = [&]() {
+        auto scroller = div().id("list").flex().flex_col().w(120).h(100).bg(rgb(0x181818))
+            .overflow_y_scroll().scroll_y(scroll_y)
+            .on_layout([&](Rect, float ch) { reported_content_h = ch; })
+            .on_mouse_wheel([&](MouseWheelEvent& ev) {
+                scroll_y = std::clamp(scroll_y - ev.delta_y * 50.0f, 0.0f, 200.0f);
+                ev.handled = true;
+            });
+        for (int i = 0; i < 10; ++i) {
+            Color c = (i == 0) ? rgb(0xE03030) : (i == 5 ? rgb(0x30D050) : rgb(0x282828));
+            scroller.child(div().id(1000ull + static_cast<uint64_t>(i)).w_full().h(30).bg(c));
+        }
+        return div().flex().flex_col().size_full().bg(rgb(0x101010)).child(std::move(scroller));
+    };
+
+    // Frame 1: scroll_y = 0
+    {
+        auto root = build_tree();
+        LayoutTree layout;
+        LayoutContext lcx{layout};
+        auto root_id = root.request_layout(kInvalidLayoutNode, lcx);
+        layout.compute(root_id, {120, 160});
+
+        HitboxRegistry hitboxes;
+        PrepaintContext pcx{layout, hitboxes, {50, 15}, 0, 0, false, {0, 0, 120, 160}, {0, 0}};
+        root.prepaint(layout.bounds(root_id), win, pcx);
+
+        CHECK_NEAR(reported_content_h, 300.0f, 0.01f);
+        const Hitbox* h0 = hitboxes.top_hit({50, 15});
+        CHECK(h0 != nullptr && h0->id == 1000ull);
+        CHECK(hitboxes.find_by_id(1005ull) == nullptr);
+
+        // Wheel over Row 0 bubbles to scroll container ("list")
+        const Hitbox* wheel_target = hitboxes.top_wheel_hit({50, 15});
+        CHECK(wheel_target != nullptr && wheel_target->id == element_id("list"));
+
+        Scene scene;
+        scene.clear({0, 0, 120, 160});
+        PaintContext paint_cx{layout, backend.gpu(), 1.0f, {50, 15}};
+        root.paint(layout.bounds(root_id), scene, paint_cx);
+        backend.render(scene, rgb(0x101010), 1.0f);
+
+        CHECK(backend.pixel_bgra(50, 15) == 0xFFE03030u);
+        CHECK(backend.pixel_bgra(50, 125) == 0xFF101010u);
+    }
+
+    // Frame 2: scroll_y = 150 -> Row 5 (y=150..180) shifts to y=0..30, Row 0 is clipped out
+    scroll_y = 150.0f;
+    {
+        auto root = build_tree();
+        LayoutTree layout;
+        LayoutContext lcx{layout};
+        auto root_id = root.request_layout(kInvalidLayoutNode, lcx);
+        layout.compute(root_id, {120, 160});
+
+        HitboxRegistry hitboxes;
+        PrepaintContext pcx{layout, hitboxes, {50, 15}, 0, 0, false, {0, 0, 120, 160}, {0, 0}};
+        root.prepaint(layout.bounds(root_id), win, pcx);
+
+        const Hitbox* h5 = hitboxes.top_hit({50, 15});
+        CHECK(h5 != nullptr && h5->id == 1005ull);
+        CHECK(hitboxes.find_by_id(1000ull) == nullptr);
+
+        Scene scene;
+        scene.clear({0, 0, 120, 160});
+        PaintContext paint_cx{layout, backend.gpu(), 1.0f, {50, 15}};
+        root.paint(layout.bounds(root_id), scene, paint_cx);
+        backend.render(scene, rgb(0x101010), 1.0f);
+
+        CHECK(backend.pixel_bgra(50, 15) == 0xFF30D050u);
+        CHECK(backend.pixel_bgra(50, 125) == 0xFF101010u);
+    }
+}
+
+void test_absolute_clamping_dismiss_and_keyboard_primitives() {
+    SoftwareBackend backend;
+    backend.resize(400, 300);
+    HeadlessWindow win(backend);
+
+    int dismiss_count = 0;
+    uint32_t last_cp = 0;
+    uint32_t last_key = 0;
+
+    auto root = div()
+        .flex().size_full().bg(rgb(0x141414))
+        .child(
+            div().id("editor").tab_stop(true).role(Role::TextBox).w(200).h(30).bg(rgb(0x202020))
+                .on_key([&](KeyEvent& ev, Window&) { last_key = ev.key_code; ev.handled = true; })
+                .on_text_input([&](TextInputEvent& ev, Window&) { last_cp = ev.codepoint; ev.handled = true; })
+        )
+        .child(
+            div().id("backdrop").inset_0().on_dismiss([&]() { ++dismiss_count; })
+        )
+        .child(
+            div().id("popover").absolute().left(380).top(290).clamp_to_parent(true)
+                .w(180).h(80).bg(rgb(0x282828))
+        );
+
+    LayoutTree layout;
+    LayoutContext lcx{layout};
+    auto root_id = root.request_layout(kInvalidLayoutNode, lcx);
+    layout.compute(root_id, {400, 300});
+
+    HitboxRegistry hitboxes;
+    PrepaintContext pcx{layout, hitboxes, {200, 200}, 0, element_id("editor"), false, {0, 0, 400, 300}};
+    root.prepaint(layout.bounds(root_id), win, pcx);
+
+    // 1) Absolute popover clamped strictly inside 400x300 parent
+    const Hitbox* pop = hitboxes.find_by_id(element_id("popover"));
+    CHECK(pop != nullptr);
+    CHECK(pop->bounds.x >= 4.0f && pop->bounds.right() <= 396.5f);
+    CHECK(pop->bounds.y >= 4.0f && pop->bounds.bottom() <= 296.5f);
+
+    // 2) Dismiss primitive reachable via top_dismiss_hit
+    const Hitbox* dh = hitboxes.top_dismiss_hit();
+    CHECK(dh != nullptr && dh->id == element_id("backdrop"));
+    dh->on_dismiss();
+    CHECK(dismiss_count == 1);
+
+    // 3) Low-level on_key and on_text_input primitives on Div work for userland editors
+    const Hitbox* ed = hitboxes.find_by_id(element_id("editor"));
+    CHECK(ed != nullptr && ed->role == Role::TextBox && ed->tab_stop);
+    KeyEvent ke{key::Backspace, true, {}};
+    ed->on_key(ke, win);
+    CHECK(ke.handled && last_key == key::Backspace);
+    TextInputEvent te{0x00F1u, false}; // 'ñ'
+    ed->on_text_input(te, win);
+    CHECK(te.handled && last_cp == 0x00F1u);
+}
+
+void test_text_layout_hit_test_x_and_word_wrap() {
+    SoftwareBackend backend;
+    MockFontRasterizer mock;
+    GlyphCache cache(mock, backend.gpu(), 256);
+    FontKey font{"TestSans", 10.0f, false}; // advance = 6.0f per codepoint
+
+    // Multi-byte UTF-8 "AñB" -> byte offsets: 'A'=[0,1), 'ñ'=[1,3), 'B'=[3,4)
+    TextLayout tl = cache.layout_text("A\xC3\xB1""B", font, 1.0f);
+    CHECK(tl.clusters.size() == 3);
+    CHECK(tl.hit_test_x(0.0f) == 0);
+    CHECK(tl.hit_test_x(2.0f) == 0);
+    CHECK(tl.hit_test_x(4.0f) == 1);  // after 'A' midpoint
+    CHECK(tl.hit_test_x(10.0f) == 3); // after 'ñ' midpoint (byte 3, never byte 2!)
+    CHECK(tl.hit_test_x(50.0f) == 4); // past end
+
+    // Word wrap: 6px per char, max_width = 50px (~8 chars per line)
+    TextLayout wrapped = cache.layout_text_wrapped("hello world from prismaui", font, 1.0f, 50.0f);
+    CHECK(wrapped.line_count >= 3);
+    CHECK(wrapped.size.width <= 50.1f);
+    CHECK(wrapped.size.height >= 3.0f * 12.5f - 0.1f);
+}
+
+void test_software_backend_1280x760_studio_frame_performance() {
+    const Theme theme = Theme::dark();
+    SoftwareBackend backend;
+    backend.resize(1280, 760);
+
+    // Simulate a realistic full 1280x760 studio frame: dark gradient backdrop, 2 side panels with
+    // rounded bordered cards + shadows, a 720x520 document texture + 28px drop shadow, and 120 glyphs.
+    std::vector<uint8_t> doc(720 * 520 * 4, 240);
+    TextureHandle doc_tex = backend.create_rgba8_texture(720, 520, doc.data());
+    std::vector<uint8_t> atlas(64 * 64 * 4, 255);
+    TextureHandle glyph_tex = backend.create_rgba8_texture(64, 64, atlas.data());
+
+    Scene sc;
+    sc.clear({0, 0, 1280, 760});
+    // Full-screen gradient backdrop
+    QuadPrimitive bg{};
+    bg.bounds = {0, 0, 1280, 760};
+    bg.background = theme.bg_canvas;
+    bg.background_end = theme.bg_surface;
+    bg.gradient = GradientDirection::Vertical;
+    sc.paint_quad(bg);
+    // Left & right studio panels with rounded cards & shadows
+    for (float px : {0.0f, 1040.0f}) {
+        sc.paint_quad({{px, 34, 240, 702}, theme.bg_panel, theme.bg_panel, GradientDirection::None, theme.border_subtle, 1.0f, {}, true});
+        sc.paint_shadow({{px + 12, 80, 216, 520}, Corners::all(8.0f), {{0, 4}, 10.0f, -1.0f, {0, 0, 0, 0.42f}}});
+        sc.paint_quad({{px + 12, 80, 216, 520}, theme.bg_elevated, theme.bg_surface, GradientDirection::Vertical, theme.border_subtle, 1.0f, Corners::all(8.0f), true});
+        for (int i = 0; i < 12; ++i) {
+            sc.paint_quad({{px + 20, 92.0f + i * 34.0f, 200, 28}, theme.bg_control, theme.bg_control, GradientDirection::None, theme.border, 1.0f, Corners::all(6.0f), true});
+        }
+    }
+    // Document shadow + 720x520 document texture
+    sc.paint_shadow({{280, 120, 720, 520}, Corners::all(2.0f), {{0, 10}, 28.0f, 0.0f, {0, 0, 0, 0.55f}}});
+    sc.paint_texture({280, 120, 720, 520}, doc_tex);
+    // 120 tinted text glyph quads
+    for (int i = 0; i < 120; ++i) {
+        sc.paint_texture({28.0f + (i % 20) * 8.0f, 100.0f + (i / 20) * 34.0f, 7.0f, 12.0f},
+                         glyph_tex, {0, 0, 0.125f, 0.25f}, true, theme.text);
+    }
+
+    // 1) Measure full-frame SSE2 rasterization (forcing full_dirty each frame)
+    backend.render(sc, theme.bg_surface, 1.0f);
+    auto t0 = std::chrono::steady_clock::now();
+    constexpr int kFrames = 10;
+    for (int f = 0; f < kFrames; ++f) {
+        backend.invalidate_all();
+        backend.render(sc, theme.bg_surface, 1.0f);
+    }
+    auto t1 = std::chrono::steady_clock::now();
+    double full_ms = std::chrono::duration<double, std::milli>(t1 - t0).count() / kFrames;
+    std::printf("  [Bench] SoftwareBackend 1280x760 FULL frame (SSE2): %.2f ms (%.0f FPS)\n",
+                full_ms, 1000.0 / std::max(0.01, full_ms));
+    CHECK(full_ms < 16.0);
+
+    // 2) Measure dirty-rect partial update (toggling hover color on 1 single 200x28 button!)
+    Scene sc_hover = sc;
+    // Rebuild with one button highlighted
+    auto build_scene = [&](Color btn0_color) {
+        Scene s;
+        s.clear({0, 0, 1280, 760});
+        s.paint_quad(bg);
+        for (float px : {0.0f, 1040.0f}) {
+            s.paint_quad({{px, 34, 240, 702}, theme.bg_panel, theme.bg_panel, GradientDirection::None, theme.border_subtle, 1.0f, {}, true});
+            s.paint_shadow({{px + 12, 80, 216, 520}, Corners::all(8.0f), {{0, 4}, 10.0f, -1.0f, {0, 0, 0, 0.42f}}});
+            s.paint_quad({{px + 12, 80, 216, 520}, theme.bg_elevated, theme.bg_surface, GradientDirection::Vertical, theme.border_subtle, 1.0f, Corners::all(8.0f), true});
+            for (int i = 0; i < 12; ++i) {
+                Color c = (px == 0.0f && i == 0) ? btn0_color : theme.bg_control;
+                s.paint_quad({{px + 20, 92.0f + i * 34.0f, 200, 28}, c, c, GradientDirection::None, theme.border, 1.0f, Corners::all(6.0f), true});
+            }
+        }
+        s.paint_shadow({{280, 120, 720, 520}, Corners::all(2.0f), {{0, 10}, 28.0f, 0.0f, {0, 0, 0, 0.55f}}});
+        s.paint_texture({280, 120, 720, 520}, doc_tex);
+        return s;
+    };
+
+    Scene s_idle = build_scene(theme.bg_control);
+    Scene s_hot  = build_scene(theme.accent);
+    backend.invalidate_all();
+    backend.render(s_idle, theme.bg_surface, 1.0f);
+
+    auto td0 = std::chrono::steady_clock::now();
+    for (int f = 0; f < 20; ++f) {
+        backend.render((f & 1) ? s_idle : s_hot, theme.bg_surface, 1.0f);
+    }
+    auto td1 = std::chrono::steady_clock::now();
+    double dirty_ms = std::chrono::duration<double, std::milli>(td1 - td0).count() / 20.0;
+    std::printf("  [Bench] SoftwareBackend 1280x760 DIRTY-RECT hover:  %.3f ms (%.0f FPS)\n",
+                dirty_ms, 1000.0 / std::max(0.001, dirty_ms));
+
+    // Verify dirty rect was tightly scoped to the single 200x28 button (not full 1280x760!)
+    Rect dr = backend.last_dirty_rect_px();
+    CHECK(dr.w <= 205.0f && dr.h <= 32.0f);
+    CHECK(dirty_ms < 1.0);
+
+    // Verify exact pixel update on the hovered button
+    backend.render(s_hot, theme.bg_surface, 1.0f);
+    CHECK(backend.pixel_bgra(100, 106) == 0xFF3B82F6u);
+
+    backend.destroy_texture(doc_tex);
+    backend.destroy_texture(glyph_tex);
+}
+
+void test_rounded_sdf_clip_elision_and_focus_visible() {
+    SoftwareBackend backend;
+    backend.resize(120, 120);
+    HeadlessWindow win(backend);
+
+    // 1) Rounded SDF clip: 100x100 container with radius 24 clips its solid red child at corners!
+    {
+        auto root = div().flex().size_full().bg(rgb(0x101010)).items_center().justify_center()
+            .child(
+                div().w(100).h(100).rounded(24).overflow_hidden()
+                    .child(div().size_full().bg(rgb(0xE02020)))
+            );
+        LayoutTree layout;
+        LayoutContext lcx{layout};
+        auto root_id = root.request_layout(kInvalidLayoutNode, lcx);
+        layout.compute(root_id, {120, 120});
+        HitboxRegistry hb;
+        PrepaintContext pcx{layout, hb, {}, 0, 0, false, {0, 0, 120, 120}};
+        root.prepaint(layout.bounds(root_id), win, pcx);
+        Scene sc;
+        sc.clear({0, 0, 120, 120});
+        PaintContext paint_cx{layout, backend.gpu(), 1.0f, {}};
+        root.paint(layout.bounds(root_id), sc, paint_cx);
+        backend.invalidate_all();
+        backend.render(sc, rgb(0x101010), 1.0f);
+
+        // Center (60, 60) is red; top-left corner of child (12, 12) is clipped by radius 24 -> #101010!
+        CHECK(backend.pixel_bgra(60, 60) == 0xFFE02020u);
+        CHECK(backend.pixel_bgra(12, 12) == 0xFF101010u);
+    }
+
+    // 2) Focus-visible: keyboard focus shows #6BA4FF focus ring, mouse focus does NOT!
+    auto render_focus = [&](bool focus_vis) {
+        auto root = div().flex().size_full().bg(rgb(0x101010))
+            .child(div().id("fbtn").tab_stop(true).w(80).h(40).bg(rgb(0x202020)));
+        LayoutTree layout;
+        LayoutContext lcx{layout};
+        auto root_id = root.request_layout(kInvalidLayoutNode, lcx);
+        layout.compute(root_id, {120, 120});
+        HitboxRegistry hb;
+        PrepaintContext pcx{layout, hb, {}, 0, element_id("fbtn"), focus_vis, {0, 0, 120, 120}};
+        root.prepaint(layout.bounds(root_id), win, pcx);
+        Scene sc;
+        sc.clear({0, 0, 120, 120});
+        PaintContext paint_cx{layout, backend.gpu(), 1.0f, {}};
+        root.paint(layout.bounds(root_id), sc, paint_cx);
+        backend.invalidate_all();
+        backend.render(sc, rgb(0x101010), 1.0f);
+        return backend.pixel_bgra(1, 20); // left border pixel of button
+    };
+    CHECK(render_focus(false) == 0xFF202020u); // mouse click -> no focus ring
+    CHECK(render_focus(true)  == 0xFF6BA4FFu); // Tab keyboard -> focus ring visible!
+
+    // 3) Text elision truncates cleanly within max_width with "..."
+    MockFontRasterizer mock;
+    GlyphCache cache(mock, backend.gpu(), 256);
+    FontKey font{"TestSans", 10.0f, false}; // 6px per char
+    TextLayout elided = cache.layout_text_elided("Hello World From PrismaUI", font, 1.0f, 50.0f);
+    CHECK(elided.size.width <= 50.1f);
+    CHECK(elided.clusters.size() <= 8);
+}
+
+void test_status_and_log_callback() {
+    Status ok = Status::Ok();
+    CHECK(ok.ok());
+    CHECK(static_cast<bool>(ok));
+    CHECK(ok.code == StatusCode::Ok);
+
+    Status lost = Status::error(StatusCode::DeviceLost, "D3D11 device reset");
+    CHECK(!lost.ok());
+    CHECK(lost.code == StatusCode::DeviceLost);
+    CHECK(lost.message == "D3D11 device reset");
+
+    // Per-instance log callback (zero globals) + opt-in WinTab defaults to false
+    WindowOptions opts{};
+    CHECK(opts.enable_wintab == false);
+    int log_hits = 0;
+    LogLevel last_lvl = LogLevel::Debug;
+    std::string last_msg;
+    opts.log_callback = [&](LogLevel lvl, std::string_view msg) {
+        ++log_hits;
+        last_lvl = lvl;
+        last_msg = std::string(msg);
+    };
+    opts.log_callback(LogLevel::Warning, "Degrading to Software");
+    CHECK(log_hits == 1);
+    CHECK(last_lvl == LogLevel::Warning);
+    CHECK(last_msg == "Degrading to Software");
+
+    // SoftwareBackend::present returns Status::Ok()
+    SoftwareBackend backend;
+    backend.resize(32, 32);
+    CHECK(backend.present(false).ok());
+}
+
+void test_pointer_event_and_coalesced_samples() {
+    SoftwareBackend backend;
+    backend.resize(200, 200);
+    HeadlessWindow win(backend);
+
+    size_t received_samples = 0;
+    PointerType received_type = PointerType::Mouse;
+    float max_pressure = 0.0f;
+
+    auto root = div().id("tablet-canvas").w(200).h(200)
+        .on_pointer([&](PointerEvent& ev) {
+            received_type = ev.pointer_type;
+            received_samples = ev.coalesced.size();
+            for (const auto& s : ev.coalesced) {
+                max_pressure = std::max(max_pressure, s.pressure);
+            }
+            ev.handled = true;
+        });
+
+    LayoutTree layout;
+    LayoutContext lcx{layout};
+    auto root_id = root.request_layout(kInvalidLayoutNode, lcx);
+    layout.compute(root_id, {200, 200});
+    HitboxRegistry hb;
+    PrepaintContext pcx{layout, hb, {50, 50}, 0, 0, false, {0, 0, 200, 200}};
+    root.prepaint(layout.bounds(root_id), win, pcx);
+
+    const Hitbox* hit = hb.top_hit({50, 50});
+    CHECK(hit != nullptr);
+    CHECK(static_cast<bool>(hit->on_pointer));
+
+    PointerEvent pe{};
+    pe.pointer_id = 7;
+    pe.pointer_type = PointerType::Pen;
+    pe.action = PointerAction::Move;
+    pe.is_primary = true;
+    pe.buttons_mask = pointer_buttons::Left;
+    pe.coalesced.push_back({{40, 50}, 0.25f, 10.0f, -5.0f, 0.0f, 1000});
+    pe.coalesced.push_back({{45, 50}, 0.60f, 12.0f, -4.0f, 0.0f, 5000});
+    pe.coalesced.push_back({{50, 50}, 0.85f, 14.0f, -3.0f, 0.0f, 9000});
+    pe.sample = pe.coalesced.back();
+    hit->on_pointer(pe);
+
+    CHECK(pe.handled);
+    CHECK(received_type == PointerType::Pen);
+    CHECK(received_samples == 3);
+    CHECK(std::abs(max_pressure - 0.85f) < 1e-4f);
+}
+
+} // namespace
+
+int main() {
+    test_frame_arena();
+    test_flexbox_three_column_studio_layout();
+    test_flexbox_gap_padding_and_justify();
+    test_div_and_custom_canvas_atomic_paint_and_z_order();
+    test_shadows_gradients_and_independent_corners();
+    test_exponential_damping_converges_and_sleeps();
+    test_msdf_atlas_lookup_and_median_rendering();
+    test_glyph_cache_dpi_exact_and_reuse();
+#ifdef _WIN32
+    test_dwrite_rasterizer_dpi_scaling();
+    test_d3d11_pipeline_initializes_on_desktop();
+    test_ui_surface_post_to_ui_from_worker_thread();
+    test_gl3_backend_init_and_batched_rendering();
+#endif
+    test_actions_and_keybindings();
+    test_string_id_hover_closure_focus_and_click();
+    test_scroll_offset_clipping_and_hittest_primitive();
+    test_absolute_clamping_dismiss_and_keyboard_primitives();
+    test_text_layout_hit_test_x_and_word_wrap();
+    test_software_backend_1280x760_studio_frame_performance();
+    test_rounded_sdf_clip_elision_and_focus_visible();
+    test_status_and_log_callback();
+    test_pointer_event_and_coalesced_samples();
+
+    if (g_failed == 0) {
+        std::printf("PrismaUI tests: ALL PASSED (21/21)\n");
+        return 0;
+    }
+    std::fprintf(stderr, "PrismaUI tests: %d FAILED\n", g_failed);
+    return 1;
+}
