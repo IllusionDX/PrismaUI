@@ -5,10 +5,7 @@
 #include <cmath>
 #include <cstring>
 
-#if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
-#define PUI_HAS_SSE2 1
-#include <emmintrin.h>
-#endif
+
 
 #ifdef _WIN32
 #include <windows.h>
@@ -68,16 +65,12 @@ inline float half_to_float(uint16_t h) noexcept {
     return out;
 }
 
-inline void convert_row_to_rgba8(TextureFormat fmt, const uint8_t* src, uint8_t* dst_rgba8, int pixel_count) {
+inline void convert_row_to_rgba8(const SoftwareSimdOps& simd,
+                                 TextureFormat fmt, const uint8_t* src, uint8_t* dst_rgba8, int pixel_count) {
     if (fmt == TextureFormat::Rgba8Unorm) {
         std::memcpy(dst_rgba8, src, static_cast<size_t>(pixel_count) * 4);
     } else if (fmt == TextureFormat::Bgra8Unorm) {
-        for (int i = 0; i < pixel_count; ++i) {
-            dst_rgba8[i * 4 + 0] = src[i * 4 + 2];
-            dst_rgba8[i * 4 + 1] = src[i * 4 + 1];
-            dst_rgba8[i * 4 + 2] = src[i * 4 + 0];
-            dst_rgba8[i * 4 + 3] = src[i * 4 + 3];
-        }
+        simd.swizzle_bgra_to_rgba(src, dst_rgba8, pixel_count);
     } else if (fmt == TextureFormat::Rgba16Float) {
         for (int i = 0; i < pixel_count; ++i) {
             uint16_t ch[4]{};
@@ -134,59 +127,6 @@ inline void blend_premul_u8(uint32_t& dst_px, uint8_t pr, uint8_t pg, uint8_t pb
     uint32_t da = (dst >> 24) & 0xFFu;
     uint32_t oa = (da == 255u) ? 255u : (sa + (((da * inv + 128u) + ((da * inv + 128u) >> 8)) >> 8));
     dst_px = ob | (og << 8) | (or_ << 16) | (std::min<uint32_t>(255u, oa) << 24);
-}
-
-inline void fill_span_u8(uint32_t* row, int x0, int x1, uint8_t sr, uint8_t sg, uint8_t sb, uint8_t sa,
-                         bool in_transparent_layer = false) {
-    if (x1 <= x0 || sa == 0) return;
-    int x = x0;
-    if (sa == 255) {
-        uint32_t px = pack_bgra(sr, sg, sb, 255);
-#ifdef PUI_HAS_SSE2
-        __m128i vpx = _mm_set1_epi32(static_cast<int>(px));
-        for (; x + 8 <= x1; x += 8) {
-            _mm_storeu_si128(reinterpret_cast<__m128i*>(row + x), vpx);
-            _mm_storeu_si128(reinterpret_cast<__m128i*>(row + x + 4), vpx);
-        }
-        for (; x + 4 <= x1; x += 4) {
-            _mm_storeu_si128(reinterpret_cast<__m128i*>(row + x), vpx);
-        }
-#endif
-        for (; x < x1; ++x) row[x] = px;
-        return;
-    }
-
-    if (!in_transparent_layer) {
-#ifdef PUI_HAS_SSE2
-        const uint16_t inv16 = static_cast<uint16_t>(255u - sa);
-        const __m128i v_zero = _mm_setzero_si128();
-        const __m128i v_inv = _mm_set1_epi16(static_cast<short>(inv16));
-        const __m128i v_src_add = _mm_setr_epi16(
-            static_cast<short>(sb * sa + 128u), static_cast<short>(sg * sa + 128u),
-            static_cast<short>(sr * sa + 128u), static_cast<short>(255u * 255u),
-            static_cast<short>(sb * sa + 128u), static_cast<short>(sg * sa + 128u),
-            static_cast<short>(sr * sa + 128u), static_cast<short>(255u * 255u));
-        const __m128i v_alpha_mask = _mm_set1_epi32(static_cast<int>(0xFF000000u));
-
-        for (; x + 4 <= x1; x += 4) {
-            __m128i dst = _mm_loadu_si128(reinterpret_cast<const __m128i*>(row + x));
-            __m128i lo = _mm_unpacklo_epi8(dst, v_zero);
-            __m128i hi = _mm_unpackhi_epi8(dst, v_zero);
-
-            __m128i tlo = _mm_add_epi16(_mm_mullo_epi16(lo, v_inv), v_src_add);
-            __m128i thi = _mm_add_epi16(_mm_mullo_epi16(hi, v_inv), v_src_add);
-
-            tlo = _mm_srli_epi16(_mm_add_epi16(tlo, _mm_srli_epi16(tlo, 8)), 8);
-            thi = _mm_srli_epi16(_mm_add_epi16(thi, _mm_srli_epi16(thi, 8)), 8);
-
-            __m128i packed = _mm_or_si128(_mm_packus_epi16(tlo, thi), v_alpha_mask);
-            _mm_storeu_si128(reinterpret_cast<__m128i*>(row + x), packed);
-        }
-#endif
-    }
-    for (; x < x1; ++x) {
-        blend_u8(row[x], sr, sg, sb, sa);
-    }
 }
 
 inline uint64_t hash_bytes(uint64_t h, const void* data, size_t n) {
@@ -274,7 +214,8 @@ SoftwareBackend::SoftwareBackend(void* native_hwnd, void* native_display,
                                  std::shared_ptr<SharedGpuDevice> shared_dev)
     : hwnd_(native_hwnd)
     , native_display_(native_display)
-    , custom_present_(std::move(custom_present)) {
+    , custom_present_(std::move(custom_present))
+    , simd_ops_(&get_software_simd_ops(SoftwareSimdIsa::Auto)) {
     if (auto cast_dev = std::dynamic_pointer_cast<SharedState>(shared_dev)) {
         shared_dev_ = std::move(cast_dev);
     } else {
@@ -284,6 +225,11 @@ SoftwareBackend::SoftwareBackend(void* native_hwnd, void* native_display,
 
 std::shared_ptr<SharedGpuDevice> SoftwareBackend::shared_device() const {
     return shared_dev_;
+}
+
+void SoftwareBackend::set_simd_isa(SoftwareSimdIsa isa) noexcept {
+    simd_ops_ = &get_software_simd_ops(isa);
+    full_dirty_ = true;
 }
 
 SoftwareBackend::~SoftwareBackend() {
@@ -573,9 +519,12 @@ void SoftwareBackend::render(const Scene& scene, Color clear_color, float dpi_sc
     int dy0 = std::max(0, static_cast<int>(std::floor(dirty.y)));
     int dx1 = std::min(width_, static_cast<int>(std::ceil(dirty.right())));
     int dy1 = std::min(height_, static_cast<int>(std::ceil(dirty.bottom())));
+    const uint8_t clr_b = static_cast<uint8_t>(clear_px & 0xFFu);
+    const uint8_t clr_g = static_cast<uint8_t>((clear_px >> 8) & 0xFFu);
+    const uint8_t clr_r = static_cast<uint8_t>((clear_px >> 16) & 0xFFu);
     for (int y = dy0; y < dy1; ++y) {
         uint32_t* row = pixels_ + static_cast<size_t>(y) * width_;
-        std::fill(row + dx0, row + dx1, clear_px);
+        simd_ops_->fill_span(row + dx0, dx1 - dx0, clr_r, clr_g, clr_b, 255);
     }
 
     uint32_t* root_pixels = pixels_;
@@ -592,18 +541,11 @@ void SoftwareBackend::render(const Scene& scene, Color clear_color, float dpi_sc
         const uint8_t op_u8 = to_u8(lf.opacity);
         if (op_u8 == 0 || lf.x1 <= lf.x0 || lf.y1 <= lf.y0) return;
 
+        const int span_w = lf.x1 - lf.x0;
         for (int y = lf.y0; y < lf.y1; ++y) {
-            const uint32_t* src_row = lf.buffer.data() + static_cast<size_t>(y) * width_;
-            uint32_t* dst_row = pixels_ + static_cast<size_t>(y) * width_;
-            for (int x = lf.x0; x < lf.x1; ++x) {
-                const uint32_t spx = src_row[x];
-                if (spx == 0) continue;
-                const uint8_t pb = mul_u8(static_cast<uint8_t>(spx & 0xFFu), op_u8);
-                const uint8_t pg = mul_u8(static_cast<uint8_t>((spx >> 8) & 0xFFu), op_u8);
-                const uint8_t pr = mul_u8(static_cast<uint8_t>((spx >> 16) & 0xFFu), op_u8);
-                const uint8_t pa = mul_u8(static_cast<uint8_t>((spx >> 24) & 0xFFu), op_u8);
-                blend_premul_u8(dst_row[x], pr, pg, pb, pa);
-            }
+            const uint32_t* src_row = lf.buffer.data() + static_cast<size_t>(y) * width_ + lf.x0;
+            uint32_t* dst_row = pixels_ + static_cast<size_t>(y) * width_ + lf.x0;
+            simd_ops_->composite_layer_span(dst_row, src_row, span_w, op_u8);
         }
     };
 
@@ -740,22 +682,32 @@ void SoftwareBackend::draw_quad(const QuadPrimitive& q, const ClipMaskPx& cm, fl
     const uint8_t sb_u8 = to_u8(q.background.b);
     const uint8_t sa_u8 = to_u8(q.background.a);
 
-    if (max_r <= 0.25f && !has_border && !has_rounded_clip && q.gradient != GradientDirection::Horizontal) {
+    if (max_r <= 0.25f && !has_border && !has_rounded_clip) {
+        const int span_w = ix1 - ix0;
         if (q.gradient == GradientDirection::None) {
             for (int y = iy0; y < iy1; ++y) {
-                fill_span_u8(pixels_ + static_cast<size_t>(y) * width_, ix0, ix1,
-                             sr_u8, sg_u8, sb_u8, sa_u8, in_transparent_layer_);
+                simd_ops_->fill_span(pixels_ + static_cast<size_t>(y) * width_ + ix0, span_w,
+                                     sr_u8, sg_u8, sb_u8, sa_u8);
             }
             return;
         }
-        float inv_h = h > 0.0f ? (1.0f / h) : 0.0f;
+        if (q.gradient == GradientDirection::Horizontal) {
+            const float inv_w_grad = w > 0.0f ? (1.0f / w) : 0.0f;
+            for (int y = iy0; y < iy1; ++y) {
+                simd_ops_->horiz_gradient_span(pixels_ + static_cast<size_t>(y) * width_ + ix0,
+                                               ix0, span_w, x0, inv_w_grad,
+                                               q.background, q.background_end);
+            }
+            return;
+        }
+        const float inv_h = h > 0.0f ? (1.0f / h) : 0.0f;
         for (int y = iy0; y < iy1; ++y) {
-            float gt = std::clamp((static_cast<float>(y) + 0.5f - y0) * inv_h, 0.0f, 1.0f);
-            uint8_t r = to_u8(q.background.r + (q.background_end.r - q.background.r) * gt);
-            uint8_t g = to_u8(q.background.g + (q.background_end.g - q.background.g) * gt);
-            uint8_t b = to_u8(q.background.b + (q.background_end.b - q.background.b) * gt);
-            uint8_t a = to_u8(q.background.a + (q.background_end.a - q.background.a) * gt);
-            fill_span_u8(pixels_ + static_cast<size_t>(y) * width_, ix0, ix1, r, g, b, a, in_transparent_layer_);
+            const float gt = std::clamp((static_cast<float>(y) + 0.5f - y0) * inv_h, 0.0f, 1.0f);
+            const uint8_t r = to_u8(q.background.r + (q.background_end.r - q.background.r) * gt);
+            const uint8_t g = to_u8(q.background.g + (q.background_end.g - q.background.g) * gt);
+            const uint8_t b = to_u8(q.background.b + (q.background_end.b - q.background.b) * gt);
+            const uint8_t a = to_u8(q.background.a + (q.background_end.a - q.background.a) * gt);
+            simd_ops_->fill_span(pixels_ + static_cast<size_t>(y) * width_ + ix0, span_w, r, g, b, a);
         }
         return;
     }
@@ -784,6 +736,35 @@ void SoftwareBackend::draw_quad(const QuadPrimitive& q, const ClipMaskPx& cm, fl
 
     auto draw_sdf_span = [&](uint32_t* row, int sx0, int sx1, int y, float py,
                              uint8_t row_r, uint8_t row_g, uint8_t row_b, uint8_t row_a) {
+        if (sx1 <= sx0) return;
+        if (!has_rounded_clip) {
+            SdfQuadSpanParams sp{};
+            sp.cx = cx;
+            sp.py = py;
+            sp.hx = hx;
+            sp.hy = hy;
+            sp.r_tr = r_tr;
+            sp.r_br = r_br;
+            sp.r_tl = r_tl;
+            sp.r_bl = r_bl;
+            sp.border_width = bw;
+            sp.has_border = has_border;
+            sp.is_horiz_gradient = (q.gradient == GradientDirection::Horizontal);
+            sp.grad_x0 = x0;
+            sp.grad_inv_w = inv_w;
+            sp.grad_start = q.background;
+            sp.grad_end = q.background_end;
+            sp.fill_r = row_r;
+            sp.fill_g = row_g;
+            sp.fill_b = row_b;
+            sp.fill_a = row_a;
+            sp.border_r = br_u8;
+            sp.border_g = bg_u8;
+            sp.border_b = bb_u8;
+            sp.border_a = ba_u8;
+            simd_ops_->sdf_quad_span(row + sx0, sx0, sx1 - sx0, sp);
+            return;
+        }
         float fy = static_cast<float>(y) + 0.5f;
         for (int x = sx0; x < sx1; ++x) {
             float fx = static_cast<float>(x) + 0.5f;
@@ -828,7 +809,7 @@ void SoftwareBackend::draw_quad(const QuadPrimitive& q, const ClipMaskPx& cm, fl
 
         if (y >= safe_y0 && y < safe_y1 && safe_x1 > safe_x0 && q.gradient != GradientDirection::Horizontal) {
             draw_sdf_span(row, ix0, safe_x0, y, py, row_r, row_g, row_b, row_a);
-            fill_span_u8(row, safe_x0, safe_x1, row_r, row_g, row_b, row_a, in_transparent_layer_);
+            simd_ops_->fill_span(row + safe_x0, safe_x1 - safe_x0, row_r, row_g, row_b, row_a);
             draw_sdf_span(row, safe_x1, ix1, y, py, row_r, row_g, row_b, row_a);
         } else {
             draw_sdf_span(row, ix0, ix1, y, py, row_r, row_g, row_b, row_a);
@@ -958,7 +939,7 @@ void SoftwareBackend::draw_shadow(const ShadowPrimitive& sp, const ClipMaskPx& c
         float py = (static_cast<float>(y) + 0.5f) - cy;
         if (y >= core_y0 && y < core_y1 && core_x1 > core_x0) {
             shadow_span(row, ix0, core_x0, y, py);
-            fill_span_u8(row, core_x0, core_x1, sr, sg, sb, sa, in_transparent_layer_);
+            simd_ops_->fill_span(row + core_x0, core_x1 - core_x0, sr, sg, sb, sa);
             shadow_span(row, core_x1, ix1, y, py);
         } else {
             shadow_span(row, ix0, ix1, y, py);
@@ -1001,11 +982,23 @@ void SoftwareBackend::draw_texture(const TextureQuadPrimitive& tq, const ClipMas
         (static_cast<double>(tq.uv_rect.x) * st.width + (static_cast<double>(ix0) + 0.5 - x0) * u_scale) * 65536.0);
     const int max_sx = st.width - 1;
     const int max_sy = st.height - 1;
+    const int span_w = ix1 - ix0;
+    const int sx_first = static_cast<int>(u_start_fp >> 16);
+    const bool is_1to1_unclamped = !has_rounded_clip &&
+                                   (std::fabs(u_scale - 1.0) <= 1e-4) &&
+                                   (sx_first >= 0) &&
+                                   (sx_first + span_w <= st.width);
 
     for (int y = iy0; y < iy1; ++y) {
         int sy = std::clamp(static_cast<int>(tq.uv_rect.y * st.height + (static_cast<double>(y) + 0.5 - y0) * v_scale), 0, max_sy);
         const uint8_t* src_row = st.rgba8.data() + static_cast<size_t>(sy) * st.width * 4;
         uint32_t* dst_row = pixels_ + static_cast<size_t>(y) * width_;
+        if (is_1to1_unclamped) {
+            simd_ops_->blit_rgba8_1to1(dst_row + ix0,
+                                       src_row + static_cast<size_t>(sx_first) * 4u,
+                                       span_w, tr, tg, tb, ta, premul);
+            continue;
+        }
         int64_t u_fp = u_start_fp;
         float fy = static_cast<float>(y) + 0.5f;
 
@@ -1142,12 +1135,24 @@ void SoftwareBackend::draw_cpu_fb(const CpuFramebufferPrimitive& fb, const ClipM
     const int max_sy = fb.view.height - 1;
     const bool premul = (fb.view.alpha_mode == AlphaMode::Premultiplied);
     const bool has_rclip = cm.has_any_rounded();
+    const int span_w = ix1 - ix0;
+    const int sx_first = static_cast<int>(u_start_fp >> 16);
+    const bool is_1to1_unclamped = !has_rclip &&
+                                   (std::fabs(u_scale - 1.0) <= 1e-4) &&
+                                   (sx_first >= 0) &&
+                                   (sx_first + span_w <= fb.view.width);
 
     for (int y = iy0; y < iy1; ++y) {
         float fy = static_cast<float>(y) + 0.5f;
         int sy = std::clamp(static_cast<int>((static_cast<double>(y) + 0.5 - y0) * v_scale), 0, max_sy);
         const uint8_t* src_row = fb.view.rgba8_pixels + static_cast<size_t>(sy) * fb.view.stride_bytes;
         uint32_t* dst_row = pixels_ + static_cast<size_t>(y) * width_;
+        if (is_1to1_unclamped) {
+            simd_ops_->blit_rgba8_1to1(dst_row + ix0,
+                                       src_row + static_cast<size_t>(sx_first) * 4u,
+                                       span_w, 255, 255, 255, 255, premul);
+            continue;
+        }
         int64_t u_fp = u_start_fp;
         for (int x = ix0; x < ix1; ++x) {
             int sx = std::clamp(static_cast<int>(u_fp >> 16), 0, max_sx);
@@ -1419,7 +1424,7 @@ bool SoftwareBackend::update_texture(TextureHandle tex, int x, int y, int w, int
             std::memcpy(raw_dst, src, static_cast<size_t>(span_px) * static_cast<size_t>(bpp));
         }
         uint8_t* rgba_dst = st.rgba8.data() + (static_cast<size_t>(row) * static_cast<size_t>(st.width) + static_cast<size_t>(x0)) * 4;
-        convert_row_to_rgba8(st.format, src, rgba_dst, span_px);
+        convert_row_to_rgba8(*simd_ops_, st.format, src, rgba_dst, span_px);
     }
     ++st.version;
     return true;
@@ -1441,6 +1446,7 @@ TextureHandle SoftwareBackend::import_native_texture(const NativeTextureImportDe
     const auto* ext_bytes = static_cast<const uint8_t*>(desc.native_view_or_handle);
     for (int row = 0; row < desc.height; ++row) {
         convert_row_to_rgba8(
+            *simd_ops_,
             desc.format,
             ext_bytes + static_cast<size_t>(row) * static_cast<size_t>(desc.width) * static_cast<size_t>(bpp),
             st.rgba8.data() + static_cast<size_t>(row) * static_cast<size_t>(desc.width) * 4,

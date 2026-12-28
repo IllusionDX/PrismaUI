@@ -352,7 +352,7 @@ TEST_CASE("SoftwareBackend 1280x760 studio frame and dirty-rect hover performanc
                          glyph_tex, {0, 0, 0.125f, 0.25f}, true, theme.text);
     }
 
-    // 1) Measure full-frame SSE2 rasterization (forcing full_dirty each frame)
+    // 1) Measure full-frame SIMD rasterization (forcing full_dirty each frame)
     backend.render(sc, theme.bg_surface, 1.0f);
     auto t0 = std::chrono::steady_clock::now();
     constexpr int kFrames = 10;
@@ -362,8 +362,8 @@ TEST_CASE("SoftwareBackend 1280x760 studio frame and dirty-rect hover performanc
     }
     auto t1 = std::chrono::steady_clock::now();
     double full_ms = std::chrono::duration<double, std::milli>(t1 - t0).count() / kFrames;
-    std::printf("  [Bench] SoftwareBackend 1280x760 FULL frame (SSE2): %.2f ms (%.0f FPS)\n",
-                full_ms, 1000.0 / std::max(0.01, full_ms));
+    std::printf("  [Bench] SoftwareBackend 1280x760 FULL frame (%s): %.2f ms (%.0f FPS)\n",
+                backend.active_simd_name(), full_ms, 1000.0 / std::max(0.01, full_ms));
 #if defined(__OPTIMIZE__) && !defined(__SANITIZE_ADDRESS__)
     const double max_full_ms = (std::getenv("CI") != nullptr) ? 60.0 : 16.0;
     CHECK(full_ms < max_full_ms);

@@ -6,6 +6,7 @@
 #include <unordered_map>
 #include <vector>
 #include "renderer.h"
+#include "software_simd.h"
 
 namespace prismaui {
 
@@ -54,6 +55,12 @@ public:
     uint32_t pixel_bgra(int x, int y) const;
     Rect last_dirty_rect_px() const { return last_dirty_px_; }
     void invalidate_all() { full_dirty_ = true; }
+
+    static bool is_simd_supported(SoftwareSimdIsa isa) noexcept { return is_software_simd_supported(isa); }
+    static SoftwareSimdIsa best_simd_isa() noexcept { return detect_best_software_simd_isa(); }
+    void set_simd_isa(SoftwareSimdIsa isa) noexcept;
+    SoftwareSimdIsa active_simd_isa() const noexcept { return simd_ops_->isa; }
+    const char* active_simd_name() const noexcept { return simd_ops_->name; }
 
 private:
     struct SoftTexture {
@@ -134,6 +141,7 @@ private:
     std::vector<CmdSnapshot> prev_snapshots_;
     std::vector<CmdSnapshot> curr_snapshots_;
     Rect last_dirty_px_{};
+    const SoftwareSimdOps* simd_ops_ = nullptr;
 };
 
 } // namespace prismaui

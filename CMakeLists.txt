@@ -20,6 +20,9 @@ add_library(prismaui STATIC
     src/gfx/msdf_atlas.cpp
     src/gfx/path.cpp
     src/gfx/software_backend.cpp
+    src/gfx/software_simd_scalar.cpp
+    src/gfx/software_simd_avx2.cpp
+    src/gfx/software_simd_neon.cpp
     src/gfx/thorvg_rasterizer.cpp
     src/text/glyph_cache.cpp
     src/text/text_shaper.cpp
@@ -225,6 +228,9 @@ endif()
 
 if (MSVC)
     target_compile_options(prismaui PRIVATE /W4 /permissive- /utf-8)
+    if (CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|x86_64|X86|i[3-6]86)$")
+        set_source_files_properties(src/gfx/software_simd_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+    endif()
 else()
     target_compile_options(prismaui PRIVATE -Wall -Wextra -Wpedantic)
 endif()
@@ -253,6 +259,7 @@ if (PRISMAUI_BUILD_TESTS)
         tests/test_ui_retained_desktop.cpp
         tests/test_hardened_invariants.cpp
         tests/test_tablet_input.cpp
+        tests/test_software_simd.cpp
     )
     target_link_libraries(prismaui_tests PRIVATE prismaui Catch2::Catch2WithMain)
 
