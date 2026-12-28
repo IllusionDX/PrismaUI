@@ -27,6 +27,13 @@ struct Length {
     static constexpr Length content() { return {LengthKind::Content, 0.0f}; }
 };
 
+inline namespace literals {
+
+constexpr Length operator""_pct(long double pct) noexcept { return Length::percent(static_cast<float>(pct)); }
+constexpr Length operator""_pct(unsigned long long pct) noexcept { return Length::percent(static_cast<float>(pct)); }
+
+} // namespace literals
+
 struct FlexStyle {
     FlexDirection direction = FlexDirection::Column;
     FlexWrap flex_wrap = FlexWrap::NoWrap;

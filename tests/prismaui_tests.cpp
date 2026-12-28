@@ -47,9 +47,26 @@ public:
     uint64_t captured_hitbox() const override { return captured_; }
     void request_redraw() override {}
 
+    void* sync_child_viewport_surface(uint64_t elem_id, Rect bounds_dip, bool visible) override {
+        auto& slot = child_surfaces_[elem_id];
+        if (!slot.handle) {
+            slot.handle = reinterpret_cast<void*>(static_cast<uintptr_t>(0xBEEF0000ull + elem_id));
+        }
+        slot.bounds = bounds_dip;
+        slot.visible = visible;
+        return slot.handle;
+    }
+
+    struct MockChildSurface {
+        void* handle = nullptr;
+        Rect bounds{};
+        bool visible = false;
+    };
+
     Vec2 mouse_{};
     CursorKind cursor_ = CursorKind::Default;
     uint64_t captured_ = 0;
+    std::unordered_map<uint64_t, MockChildSurface> child_surfaces_;
 private:
     GpuContext& gpu_;
 };
@@ -1023,7 +1040,7 @@ void test_pointer_event_and_coalesced_samples() {
 }
 
 
-void test_wave1_nested_clips_z_hover_auto_id_and_texture_subrect() {
+void test_nested_clips_z_hover_auto_id_and_texture_subrect() {
     SoftwareBackend backend;
     backend.resize(120, 120);
     HeadlessWindow win(backend);
@@ -1184,7 +1201,7 @@ void test_wave1_nested_clips_z_hover_auto_id_and_texture_subrect() {
 }
 
 
-void test_wave2_arena_destructors_state_entities_focus_and_capture_bubble() {
+void test_arena_destructors_state_entities_focus_and_capture_bubble() {
     SoftwareBackend backend;
     backend.resize(200, 160);
     HeadlessWindow win(backend);
@@ -1376,7 +1393,7 @@ void test_wave2_arena_destructors_state_entities_focus_and_capture_bubble() {
 }
 
 
-void test_wave3_flexbox_wrap_virtual_list_portals_and_dnd() {
+void test_flexbox_wrap_virtual_list_portals_and_dnd() {
     SoftwareBackend backend;
     backend.resize(300, 240);
     HeadlessWindow win(backend);
@@ -1714,7 +1731,7 @@ public:
     uint8_t last_subpixel_phase = 0;
 };
 
-void test_wave4_shaping_memory_fonts_lru_subpixel_color_and_ime() {
+void test_shaping_memory_fonts_lru_subpixel_color_and_ime() {
     SoftwareBackend backend;
     backend.resize(240, 160);
     HeadlessWindow win(backend);
@@ -1910,7 +1927,7 @@ void test_wave4_shaping_memory_fonts_lru_subpixel_color_and_ime() {
     }
 }
 
-void test_wave5_compositing_paths_vulkan_and_desktop_apis() {
+void test_compositing_paths_vulkan_and_desktop_apis() {
     SoftwareBackend soft;
     soft.resize(160, 120);
     HeadlessWindow win(soft.gpu());
@@ -2186,6 +2203,351 @@ void test_wave5_compositing_paths_vulkan_and_desktop_apis() {
 #endif
 }
 
+struct BrushStrokeModel {
+    Color active_color = rgb(0x10B981);
+    uint32_t stroke_seq = 0;
+};
+
+struct LayerStackModel {
+    int layer_count = 3;
+};
+
+class StaticToolDockView final : public RetainedView {
+public:
+    ElementPtr render(Window&) override {
+        return div({
+            .direction = FlexDirection::Column,
+            .width = Length::percent(100.0f),
+            .height = Length::percent(100.0f),
+            .gap = 4.0_px,
+            .padding = Edges::all(6.0_px),
+            .bg = 0x1E1E24_rgb
+        }).children(
+            div().w_full().h(20).bg(0x2A2A32_rgb),
+            div().w_full().h(20).bg(0x2A2A32_rgb)
+        ).into_any();
+    }
+};
+
+class RetainedLayerPanelView final : public RetainedView {
+public:
+    explicit RetainedLayerPanelView(Entity<LayerStackModel> model) : model_(model) {}
+
+    ElementPtr render(Window& win) override {
+        int& selected_idx = win.use_state<int>("retained-layer-selected", 2);
+        const LayerStackModel* m = win.read_entity(model_);
+        const int count = m ? m->layer_count : 1;
+
+        Div list = div({
+            .direction = FlexDirection::Column,
+            .width = Length::percent(100.0f),
+            .height = Length::percent(100.0f),
+            .gap = 2.0_px,
+            .bg = 0x18181C_rgb
+        });
+        for (int i = 0; i < count; ++i) {
+            Color row_bg = (i == selected_idx) ? 0x3B82F6_rgb : 0x242429_rgb;
+            list.child(div().w_full().h(16).bg(row_bg));
+        }
+        return std::move(list).into_any();
+    }
+
+private:
+    Entity<LayerStackModel> model_;
+};
+
+class RetainedBrushCanvasView final : public RetainedView {
+public:
+    explicit RetainedBrushCanvasView(Entity<BrushStrokeModel> stroke, TextureHandle hdr_canvas)
+        : stroke_(stroke), hdr_canvas_(hdr_canvas) {}
+
+    ElementPtr render(Window&) override {
+        return canvas(
+            [](Rect, Window&, PrepaintContext&) {},
+            [this](Rect bounds, Scene& scene, PaintContext&) {
+                if (hdr_canvas_.valid()) {
+                    scene.paint_texture({bounds.x, bounds.y, bounds.w * 0.5f, bounds.h}, hdr_canvas_, {0, 0, 1, 1}, true);
+                }
+                QuadPrimitive stroke_preview{};
+                stroke_preview.bounds = {bounds.x + bounds.w * 0.5f, bounds.y, bounds.w * 0.5f, bounds.h};
+                stroke_preview.background = current_color_;
+                stroke_preview.background_end = current_color_;
+                scene.paint_quad(stroke_preview);
+            }
+        ).on_pre_pass([this](GpuContext&) {
+            ++pre_pass_runs;
+        }).size_full().into_any();
+    }
+
+    void set_current_color(Color c) { current_color_ = c; }
+
+    uint32_t pre_pass_runs = 0;
+
+private:
+    Entity<BrushStrokeModel> stroke_;
+    TextureHandle hdr_canvas_{};
+    Color current_color_ = rgb(0x10B981);
+};
+
+void test_cpp20_retained_tree_zero_copy_canvas_and_shared_device() {
+    SoftwareBackend main_soft;
+    main_soft.resize(200, 120);
+    HeadlessWindow win(main_soft.gpu());
+
+    // 1) C++20 `use_state_here` (`std::source_location`) produces distinct stable slots per callsite
+    {
+        win.state_store().clear();
+        auto callsite_helper = [&]() -> std::pair<int, int> {
+            int& a = win.use_state_here<int>(10);
+            int& b = win.use_state_here<int>(90);
+            a += 5;
+            b += 1;
+            return {a, b};
+        };
+        win.state_store().begin_frame();
+        auto p1 = callsite_helper();
+        win.state_store().end_frame();
+        CHECK(p1.first == 15 && p1.second == 91);
+
+        win.state_store().begin_frame();
+        auto p2 = callsite_helper();
+        win.state_store().end_frame();
+        CHECK(p2.first == 20 && p2.second == 92);
+    }
+
+    // 2) `Rgba16Float` HDR brush texture + `import_native_texture` + RetainedView paint-only vs subtree invalidation
+    {
+        // IEEE-754 binary16 constants: 1.0f = 0x3C00, 0.5f = 0x3800, 0.0f = 0x0000
+        const uint16_t hdr_pixels[4 * 4] = {
+            0x3C00, 0x3800, 0x0000, 0x3C00,  0x3C00, 0x3800, 0x0000, 0x3C00,
+            0x3C00, 0x3800, 0x0000, 0x3C00,  0x3C00, 0x3800, 0x0000, 0x3C00
+        };
+        TextureDesc hdr_desc{};
+        hdr_desc.width = 2;
+        hdr_desc.height = 2;
+        hdr_desc.format = TextureFormat::Rgba16Float;
+        hdr_desc.usage = static_cast<uint8_t>(TextureUsage::Sampled) | static_cast<uint8_t>(TextureUsage::RenderTarget);
+        hdr_desc.initial_data = hdr_pixels;
+        TextureHandle hdr_tex = main_soft.create_texture(hdr_desc);
+        CHECK(hdr_tex.valid() && hdr_tex.format == TextureFormat::Rgba16Float);
+        CHECK(main_soft.native_texture_resource(hdr_tex) != nullptr);
+
+        // Zero-copy external BGRA8 buffer import
+        const uint8_t ext_bgra[16] = {
+            255, 0, 0, 255,  255, 0, 0, 255,
+            255, 0, 0, 255,  255, 0, 0, 255
+        };
+        NativeTextureImportDesc imp_desc{};
+        imp_desc.native_view_or_handle = const_cast<uint8_t*>(ext_bgra);
+        imp_desc.width = 2;
+        imp_desc.height = 2;
+        imp_desc.format = TextureFormat::Bgra8Unorm;
+        TextureHandle imp_tex = main_soft.import_native_texture(imp_desc);
+        CHECK(imp_tex.valid() && imp_tex.imported);
+
+        auto stroke_ent = win.create_entity<BrushStrokeModel>();
+        auto layers_ent = win.create_entity<LayerStackModel>();
+
+        auto tool_vh   = win.create_view<StaticToolDockView>();
+        auto canvas_vh = win.create_view<RetainedBrushCanvasView>(stroke_ent, hdr_tex);
+        auto layers_vh = win.create_view<RetainedLayerPanelView>(layers_ent);
+
+        win.bind_view_to_entity(canvas_vh, stroke_ent, /*paint_only=*/true);
+        win.bind_view_to_entity(layers_vh, layers_ent, /*paint_only=*/false);
+
+        auto* tool_ptr   = win.get_view(tool_vh);
+        auto* canvas_ptr = win.get_view(canvas_vh);
+        auto* layers_ptr = win.get_view(layers_vh);
+        CHECK(tool_ptr && canvas_ptr && layers_ptr);
+
+        auto run_studio_frame = [&](bool mount_child_viewport) {
+            win.state_store().begin_frame();
+            Div root = div({
+                .direction = FlexDirection::Row,
+                .width = 100_pct,
+                .height = 100_pct,
+                .bg = 0x101014_rgb
+            }).children(
+                win.retained_view(tool_vh).w(40).h_full(),
+                win.retained_view(canvas_vh).flex_1().h_full(),
+                win.retained_view(layers_vh).w(50).h_full()
+            );
+            if (mount_child_viewport) {
+                root.child(
+                    div().absolute().left(42).top(80).w(32).h(24)
+                        .child(native_viewport_host("external-swapchain-host"))
+                );
+            }
+
+            LayoutTree layout;
+            LayoutContext lcx{layout};
+            LayoutNodeId rid = root.request_layout(kInvalidLayoutNode, lcx);
+            layout.compute(rid, {200, 120});
+
+            HitboxRegistry hb;
+            PrepaintContext pcx{layout, hb, {-100.0f, -100.0f}, 0, 0, false, {0, 0, 200, 120}};
+            root.prepaint(layout.bounds(rid), win, pcx);
+
+            Scene scene;
+            scene.clear({0, 0, 200, 120});
+            PaintContext paint_cx{layout, main_soft.gpu()};
+            paint_cx.hitboxes = &hb;
+            root.paint(layout.bounds(rid), scene, paint_cx);
+            main_soft.render(scene, rgb(0x101014), 1.0f);
+            win.state_store().end_frame();
+        };
+
+        // Frame 1: initial build/layout/paint of all 3 retained views + child swapchain surface
+        run_studio_frame(true);
+        CHECK(tool_ptr->render_count() == 1 && tool_ptr->layout_count() == 1 && tool_ptr->paint_count() == 1);
+        CHECK(layers_ptr->render_count() == 1 && layers_ptr->layout_count() == 1 && layers_ptr->paint_count() == 1);
+        CHECK(canvas_ptr->render_count() == 1 && canvas_ptr->layout_count() == 1 && canvas_ptr->paint_count() == 1);
+        CHECK(canvas_ptr->pre_pass_runs == 1);
+
+        const uint64_t vp_id = element_id("external-swapchain-host");
+        CHECK(win.child_surfaces_.count(vp_id) == 1 && win.child_surfaces_[vp_id].visible);
+        CHECK_NEAR(win.child_surfaces_[vp_id].bounds.x, 42.0f, 0.01f);
+
+        // Simulate 40 high-frequency brush stroke updates (`paint_only = true`):
+        // StaticToolDockView and RetainedLayerPanelView MUST NOT rebuild, re-layout, or re-paint,
+        // and RetainedBrushCanvasView MUST re-paint 40 times without re-running `render()` or Flexbox!
+        for (int i = 0; i < 40; ++i) {
+            Color c = (i == 39) ? rgb(0xEF4444) : rgb(0x10B981);
+            canvas_ptr->set_current_color(c);
+            win.update_entity(stroke_ent, [&](BrushStrokeModel& m) {
+                m.active_color = c;
+                ++m.stroke_seq;
+            });
+            run_studio_frame(true);
+        }
+
+        CHECK(tool_ptr->render_count() == 1 && tool_ptr->layout_count() == 1 && tool_ptr->paint_count() == 1);
+        CHECK(layers_ptr->render_count() == 1 && layers_ptr->layout_count() == 1 && layers_ptr->paint_count() == 1);
+        CHECK(canvas_ptr->render_count() == 1 && canvas_ptr->layout_count() == 1 && canvas_ptr->paint_count() == 41);
+        CHECK(canvas_ptr->pre_pass_runs == 41);
+
+        // Retained state inside `RetainedLayerPanelView` stayed alive across 40 skipped renders despite `grace_frames == 0`
+        CHECK(win.use_state<int>("retained-layer-selected", 0) == 2);
+
+        // Verify left half of canvas sampled `Rgba16Float` (R=1.0 -> ~255, G=0.5 -> ~128) and right half drew final red stroke
+        uint32_t hdr_sample = main_soft.pixel_bgra(60, 40);
+        CHECK(((hdr_sample >> 16) & 0xFFu) > 245);
+        CHECK(std::abs(static_cast<int>((hdr_sample >> 8) & 0xFFu) - 128) <= 3);
+        uint32_t stroke_sample = main_soft.pixel_bgra(125, 40);
+        CHECK(((stroke_sample >> 16) & 0xFFu) > 220 && ((stroke_sample >> 8) & 0xFFu) < 90);
+
+        // Mutating `layers_ent` rebuilds ONLY `RetainedLayerPanelView`; `StaticToolDockView` stays at 1
+        win.update_entity(layers_ent, [](LayerStackModel& m) { m.layer_count = 5; });
+        run_studio_frame(false);
+        CHECK(layers_ptr->render_count() == 2 && layers_ptr->layout_count() == 2 && layers_ptr->paint_count() == 2);
+        CHECK(tool_ptr->render_count() == 1 && tool_ptr->layout_count() == 1 && tool_ptr->paint_count() == 1);
+
+        // Verify floating secondary SoftwareBackend sharing `main_soft.shared_device()` renders `hdr_tex` & `imp_tex` zero-copy
+        {
+            SoftwareBackend floating_soft(nullptr, nullptr, nullptr, main_soft.shared_device());
+            floating_soft.resize(80, 40);
+            Scene fscene;
+            fscene.clear({0, 0, 80, 40});
+            fscene.paint_texture({0, 0, 40, 40}, hdr_tex, {0, 0, 1, 1}, true);
+            fscene.paint_texture({40, 0, 40, 40}, imp_tex, {0, 0, 1, 1}, true);
+            floating_soft.render(fscene, rgb(0x000000), 1.0f);
+
+            uint32_t f_hdr = floating_soft.pixel_bgra(20, 20);
+            uint32_t f_imp = floating_soft.pixel_bgra(60, 20);
+            CHECK(((f_hdr >> 16) & 0xFFu) > 245 && std::abs(static_cast<int>((f_hdr >> 8) & 0xFFu) - 128) <= 3);
+            CHECK((f_imp & 0xFFu) > 245 && ((f_imp >> 16) & 0xFFu) == 0); // BGRA blue=255
+        }
+
+        main_soft.release_imported_texture(imp_tex);
+        main_soft.destroy_texture(hdr_tex);
+    }
+
+    // 3) Multi-Window `SharedGpuDevice` on Khronos Vulkan 1.1:
+    //    Main surface creates an `Rgba16Float` HDR brush canvas texture; floating secondary surface attaches
+    //    to `vk_main.shared_device()`, executes a pre-pass hook, samples `hdr_tex` + an imported `VkImageView`
+    //    directly with zero inter-device copies, and reads back verified RGBA8 pixels.
+#if (defined(_WIN32) || defined(__linux__)) && !defined(__SANITIZE_ADDRESS__)
+    {
+        VulkanBackend vk_main;
+        if (vk_main.initialize_headless(96, 64)) {
+            auto shared_vk = vk_main.shared_device();
+            CHECK(shared_vk != nullptr && shared_vk->backend_kind() == GpuBackendKind::Vulkan);
+
+            // 1.0f red, 0.5f green, 0.25f blue (`0x3400`), 1.0f alpha in IEEE-754 binary16
+            const uint16_t vk_hdr_px[4 * 4] = {
+                0x3C00, 0x3800, 0x3400, 0x3C00,  0x3C00, 0x3800, 0x3400, 0x3C00,
+                0x3C00, 0x3800, 0x3400, 0x3C00,  0x3C00, 0x3800, 0x3400, 0x3C00
+            };
+            TextureDesc td{};
+            td.width = 2;
+            td.height = 2;
+            td.format = TextureFormat::Rgba16Float;
+            td.usage = static_cast<uint8_t>(TextureUsage::Sampled) | static_cast<uint8_t>(TextureUsage::RenderTarget);
+            td.initial_data = vk_hdr_px;
+            TextureHandle vk_hdr_tex = vk_main.create_texture(td);
+            CHECK(vk_hdr_tex.valid());
+            CHECK(vk_main.native_texture_resource(vk_hdr_tex) != nullptr);
+            CHECK(vk_main.native_texture_render_target(vk_hdr_tex) != nullptr);
+
+            // Import the underlying `VkImageView` as an external zero-copy handle
+            NativeTextureImportDesc vk_imp_desc{};
+            vk_imp_desc.native_view_or_handle = vk_main.native_texture_render_target(vk_hdr_tex);
+            vk_imp_desc.native_resource = vk_main.native_texture_resource(vk_hdr_tex);
+            vk_imp_desc.width = 2;
+            vk_imp_desc.height = 2;
+            vk_imp_desc.format = TextureFormat::Rgba16Float;
+            TextureHandle vk_imported = vk_main.import_native_texture(vk_imp_desc);
+            CHECK(vk_imported.valid() && vk_imported.imported);
+
+            bool pre_pass_saw_cmd_buf = false;
+            {
+                VulkanBackend vk_floating;
+                CHECK(vk_floating.initialize_headless(80, 48, shared_vk));
+                CHECK(vk_floating.native_device() == vk_main.native_device());
+
+                Scene fscene;
+                fscene.clear({0, 0, 80, 48});
+                fscene.enqueue_gpu_pre_pass([&](GpuContext& gpu) {
+                    pre_pass_saw_cmd_buf = (gpu.active_render_encoder() != nullptr);
+                });
+                fscene.paint_texture({4.0f, 4.0f, 32.0f, 40.0f}, vk_hdr_tex, {0, 0, 1, 1}, true);
+                fscene.paint_texture({44.0f, 4.0f, 32.0f, 40.0f}, vk_imported, {0, 0, 1, 1}, true);
+
+                vk_floating.render(fscene, rgb(0x000000), 1.0f);
+                CHECK(vk_floating.present(false).ok());
+                CHECK(pre_pass_saw_cmd_buf);
+
+                std::vector<uint8_t> rgba;
+                CHECK(vk_floating.readback_rgba8(rgba));
+                auto check_hdr_px = [&](int x, int y) {
+                    const size_t off = (static_cast<size_t>(y) * 80u + static_cast<size_t>(x)) * 4u;
+                    CHECK(rgba[off + 0] > 245);
+                    CHECK(std::abs(static_cast<int>(rgba[off + 1]) - 128) <= 4);
+                    CHECK(std::abs(static_cast<int>(rgba[off + 2]) - 64) <= 4);
+                };
+                check_hdr_px(20, 24);
+                check_hdr_px(60, 24);
+            }
+
+            // Releasing `vk_imported` and destroying `vk_floating` MUST leave `vk_hdr_tex` and `vk_main` operational!
+            vk_main.release_imported_texture(vk_imported);
+            Scene mscene;
+            mscene.clear({0, 0, 96, 64});
+            mscene.paint_texture({8.0f, 8.0f, 80.0f, 48.0f}, vk_hdr_tex, {0, 0, 1, 1}, true);
+            vk_main.render(mscene, rgb(0x000000), 1.0f);
+            CHECK(vk_main.present(false).ok());
+
+            std::vector<uint8_t> main_rgba;
+            CHECK(vk_main.readback_rgba8(main_rgba));
+            const size_t moff = (32u * 96u + 48u) * 4u;
+            CHECK(main_rgba[moff + 0] > 245 && std::abs(static_cast<int>(main_rgba[moff + 1]) - 128) <= 4);
+
+            vk_main.destroy_texture(vk_hdr_tex);
+        }
+    }
+#endif
+}
+
 } // namespace
 
 int main() {
@@ -2212,14 +2574,15 @@ int main() {
     test_rounded_sdf_clip_elision_and_focus_visible();
     test_status_and_log_callback();
     test_pointer_event_and_coalesced_samples();
-    test_wave1_nested_clips_z_hover_auto_id_and_texture_subrect();
-    test_wave2_arena_destructors_state_entities_focus_and_capture_bubble();
-    test_wave3_flexbox_wrap_virtual_list_portals_and_dnd();
-    test_wave4_shaping_memory_fonts_lru_subpixel_color_and_ime();
-    test_wave5_compositing_paths_vulkan_and_desktop_apis();
+    test_nested_clips_z_hover_auto_id_and_texture_subrect();
+    test_arena_destructors_state_entities_focus_and_capture_bubble();
+    test_flexbox_wrap_virtual_list_portals_and_dnd();
+    test_shaping_memory_fonts_lru_subpixel_color_and_ime();
+    test_compositing_paths_vulkan_and_desktop_apis();
+    test_cpp20_retained_tree_zero_copy_canvas_and_shared_device();
 
     if (g_failed == 0) {
-        std::printf("PrismaUI tests: ALL PASSED (26/26)\n");
+        std::printf("PrismaUI tests: ALL PASSED (27/27)\n");
         return 0;
     }
     std::fprintf(stderr, "PrismaUI tests: %d FAILED\n", g_failed);

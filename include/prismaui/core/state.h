@@ -3,6 +3,8 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <source_location>
+#include <span>
 #include <string_view>
 #include <type_traits>
 #include <typeindex>
@@ -15,7 +17,29 @@ namespace pui {
 
 class Window;
 
-/// Explicit, collision-free focus token owned per window/surface (zero globals).
+// Computes a deterministic 64-bit FNV-1a identifier from a C++20 callsite and optional loop/key salt.
+constexpr uint64_t source_location_id(const std::source_location& loc, uint64_t salt = 0) noexcept {
+    uint64_t h = 14695981039346656037ull;
+    const char* file = loc.file_name();
+    if (file) {
+        for (const char* p = file; *p != '\0'; ++p) {
+            h ^= static_cast<uint64_t>(static_cast<unsigned char>(*p));
+            h *= 1099511628211ull;
+        }
+    }
+    auto mix_u64 = [&](uint64_t v) {
+        for (int i = 0; i < 8; ++i) {
+            h ^= (v >> (i * 8)) & 0xFFull;
+            h *= 1099511628211ull;
+        }
+    };
+    mix_u64(static_cast<uint64_t>(loc.line()));
+    mix_u64(static_cast<uint64_t>(loc.column()));
+    mix_u64(salt);
+    return h == 0 ? 1ull : h;
+}
+
+// Explicit, collision-free focus token owned per window/surface (zero globals).
 struct FocusHandle {
     uint64_t id = 0;
 
@@ -27,8 +51,8 @@ struct FocusHandle {
     void focus(Window& window) const;
 };
 
-/// Per-surface retained component state table (`window.use_state<T>(id, initial)`).
-/// Sweeps unmounted ephemeral state slots automatically via frame-generation garbage collection.
+// Per-surface retained component state table (`window.use_state<T>(id, initial)`).
+// Sweeps unmounted ephemeral state slots automatically via frame-generation garbage collection.
 class StateStore {
 public:
     StateStore() = default;
@@ -51,6 +75,30 @@ public:
         }
     }
 
+    // Tracks state keys touched while rendering a retained view subtree so skipped clean frames
+    // can mark those keys alive via `keep_alive()` instead of expiring during `end_frame()` GC.
+    void push_touch_recorder(std::vector<uint64_t>* sink) {
+        if (sink) {
+            sink->clear();
+            touch_recorders_.push_back(sink);
+        }
+    }
+
+    void pop_touch_recorder(std::vector<uint64_t>* sink) {
+        if (!touch_recorders_.empty() && touch_recorders_.back() == sink) {
+            touch_recorders_.pop_back();
+        }
+    }
+
+    void keep_alive(std::span<const uint64_t> ids) noexcept {
+        for (uint64_t id : ids) {
+            auto it = slots_.find(id);
+            if (it != slots_.end()) {
+                it->second.last_seen_gen = generation_;
+            }
+        }
+    }
+
     void set_gc_grace_frames(uint64_t frames) noexcept { grace_frames_ = frames; }
     uint64_t gc_grace_frames() const noexcept { return grace_frames_; }
     uint64_t generation() const noexcept { return generation_; }
@@ -65,6 +113,7 @@ public:
     template <typename T, typename InitFn>
     T& get_or_init_with(uint64_t id, InitFn&& init_fn, bool persisted = false) {
         using StoredT = std::decay_t<T>;
+        record_touch(id);
         const std::type_index want_type(typeid(StoredT));
         auto it = slots_.find(id);
         if (it == slots_.end() || it->second.type != want_type || !it->second.ptr) {
@@ -82,6 +131,7 @@ public:
     template <typename T>
     T& get_or_init(uint64_t id, T initial_value = T{}, bool persisted = false) {
         using StoredT = std::decay_t<T>;
+        record_touch(id);
         const std::type_index want_type(typeid(StoredT));
         auto it = slots_.find(id);
         if (it == slots_.end() || it->second.type != want_type || !it->second.ptr) {
@@ -97,6 +147,12 @@ public:
     }
 
 private:
+    void record_touch(uint64_t id) {
+        for (auto* sink : touch_recorders_) {
+            if (sink) sink->push_back(id);
+        }
+    }
+
     struct Slot {
         std::type_index type{typeid(void)};
         std::shared_ptr<void> ptr;
@@ -104,12 +160,13 @@ private:
         bool persisted = false;
     };
 
-    uint64_t generation_ = 1;
+    uint64_t generation_ = 0;
     uint64_t grace_frames_ = 0;
     std::unordered_map<uint64_t, Slot> slots_;
+    std::vector<std::vector<uint64_t>*> touch_recorders_;
 };
 
-/// Typed handle to a reactive model/state entity stored in a per-surface `EntityStore`.
+// Generational typed handle to a reactive model entity stored inside a window's `EntityStore`.
 template <typename T>
 struct Entity {
     uint64_t id = 0;
@@ -122,7 +179,7 @@ struct Entity {
 
 using SubscriptionId = uint64_t;
 
-/// Per-surface reactive entity container with typed observers (zero singletons, VST3-safe).
+// Per-surface reactive entity container supporting `create`, `read`, `update`, `notify`, and `observe`.
 class EntityStore {
 public:
     EntityStore() = default;
@@ -134,7 +191,7 @@ public:
     template <typename T, typename... Args>
     Entity<T> create(Args&&... args) {
         using StoredT = std::decay_t<T>;
-        const uint64_t id = next_id_++;
+        const uint64_t id = next_entity_id_++;
         const uint32_t gen = 1;
         Record rec{
             std::type_index(typeid(StoredT)),
@@ -155,11 +212,11 @@ public:
             it->second.type != std::type_index(typeid(StoredT))) {
             return nullptr;
         }
-        return static_cast<const StoredT*>(it->second.ptr.get());
+        return static_cast<const StoredT*>(it->second.data.get());
     }
 
     template <typename T>
-    T* try_get_mut(Entity<T> handle) {
+    T* get_mutable(Entity<T> handle) {
         using StoredT = std::decay_t<T>;
         auto it = records_.find(handle.id);
         if (it == records_.end()) return nullptr;
@@ -167,16 +224,15 @@ public:
             it->second.type != std::type_index(typeid(StoredT))) {
             return nullptr;
         }
-        return static_cast<StoredT*>(it->second.ptr.get());
+        return static_cast<StoredT*>(it->second.data.get());
     }
 
     template <typename T, typename MutFn>
     bool update(Entity<T> handle, Window& window, MutFn&& fn) {
-        T* ptr = try_get_mut(handle);
+        T* ptr = get_mutable(handle);
         if (!ptr) return false;
-        fn(*ptr);
-        notify(handle, window);
-        return true;
+        std::forward<MutFn>(fn)(*ptr);
+        return notify(handle, window);
     }
 
     template <typename T>
@@ -188,16 +244,16 @@ public:
             it->second.type != std::type_index(typeid(StoredT))) {
             return false;
         }
-        std::shared_ptr<void> pin = it->second.ptr;
+        std::shared_ptr<void> pin = it->second.data;
         auto observers_copy = it->second.observers;
         for (const auto& obs : observers_copy) {
-            if (obs.cb) obs.cb(pin.get(), window);
+            if (obs.fn) obs.fn(pin.get(), window);
         }
         return true;
     }
 
     template <typename T>
-    SubscriptionId observe(Entity<T> handle, std::function<void(const T&, Window&)> callback) {
+    SubscriptionId observe(Entity<T> handle, std::type_identity_t<std::function<void(const T&, Window&)>> callback) {
         using StoredT = std::decay_t<T>;
         auto it = records_.find(handle.id);
         if (it == records_.end() ||
@@ -206,13 +262,13 @@ public:
             !callback) {
             return 0;
         }
-        SubscriptionId sub_id = next_sub_id_++;
-        it->second.observers.push_back(Observer{
-            sub_id,
-            [cb = std::move(callback)](const void* raw, Window& win) {
-                cb(*static_cast<const StoredT*>(raw), win);
-            }
-        });
+        const SubscriptionId sub_id = next_sub_id_++;
+        ObserverEntry entry{};
+        entry.sub_id = sub_id;
+        entry.fn = [cb = std::move(callback)](const void* raw, Window& win) {
+            cb(*static_cast<const StoredT*>(raw), win);
+        };
+        it->second.observers.push_back(std::move(entry));
         sub_to_entity_[sub_id] = handle.id;
         return sub_id;
     }
@@ -220,13 +276,13 @@ public:
     bool unobserve(SubscriptionId sub_id) {
         auto map_it = sub_to_entity_.find(sub_id);
         if (map_it == sub_to_entity_.end()) return false;
-        uint64_t ent_id = map_it->second;
+        const uint64_t entity_id = map_it->second;
         sub_to_entity_.erase(map_it);
-        auto rec_it = records_.find(ent_id);
+        auto rec_it = records_.find(entity_id);
         if (rec_it == records_.end()) return false;
         auto& vec = rec_it->second.observers;
         for (auto it = vec.begin(); it != vec.end(); ++it) {
-            if (it->id == sub_id) {
+            if (it->sub_id == sub_id) {
                 vec.erase(it);
                 return true;
             }
@@ -239,7 +295,7 @@ public:
         auto it = records_.find(handle.id);
         if (it == records_.end() || it->second.generation != handle.generation) return false;
         for (const auto& obs : it->second.observers) {
-            sub_to_entity_.erase(obs.id);
+            sub_to_entity_.erase(obs.sub_id);
         }
         records_.erase(it);
         return true;
@@ -252,19 +308,19 @@ public:
     }
 
 private:
-    struct Observer {
-        SubscriptionId id = 0;
-        std::function<void(const void*, Window&)> cb;
+    struct ObserverEntry {
+        SubscriptionId sub_id = 0;
+        std::function<void(const void*, Window&)> fn;
     };
 
     struct Record {
         std::type_index type{typeid(void)};
-        uint32_t generation = 1;
-        std::shared_ptr<void> ptr;
-        std::vector<Observer> observers;
+        uint32_t generation = 0;
+        std::shared_ptr<void> data;
+        std::vector<ObserverEntry> observers;
     };
 
-    uint64_t next_id_ = 1;
+    uint64_t next_entity_id_ = 1;
     SubscriptionId next_sub_id_ = 1;
     std::unordered_map<uint64_t, Record> records_;
     std::unordered_map<SubscriptionId, uint64_t> sub_to_entity_;

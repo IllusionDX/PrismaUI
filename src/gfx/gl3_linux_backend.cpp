@@ -180,7 +180,7 @@ GL3LinuxBackend::~GL3LinuxBackend() {
     destroy_layer_pool();
     destroy_texture(cpu_upload_tex_);
     for (auto& kv : textures_) {
-        if (kv.second.gl_id) glDeleteTextures(1, &kv.second.gl_id);
+        if (kv.second.gl_id && !kv.second.imported) glDeleteTextures(1, &kv.second.gl_id);
     }
     textures_.clear();
 
@@ -802,6 +802,9 @@ void GL3LinuxBackend::flush_mesh_batch(const ClipStatePx& cs) {
 
 void GL3LinuxBackend::render(const Scene& scene, Color clear_color, float dpi_scale) {
     make_current();
+    for (const auto& pre_cb : scene.pre_pass_callbacks()) {
+        if (pre_cb) pre_cb(*this);
+    }
     last_draw_calls_ = 0;
     quad_verts_.clear();
     tex_verts_.clear();
@@ -1128,12 +1131,62 @@ Status GL3LinuxBackend::present(bool vsync) {
     return Status::Ok();
 }
 
+namespace {
+
+constexpr GLenum kGL_BGRA_EXT = 0x80E1;
+constexpr GLint  kGL_RGBA16F_EXT = 0x881A;
+constexpr GLenum kGL_HALF_FLOAT_EXT = 0x140B;
+
+void gl_format_info(TextureFormat fmt, GLint& internal_fmt, GLenum& pixel_fmt, GLenum& pixel_type) noexcept {
+    switch (fmt) {
+        case TextureFormat::Bgra8Unorm:
+            internal_fmt = GL_RGBA8;
+            pixel_fmt = kGL_BGRA_EXT;
+            pixel_type = GL_UNSIGNED_BYTE;
+            break;
+        case TextureFormat::Rgba16Float:
+            internal_fmt = kGL_RGBA16F_EXT;
+            pixel_fmt = GL_RGBA;
+            pixel_type = kGL_HALF_FLOAT_EXT;
+            break;
+        case TextureFormat::Rgba8Unorm:
+        default:
+            internal_fmt = GL_RGBA8;
+            pixel_fmt = GL_RGBA;
+            pixel_type = GL_UNSIGNED_BYTE;
+            break;
+    }
+}
+
+} // namespace
+
 TextureHandle GL3LinuxBackend::create_rgba8_texture(int width, int height, const uint8_t* initial_rgba8) {
-    if (width <= 0 || height <= 0) return {};
+    TextureDesc desc{};
+    desc.width = width;
+    desc.height = height;
+    desc.format = TextureFormat::Rgba8Unorm;
+    desc.initial_data = initial_rgba8;
+    desc.initial_stride_bytes = width * 4;
+    return create_texture(desc);
+}
+
+bool GL3LinuxBackend::update_rgba8_texture(TextureHandle tex, int x, int y, int w, int h,
+                                      const uint8_t* rgba8, int stride_bytes) {
+    return update_texture(tex, x, y, w, h, rgba8, stride_bytes);
+}
+
+TextureHandle GL3LinuxBackend::create_texture(const TextureDesc& desc) {
+    if ((false) || desc.width <= 0 || desc.height <= 0) return {};
     make_current();
     GLuint tex_id = 0;
     glGenTextures(1, &tex_id);
     if (!tex_id) return {};
+
+    GLint internal_fmt = GL_RGBA8;
+    GLenum pixel_fmt = GL_RGBA;
+    GLenum pixel_type = GL_UNSIGNED_BYTE;
+    gl_format_info(desc.format, internal_fmt, pixel_fmt, pixel_type);
+    const int bpp = bytes_per_pixel(desc.format);
 
     glBindTexture(GL_TEXTURE_2D, tex_id);
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
@@ -1141,55 +1194,93 @@ TextureHandle GL3LinuxBackend::create_rgba8_texture(int width, int height, const
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, kGL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, initial_rgba8);
+
+    const bool tight = (desc.initial_stride_bytes == 0 || desc.initial_stride_bytes == desc.width * bpp);
+    glTexImage2D(GL_TEXTURE_2D, 0, internal_fmt, desc.width, desc.height, 0,
+                 pixel_fmt, pixel_type, (desc.initial_data && tight) ? desc.initial_data : nullptr);
     glBindTexture(GL_TEXTURE_2D, 0);
 
-    uint64_t id = next_tex_id_++;
-    textures_[id] = GpuTextureEntry{tex_id, width, height};
-    return TextureHandle{id, reinterpret_cast<void*>(static_cast<uintptr_t>(tex_id)), width, height, device_epoch()};
+    const uint64_t id = next_tex_id_++;
+    textures_[id] = GpuTextureEntry{tex_id, desc.width, desc.height, desc.format, false};
+    TextureHandle th{id, reinterpret_cast<void*>(static_cast<uintptr_t>(tex_id)),
+                      desc.width, desc.height, device_epoch(), desc.format, false};
+    if (desc.initial_data && !tight) {
+        update_texture(th, 0, 0, desc.width, desc.height, desc.initial_data, desc.initial_stride_bytes);
+    }
+    return th;
 }
 
-bool GL3LinuxBackend::update_rgba8_texture(TextureHandle tex, int x, int y, int w, int h,
-                                           const uint8_t* rgba8, int stride_bytes) {
-    if (!owns_texture(tex) || !rgba8 || w <= 0 || h <= 0) return false;
+bool GL3LinuxBackend::update_texture(TextureHandle tex, int x, int y, int w, int h,
+                                const void* data, int stride_bytes) {
+    if (!owns_texture(tex) || (false) || !data || w <= 0 || h <= 0) return false;
     auto it = textures_.find(tex.id);
-    if (it == textures_.end()) return false;
+    if (it == textures_.end() || !it->second.gl_id) return false;
 
-    int eff_stride = stride_bytes > 0 ? stride_bytes : (w * 4);
-    int x0 = std::max(0, x);
-    int y0 = std::max(0, y);
-    int x1 = std::min(it->second.width, x + w);
-    int y1 = std::min(it->second.height, y + h);
+    GLint internal_fmt = GL_RGBA8;
+    GLenum pixel_fmt = GL_RGBA;
+    GLenum pixel_type = GL_UNSIGNED_BYTE;
+    gl_format_info(it->second.format, internal_fmt, pixel_fmt, pixel_type);
+    const int bpp = bytes_per_pixel(it->second.format);
+    const int eff_stride = stride_bytes > 0 ? stride_bytes : (w * bpp);
+
+    const int x0 = std::max(0, x);
+    const int y0 = std::max(0, y);
+    const int x1 = std::min(it->second.width, x + w);
+    const int y1 = std::min(it->second.height, y + h);
     if (x1 <= x0 || y1 <= y0) return false;
-    int rw = x1 - x0;
-    int rh = y1 - y0;
-    const uint8_t* src_base = rgba8 + static_cast<size_t>(y0 - y) * eff_stride + static_cast<size_t>(x0 - x) * 4;
+    const int rw = x1 - x0;
+    const int rh = y1 - y0;
+    const auto* src_bytes = static_cast<const uint8_t*>(data);
+    const uint8_t* src_base = src_bytes
+                            + static_cast<size_t>(y0 - y) * static_cast<size_t>(eff_stride)
+                            + static_cast<size_t>(x0 - x) * static_cast<size_t>(bpp);
 
     make_current();
     glBindTexture(GL_TEXTURE_2D, it->second.gl_id);
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-
-    if (eff_stride == rw * 4) {
-        glTexSubImage2D(GL_TEXTURE_2D, 0, x0, y0, rw, rh, GL_RGBA, GL_UNSIGNED_BYTE, src_base);
+    if (eff_stride == rw * bpp) {
+        glTexSubImage2D(GL_TEXTURE_2D, 0, x0, y0, rw, rh, pixel_fmt, pixel_type, src_base);
     } else {
-        std::vector<uint8_t> packed(static_cast<size_t>(rw) * rh * 4);
+        std::vector<uint8_t> packed(static_cast<size_t>(rw) * static_cast<size_t>(rh) * static_cast<size_t>(bpp));
         for (int row = 0; row < rh; ++row) {
-            std::memcpy(packed.data() + static_cast<size_t>(row) * rw * 4,
-                        src_base + static_cast<size_t>(row) * eff_stride,
-                        static_cast<size_t>(rw) * 4);
+            std::memcpy(packed.data() + static_cast<size_t>(row) * static_cast<size_t>(rw * bpp),
+                        src_base + static_cast<size_t>(row) * static_cast<size_t>(eff_stride),
+                        static_cast<size_t>(rw * bpp));
         }
-        glTexSubImage2D(GL_TEXTURE_2D, 0, x0, y0, rw, rh, GL_RGBA, GL_UNSIGNED_BYTE, packed.data());
+        glTexSubImage2D(GL_TEXTURE_2D, 0, x0, y0, rw, rh, pixel_fmt, pixel_type, packed.data());
     }
     glBindTexture(GL_TEXTURE_2D, 0);
     return true;
+}
+
+TextureHandle GL3LinuxBackend::import_native_texture(const NativeTextureImportDesc& desc) {
+    if (!desc.native_view_or_handle || desc.width <= 0 || desc.height <= 0) return {};
+    const auto gl_id = static_cast<GLuint>(reinterpret_cast<uintptr_t>(desc.native_view_or_handle));
+    if (gl_id == 0) return {};
+    const uint64_t id = next_tex_id_++;
+    textures_[id] = GpuTextureEntry{gl_id, desc.width, desc.height, desc.format, true};
+    return TextureHandle{id, desc.native_view_or_handle, desc.width, desc.height, device_epoch(), desc.format, true};
+}
+
+void GL3LinuxBackend::release_imported_texture(TextureHandle& tex) {
+    destroy_texture(tex);
+}
+
+void* GL3LinuxBackend::native_texture_resource(TextureHandle tex) const {
+    if (!owns_texture(tex)) return nullptr;
+    auto it = textures_.find(tex.id);
+    if (it == textures_.end()) return nullptr;
+    return reinterpret_cast<void*>(static_cast<uintptr_t>(it->second.gl_id));
 }
 
 void GL3LinuxBackend::destroy_texture(TextureHandle& tex) {
     if (owns_texture(tex)) {
         auto it = textures_.find(tex.id);
         if (it != textures_.end()) {
-            make_current();
-            if (it->second.gl_id) glDeleteTextures(1, &it->second.gl_id);
+            if (!(false) && it->second.gl_id && !it->second.imported) {
+                make_current();
+                glDeleteTextures(1, &it->second.gl_id);
+            }
             textures_.erase(it);
         }
     }

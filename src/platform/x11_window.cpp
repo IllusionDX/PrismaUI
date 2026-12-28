@@ -227,8 +227,10 @@ bool X11Window::init_common(int dip_w, int dip_h, ::Window parent, bool embedded
                      PropertyChangeMask;
     swa.background_pixmap = kX11None;
 
+    const int init_x = (!embedded && initial_pos_px_.has_value()) ? static_cast<int>(std::lround(initial_pos_px_->x)) : 0;
+    const int init_y = (!embedded && initial_pos_px_.has_value()) ? static_cast<int>(std::lround(initial_pos_px_->y)) : 0;
     window_ = XCreateWindow(
-        display_, root, 0, 0,
+        display_, root, init_x, init_y,
         static_cast<unsigned int>(phys_w_), static_cast<unsigned int>(phys_h_),
         0, CopyFromParent, InputOutput, CopyFromParent,
         CWEventMask | CWBackPixmap, &swa);
@@ -288,6 +290,16 @@ bool X11Window::init_common(int dip_w, int dip_h, ::Window parent, bool embedded
             XChangeProperty(display_, window_, wm_type, XA_ATOM, 32, PropModeReplace,
                             reinterpret_cast<const unsigned char*>(&util_type), 1);
         }
+        if (owner_xid_ != 0) {
+            XSetTransientForHint(display_, window_, owner_xid_);
+        }
+        if (initial_pos_px_.has_value()) {
+            XSizeHints sh{};
+            sh.flags = USPosition;
+            sh.x = init_x;
+            sh.y = init_y;
+            XSetWMNormalHints(display_, window_, &sh);
+        }
         if (always_on_top_) {
             Atom wm_state = XInternAtom(display_, "_NET_WM_STATE", False);
             Atom above = XInternAtom(display_, "_NET_WM_STATE_ABOVE", False);
@@ -317,6 +329,71 @@ void X11Window::configure_window_style(WindowDecorations decorations, WindowKind
     decorations_ = decorations;
     kind_ = kind;
     always_on_top_ = always_on_top;
+}
+
+void X11Window::configure_window_placement(std::optional<Vec2> initial_pos_px, void* owner_native_handle) {
+    initial_pos_px_ = initial_pos_px;
+    owner_xid_ = static_cast<::Window>(reinterpret_cast<uintptr_t>(owner_native_handle));
+}
+
+Rect X11Window::outer_bounds_px() const {
+    if (!display_ || !window_) {
+        return {0.0f, 0.0f, static_cast<float>(phys_w_), static_cast<float>(phys_h_)};
+    }
+    int rx = 0, ry = 0;
+    ::Window child_ret = 0;
+    XTranslateCoordinates(display_, window_, DefaultRootWindow(display_), 0, 0, &rx, &ry, &child_ret);
+    return {static_cast<float>(rx), static_cast<float>(ry),
+            static_cast<float>(phys_w_), static_cast<float>(phys_h_)};
+}
+
+void X11Window::set_outer_position_px(int screen_x, int screen_y) {
+    if (!display_ || !window_) return;
+    XMoveWindow(display_, window_, screen_x, screen_y);
+    XFlush(display_);
+}
+
+void X11Window::bring_to_front() {
+    if (!display_ || !window_) return;
+    XRaiseWindow(display_, window_);
+    XFlush(display_);
+}
+
+void* X11Window::create_child_viewport_surface(Rect bounds_dip) {
+    if (!display_ || !window_) return nullptr;
+    const int x = static_cast<int>(std::lround(bounds_dip.x * dpi_scale_));
+    const int y = static_cast<int>(std::lround(bounds_dip.y * dpi_scale_));
+    const unsigned int w = static_cast<unsigned int>(std::max(1, static_cast<int>(std::lround(bounds_dip.w * dpi_scale_))));
+    const unsigned int h = static_cast<unsigned int>(std::max(1, static_cast<int>(std::lround(bounds_dip.h * dpi_scale_))));
+    ::Window child = XCreateSimpleWindow(display_, window_, x, y, w, h, 0, 0, 0);
+    if (!child) return nullptr;
+    XMapWindow(display_, child);
+    XFlush(display_);
+    return reinterpret_cast<void*>(static_cast<uintptr_t>(child));
+}
+
+void X11Window::update_child_viewport_surface(void* child_handle, Rect bounds_dip, bool visible) {
+    if (!display_ || !child_handle) return;
+    const ::Window child = static_cast<::Window>(reinterpret_cast<uintptr_t>(child_handle));
+    if (!visible) {
+        XUnmapWindow(display_, child);
+        XFlush(display_);
+        return;
+    }
+    const int x = static_cast<int>(std::lround(bounds_dip.x * dpi_scale_));
+    const int y = static_cast<int>(std::lround(bounds_dip.y * dpi_scale_));
+    const unsigned int w = static_cast<unsigned int>(std::max(1, static_cast<int>(std::lround(bounds_dip.w * dpi_scale_))));
+    const unsigned int h = static_cast<unsigned int>(std::max(1, static_cast<int>(std::lround(bounds_dip.h * dpi_scale_))));
+    XMoveResizeWindow(display_, child, x, y, w, h);
+    XMapWindow(display_, child);
+    XFlush(display_);
+}
+
+void X11Window::destroy_child_viewport_surface(void* child_handle) {
+    if (!display_ || !child_handle) return;
+    const ::Window child = static_cast<::Window>(reinterpret_cast<uintptr_t>(child_handle));
+    XDestroyWindow(display_, child);
+    XFlush(display_);
 }
 
 bool X11Window::create_toplevel(const std::string& title, int dip_w, int dip_h, PlatformWindowCallbacks cbs) {

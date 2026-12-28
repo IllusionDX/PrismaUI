@@ -1,11 +1,11 @@
 cmake_minimum_required(VERSION 3.20)
 project(PrismaUI LANGUAGES CXX)
 
-set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-option(PRISMAUI_HEADLESS_ONLY "Build PrismaUI with headless Software/Vulkan backend only (skip native X11/Wayland discovery)" OFF)
+option(PRISMAUI_HEADLESS_ONLY "Build PrismaUI with headless Software and Vulkan backends only (skip native X11/Wayland discovery)" OFF)
 
 add_library(prismaui STATIC
     src/input/actions.cpp
@@ -18,6 +18,7 @@ add_library(prismaui STATIC
     src/text/text_shaper.cpp
     src/ui/div.cpp
     src/ui/canvas.cpp
+    src/ui/retained_view.cpp
     src/ui/text.cpp
     src/ui/app.cpp
 )

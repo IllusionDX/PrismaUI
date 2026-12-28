@@ -23,6 +23,8 @@
 #include "prismaui/ui/div.h"
 #include "prismaui/ui/element.h"
 #include "prismaui/ui/icon.h"
+#include "prismaui/ui/native_viewport.h"
 #include "prismaui/ui/portal.h"
+#include "prismaui/ui/retained_view.h"
 #include "prismaui/ui/text.h"
 #include "prismaui/ui/virtual_list.h"

@@ -339,28 +339,44 @@ inline bool corners_equal(const Corners& a, const Corners& b) {
 D3D11Backend::~D3D11Backend() {
     layer_pool_.clear();
     destroy_texture(cpu_upload_tex_);
-    textures_.clear();
+    rtv_.Reset();
+    swap_chain_.Reset();
+    shared_.reset();
 }
 
-bool D3D11Backend::initialize(HWND hwnd, int phys_w, int phys_h) {
+bool D3D11Backend::initialize(HWND hwnd, int phys_w, int phys_h,
+                              std::shared_ptr<SharedGpuDevice> shared_dev) {
     hwnd_ = hwnd;
     width_ = std::max(1, phys_w);
     height_ = std::max(1, phys_h);
 
-    const D3D_FEATURE_LEVEL levels[] = {
-        D3D_FEATURE_LEVEL_11_1,
-        D3D_FEATURE_LEVEL_11_0,
-        D3D_FEATURE_LEVEL_10_1,
-        D3D_FEATURE_LEVEL_10_0
-    };
-    D3D_FEATURE_LEVEL achieved{};
-    UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+    if (auto existing = std::dynamic_pointer_cast<SharedD3D11State>(shared_dev);
+        existing && existing->device && existing->context) {
+        shared_ = std::move(existing);
+        device_ = shared_->device;
+        context_ = shared_->context;
+    } else {
+        const D3D_FEATURE_LEVEL levels[] = {
+            D3D_FEATURE_LEVEL_11_1,
+            D3D_FEATURE_LEVEL_11_0,
+            D3D_FEATURE_LEVEL_10_1,
+            D3D_FEATURE_LEVEL_10_0
+        };
+        D3D_FEATURE_LEVEL achieved{};
+        UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
 
-    HRESULT hr = D3D11CreateDevice(
-        nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags,
-        levels, static_cast<UINT>(std::size(levels)), D3D11_SDK_VERSION,
-        &device_, &achieved, &context_);
-    if (FAILED(hr)) return false;
+        HRESULT hr_dev = D3D11CreateDevice(
+            nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags,
+            levels, static_cast<UINT>(std::size(levels)), D3D11_SDK_VERSION,
+            &device_, &achieved, &context_);
+        if (FAILED(hr_dev)) return false;
+
+        shared_ = std::make_shared<SharedD3D11State>();
+        shared_->device = device_;
+        shared_->context = context_;
+        shared_->feature_level = achieved;
+    }
+    HRESULT hr = S_OK;
 
     ComPtr<IDXGIDevice> dxgi_dev;
     ComPtr<IDXGIAdapter> adapter;
@@ -770,6 +786,10 @@ void D3D11Backend::flush_mesh_batch(const ClipStatePx& cs) {
 void D3D11Backend::render(const Scene& scene, Color clear_color, float dpi_scale) {
     if (!rtv_ || !context_) return;
 
+    for (const auto& pre_cb : scene.pre_pass_callbacks()) {
+        if (pre_cb) pre_cb(*this);
+    }
+
     last_draw_calls_ = 0;
     float ca = clear_color.a > 0.0f ? clear_color.a : 1.0f;
     const float clear_rgba[4] = {clear_color.r * ca, clear_color.g * ca, clear_color.b * ca, ca};
@@ -1159,53 +1179,100 @@ Status D3D11Backend::present(bool vsync) {
     return Status::Ok();
 }
 
+namespace {
+
+DXGI_FORMAT to_dxgi_format(TextureFormat fmt) noexcept {
+    switch (fmt) {
+        case TextureFormat::Bgra8Unorm:  return DXGI_FORMAT_B8G8R8A8_UNORM;
+        case TextureFormat::Rgba16Float: return DXGI_FORMAT_R16G16B16A16_FLOAT;
+        case TextureFormat::Rgba8Unorm:
+        default:                         return DXGI_FORMAT_R8G8B8A8_UNORM;
+    }
+}
+
+} // namespace
+
 TextureHandle D3D11Backend::create_rgba8_texture(int width, int height, const uint8_t* initial_rgba8) {
-    if (!device_ || width <= 0 || height <= 0) return {};
-
-    D3D11_TEXTURE2D_DESC td{};
-    td.Width = static_cast<UINT>(width);
-    td.Height = static_cast<UINT>(height);
-    td.MipLevels = 1;
-    td.ArraySize = 1;
-    td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-    td.SampleDesc.Count = 1;
-    td.Usage = D3D11_USAGE_DEFAULT;
-    td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-
-    D3D11_SUBRESOURCE_DATA init{};
-    init.pSysMem = initial_rgba8;
-    init.SysMemPitch = static_cast<UINT>(width * 4);
-
-    GpuTextureEntry entry{};
-    entry.width = width;
-    entry.height = height;
-    if (FAILED(device_->CreateTexture2D(&td, initial_rgba8 ? &init : nullptr, &entry.texture)))
-        return {};
-    if (FAILED(device_->CreateShaderResourceView(entry.texture.Get(), nullptr, &entry.srv)))
-        return {};
-
-    uint64_t id = next_tex_id_++;
-    void* srv_ptr = entry.srv.Get();
-    textures_[id] = std::move(entry);
-    return TextureHandle{id, srv_ptr, width, height, device_epoch()};
+    TextureDesc desc{};
+    desc.width = width;
+    desc.height = height;
+    desc.format = TextureFormat::Rgba8Unorm;
+    desc.usage = static_cast<uint8_t>(TextureUsage::Sampled);
+    desc.initial_data = initial_rgba8;
+    desc.initial_stride_bytes = width * 4;
+    return create_texture(desc);
 }
 
 bool D3D11Backend::update_rgba8_texture(TextureHandle tex, int x, int y, int w, int h,
                                         const uint8_t* rgba8, int stride_bytes) {
-    if (!owns_texture(tex) || !context_ || !rgba8 || w <= 0 || h <= 0) return false;
-    auto it = textures_.find(tex.id);
-    if (it == textures_.end()) return false;
+    return update_texture(tex, x, y, w, h, rgba8, stride_bytes);
+}
 
-    int eff_stride = stride_bytes > 0 ? stride_bytes : (w * 4);
-    int x0 = std::max(0, x);
-    int y0 = std::max(0, y);
-    int x1 = std::min(it->second.width, x + w);
-    int y1 = std::min(it->second.height, y + h);
+TextureHandle D3D11Backend::create_texture(const TextureDesc& desc) {
+    if (!device_ || !shared_ || desc.width <= 0 || desc.height <= 0) return {};
+    const int bpp = bytes_per_pixel(desc.format);
+
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = static_cast<UINT>(desc.width);
+    td.Height = static_cast<UINT>(desc.height);
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.Format = to_dxgi_format(desc.format);
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    if ((desc.usage & static_cast<uint8_t>(TextureUsage::RenderTarget)) != 0) {
+        td.BindFlags |= D3D11_BIND_RENDER_TARGET;
+    }
+    if ((desc.usage & static_cast<uint8_t>(TextureUsage::Storage)) != 0 &&
+        shared_->feature_level >= D3D_FEATURE_LEVEL_11_0) {
+        td.BindFlags |= D3D11_BIND_UNORDERED_ACCESS;
+    }
+
+    D3D11_SUBRESOURCE_DATA init{};
+    init.pSysMem = desc.initial_data;
+    init.SysMemPitch = static_cast<UINT>(desc.initial_stride_bytes > 0 ? desc.initial_stride_bytes : (desc.width * bpp));
+
+    GpuTextureEntry entry{};
+    entry.width = desc.width;
+    entry.height = desc.height;
+    entry.format = desc.format;
+    if (FAILED(device_->CreateTexture2D(&td, desc.initial_data ? &init : nullptr, &entry.texture))) {
+        return {};
+    }
+    if (FAILED(device_->CreateShaderResourceView(entry.texture.Get(), nullptr, &entry.srv))) {
+        return {};
+    }
+    if ((td.BindFlags & D3D11_BIND_RENDER_TARGET) != 0) {
+        device_->CreateRenderTargetView(entry.texture.Get(), nullptr, &entry.rtv);
+    }
+
+    const uint64_t id = shared_->next_tex_id++;
+    void* srv_ptr = entry.srv.Get();
+    shared_->textures[id] = std::move(entry);
+    return TextureHandle{id, srv_ptr, desc.width, desc.height, device_epoch(), desc.format, false};
+}
+
+bool D3D11Backend::update_texture(TextureHandle tex, int x, int y, int w, int h,
+                                  const void* data, int stride_bytes) {
+    if (!owns_texture(tex) || !context_ || !shared_ || !data || w <= 0 || h <= 0) return false;
+    auto it = shared_->textures.find(tex.id);
+    if (it == shared_->textures.end() || !it->second.texture) return false;
+
+    const int bpp = bytes_per_pixel(it->second.format);
+    const int eff_stride = stride_bytes > 0 ? stride_bytes : (w * bpp);
+    const int x0 = std::max(0, x);
+    const int y0 = std::max(0, y);
+    const int x1 = std::min(it->second.width, x + w);
+    const int y1 = std::min(it->second.height, y + h);
     if (x1 <= x0 || y1 <= y0) return false;
 
-    int rw = x1 - x0;
-    int rh = y1 - y0;
-    const uint8_t* src_base = rgba8 + static_cast<size_t>(y0 - y) * eff_stride + static_cast<size_t>(x0 - x) * 4;
+    const int rw = x1 - x0;
+    const int rh = y1 - y0;
+    const auto* src_bytes = static_cast<const uint8_t*>(data);
+    const uint8_t* src_base = src_bytes
+                            + static_cast<size_t>(y0 - y) * static_cast<size_t>(eff_stride)
+                            + static_cast<size_t>(x0 - x) * static_cast<size_t>(bpp);
 
     D3D11_BOX box{};
     box.left = static_cast<UINT>(x0);
@@ -1215,23 +1282,57 @@ bool D3D11Backend::update_rgba8_texture(TextureHandle tex, int x, int y, int w, 
     box.front = 0;
     box.back = 1;
 
-    if (eff_stride == rw * 4) {
-        context_->UpdateSubresource(it->second.texture.Get(), 0, &box, src_base, static_cast<UINT>(rw * 4), 0);
+    if (eff_stride == rw * bpp) {
+        context_->UpdateSubresource(it->second.texture.Get(), 0, &box, src_base, static_cast<UINT>(rw * bpp), 0);
     } else {
-        upload_repack_.resize(static_cast<size_t>(rw) * rh * 4);
+        upload_repack_.resize(static_cast<size_t>(rw) * static_cast<size_t>(rh) * static_cast<size_t>(bpp));
         for (int row = 0; row < rh; ++row) {
-            std::memcpy(upload_repack_.data() + static_cast<size_t>(row) * rw * 4,
-                        src_base + static_cast<size_t>(row) * eff_stride,
-                        static_cast<size_t>(rw) * 4);
+            std::memcpy(upload_repack_.data() + static_cast<size_t>(row) * static_cast<size_t>(rw * bpp),
+                        src_base + static_cast<size_t>(row) * static_cast<size_t>(eff_stride),
+                        static_cast<size_t>(rw * bpp));
         }
-        context_->UpdateSubresource(it->second.texture.Get(), 0, &box, upload_repack_.data(), static_cast<UINT>(rw * 4), 0);
+        context_->UpdateSubresource(it->second.texture.Get(), 0, &box, upload_repack_.data(),
+                                    static_cast<UINT>(rw * bpp), 0);
     }
     return true;
 }
 
+TextureHandle D3D11Backend::import_native_texture(const NativeTextureImportDesc& desc) {
+    if (!shared_ || !desc.native_view_or_handle || desc.width <= 0 || desc.height <= 0) return {};
+    GpuTextureEntry entry{};
+    entry.srv = static_cast<ID3D11ShaderResourceView*>(desc.native_view_or_handle);
+    if (desc.native_resource) {
+        entry.texture = static_cast<ID3D11Texture2D*>(desc.native_resource);
+    }
+    entry.width = desc.width;
+    entry.height = desc.height;
+    entry.format = desc.format;
+    entry.imported = true;
+
+    const uint64_t id = shared_->next_tex_id++;
+    shared_->textures[id] = std::move(entry);
+    return TextureHandle{id, desc.native_view_or_handle, desc.width, desc.height, device_epoch(), desc.format, true};
+}
+
+void D3D11Backend::release_imported_texture(TextureHandle& tex) {
+    destroy_texture(tex);
+}
+
+void* D3D11Backend::native_texture_resource(TextureHandle tex) const {
+    if (!owns_texture(tex) || !shared_) return nullptr;
+    auto it = shared_->textures.find(tex.id);
+    return (it != shared_->textures.end()) ? it->second.texture.Get() : nullptr;
+}
+
+void* D3D11Backend::native_texture_render_target(TextureHandle tex) const {
+    if (!owns_texture(tex) || !shared_) return nullptr;
+    auto it = shared_->textures.find(tex.id);
+    return (it != shared_->textures.end()) ? it->second.rtv.Get() : nullptr;
+}
+
 void D3D11Backend::destroy_texture(TextureHandle& tex) {
-    if (owns_texture(tex)) {
-        textures_.erase(tex.id);
+    if (owns_texture(tex) && shared_) {
+        shared_->textures.erase(tex.id);
     }
     tex = {};
 }

@@ -13,14 +13,14 @@
 namespace pui {
 
 enum class WindowDecorations : uint8_t {
-    ServerSide = 0, // Standard OS window frame & titlebar
-    ClientSide = 1  // Custom frameless / CSD window with native resize & snap hit-testing
+    ServerSide = 0, // Standard OS window frame and titlebar
+    ClientSide = 1  // Frameless / client-side decorated window with native resize and snap hit-testing
 };
 
 enum class WindowKind : uint8_t {
     Normal = 0,
-    FloatingUtility = 1, // Tool palette / plugin utility window
-    PopUp = 2            // Borderless popup / splash surface
+    FloatingUtility = 1, // Floating tool palette or detached inspector window
+    PopUp = 2            // Borderless popup or tear-off menu surface
 };
 
 struct MonitorInfo {
@@ -43,8 +43,8 @@ struct AccessibilityNode {
 };
 
 struct FileFilter {
-    std::string label;      // e.g. "Images"
-    std::string extensions; // semicolon-separated globs, e.g. "*.png;*.jpg;*.psd"
+    std::string label;      // Display label, e.g. "Images"
+    std::string extensions; // Semicolon-separated globs, e.g. "*.png;*.jpg;*.psd"
 };
 
 struct FileDialogOptions {
@@ -70,7 +70,7 @@ struct PlatformWindowCallbacks {
     std::function<void()> on_close;
 };
 
-/// Cross-platform window & OS integration abstraction (implemented by Win32, Cocoa, Wayland/X11, Wasm).
+// Cross-platform window and OS integration interface (Win32, Cocoa, Wayland/X11, WebAssembly).
 class PlatformWindow {
 public:
     virtual ~PlatformWindow() = default;
@@ -79,16 +79,32 @@ public:
                                         WindowKind /*kind*/,
                                         bool /*always_on_top*/) {}
 
+    // Configures optional initial screen-space coordinates and transient owner handle (`HWND` / X11 `Window`)
+    // prior to `create_toplevel()` so floating tool palettes stay stacked above their owner window.
+    virtual void configure_window_placement(std::optional<Vec2> /*initial_pos_px*/,
+                                            void* /*owner_native_handle*/) {}
+
     virtual bool create_toplevel(const std::string& title, int dip_w, int dip_h,
                                  PlatformWindowCallbacks cbs) = 0;
     virtual bool create_embedded(void* native_parent, int dip_w, int dip_h,
                                  PlatformWindowCallbacks cbs) = 0;
     virtual void set_bounds(int dip_w, int dip_h) = 0;
+    virtual Rect outer_bounds_px() const {
+        return {0.0f, 0.0f, static_cast<float>(phys_width()), static_cast<float>(phys_height())};
+    }
+    virtual void set_outer_position_px(int /*screen_x*/, int /*screen_y*/) {}
+    virtual void bring_to_front() {}
+
     virtual void show() = 0;
     virtual void close() = 0;
     virtual void minimize() {}
     virtual void toggle_maximize() {}
     virtual void start_system_move() {}
+
+    // Optional child surface hooks for external swapchain hosts (`NativeViewportElement`).
+    virtual void* create_child_viewport_surface(Rect /*bounds_dip*/) { return nullptr; }
+    virtual void update_child_viewport_surface(void* /*child_handle*/, Rect /*bounds_dip*/, bool /*visible*/) {}
+    virtual void destroy_child_viewport_surface(void* /*child_handle*/) {}
 
     virtual void set_cursor(CursorKind kind) = 0;
     virtual void set_capture(bool capture) = 0;
@@ -127,11 +143,11 @@ public:
     virtual void pump_events() = 0;
     virtual void wait_events() = 0;
 
-    /// Appends pollable POSIX file descriptors (e.g. X11 socket, Wayland fd, wakeup pipe)
-    /// so `App::run()` can multiplex N windows simultaneously without starving windows 2..N.
+    // Appends pollable POSIX file descriptors (X11 socket, Wayland fd, wakeup pipe)
+    // so `App::run()` can multiplex N windows simultaneously without starving secondary surfaces.
     virtual void collect_poll_fds(std::vector<int>& /*out_fds*/) const {}
 
-    /// Optional platform-owned event loop (e.g. WebAssembly requestAnimationFrame).
+    // Optional platform-owned event loop (used by WebAssembly `requestAnimationFrame`).
     virtual bool run_custom_loop(std::function<void()> /*tick*/) { return false; }
 
 protected:

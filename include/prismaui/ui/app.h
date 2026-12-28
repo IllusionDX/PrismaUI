@@ -5,8 +5,11 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <source_location>
+#include <span>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 #include "prismaui/core/arena.h"
@@ -20,6 +23,7 @@
 #include "prismaui/input/events.h"
 #include "prismaui/platform/platform_window.h"
 #include "prismaui/ui/element.h"
+#include "prismaui/ui/retained_view.h"
 
 namespace pui {
 
@@ -38,6 +42,9 @@ struct WindowOptions {
     std::string title = "PrismaUI";
     int width = 1280;
     int height = 760;
+    std::optional<Vec2> initial_position_px{};
+    void* owner_native_window = nullptr;
+    std::shared_ptr<SharedGpuDevice> shared_device;
     Color clear_color = rgb(0x141414);
     PreferredBackend backend = PreferredBackend::Auto;
     WindowDecorations decorations = WindowDecorations::ServerSide;
@@ -52,11 +59,14 @@ using RenderRootFn = std::function<ElementPtr(Window&)>;
 using FileDropHandler = std::function<void(const std::vector<std::string>&, Window&)>;
 using DeviceLostHandler = std::function<void(Window&)>;
 
-/// Builds a hierarchical semantic accessibility tree from a frame's `HitboxRegistry` snapshot.
+// Builds a hierarchical semantic accessibility tree from a frame's `HitboxRegistry` snapshot.
 std::vector<AccessibilityNode> build_accessibility_tree(const HitboxRegistry& hitboxes, uint64_t focused_id = 0);
 
 class Window {
 public:
+    Window() {
+        view_registry_.attach_window(this, [this]() { request_redraw(); });
+    }
     virtual ~Window() = default;
 
     virtual Size viewport_size() const = 0;
@@ -65,21 +75,35 @@ public:
     virtual GpuContext& gpu() = 0;
     virtual Vec2 mouse_position() const = 0;
 
+    virtual void* native_window_handle() const { return nullptr; }
+    virtual Rect outer_bounds_px() const {
+        Size vp = viewport_size();
+        float s = dpi_scale();
+        return {0.0f, 0.0f, vp.width * s, vp.height * s};
+    }
+    virtual void set_outer_position_px(int /*screen_x*/, int /*screen_y*/) {}
+    virtual void bring_to_front() {}
+
     virtual void set_cursor(CursorKind cursor) = 0;
     virtual void capture_mouse(uint64_t hitbox_id) = 0;
     virtual void release_mouse() = 0;
     virtual uint64_t captured_hitbox() const = 0;
 
-    /// Enables/disables infinite rotary pointer lock (hides cursor and streams unbounded relative mouse deltas).
+    // Enables or disables infinite rotary pointer lock (hides cursor and streams unbounded relative deltas).
     virtual void set_pointer_lock(bool locked) { local_pointer_locked_ = locked; }
     virtual bool is_pointer_locked() const { return local_pointer_locked_; }
 
-    /// Native desktop window actions (used by custom CSD titlebar controls).
+    // Native desktop window actions used by custom client-side titlebars and tear-off windows.
     virtual void minimize_window() {}
     virtual void toggle_maximize_window() {}
     virtual void start_window_drag() {}
 
-    /// Enumerates connected displays with physical bounds, work area, and per-monitor DPI scale.
+    // Synchronizes a Flexbox-positioned child OS surface (`HWND` / X11 `Window` / `wl_subsurface`).
+    virtual void* sync_child_viewport_surface(uint64_t /*element_id*/, Rect /*bounds_dip*/, bool /*visible*/) {
+        return nullptr;
+    }
+
+    // Enumerates connected displays with physical bounds, work area, and per-monitor DPI scale.
     virtual std::vector<MonitorInfo> monitors() const {
         Size vp = viewport_size();
         float s = dpi_scale();
@@ -92,7 +116,6 @@ public:
         return {m};
     }
 
-    /// Returns the semantic accessibility tree built from the active frame's `Role` / `aria_label` elements.
     virtual std::vector<AccessibilityNode> accessibility_tree() const { return {}; }
 
     virtual uint64_t focused_id() const { return local_focused_id_; }
@@ -105,12 +128,16 @@ public:
         return FocusHandle{0x4000000000000000ull | (next_focus_handle_id_++)};
     }
 
-    /// Registers an in-memory `.ttf` / `.otf` font buffer scoped to this window's FontRasterizer.
+    // Registers an in-memory `.ttf` / `.otf` font buffer scoped to this window's FontRasterizer.
     virtual bool register_font_bytes(const uint8_t* /*data*/, size_t /*size*/, std::string /*alias*/ = {}) {
         return false;
     }
 
-    /// Updates the focused text input caret/selection rectangle (in DIPs) for OS IME candidate window placement.
+    bool register_font_bytes(std::span<const uint8_t> font_data, std::string alias = {}) {
+        return register_font_bytes(font_data.data(), font_data.size(), std::move(alias));
+    }
+
+    // Updates the focused text input caret rectangle (in DIPs) for OS IME candidate window placement.
     virtual void set_text_input_rect(Rect cursor_dip) { local_ime_rect_ = cursor_dip; }
     virtual Rect text_input_rect() const { return local_ime_rect_; }
 
@@ -118,11 +145,13 @@ public:
     virtual StateStore& state_store() { return state_store_; }
     virtual EntityStore& entity_store() { return entity_store_; }
     virtual const EntityStore& entity_store() const { return entity_store_; }
+    virtual ViewRegistry& view_registry() { return view_registry_; }
+    virtual const ViewRegistry& view_registry() const { return view_registry_; }
     virtual DragController& drag_controller() { return drag_controller_; }
     virtual const DragController& drag_controller() const { return drag_controller_; }
     const DragPayload* active_drag() const { return drag_controller().active_payload(); }
 
-    // ---- Retained per-element state (`use_state<T>`) ----
+    // Retained per-element state (`use_state<T>` and automatic callsite `use_state_here<T>`).
     template <typename T>
     T& use_state(uint64_t id, T initial_value = T{}) {
         return state_store().get_or_init<T>(id, std::move(initial_value), false);
@@ -131,6 +160,12 @@ public:
     template <typename T>
     T& use_state(std::string_view stable_name, T initial_value = T{}) {
         return state_store().get_or_init<T>(element_id(stable_name), std::move(initial_value), false);
+    }
+
+    template <typename T>
+    T& use_state_here(T initial_value = T{}, uint64_t key_salt = 0,
+                      std::source_location loc = std::source_location::current()) {
+        return state_store().get_or_init<T>(source_location_id(loc, key_salt), std::move(initial_value), false);
     }
 
     template <typename T, typename InitFn>
@@ -153,7 +188,52 @@ public:
         return state_store().get_or_init<T>(element_id(stable_name), std::move(initial_value), true);
     }
 
-    // ---- Reactive Entity model (`Entity<T>`, `observe`, `notify_entity`) ----
+    // Retained view subtree creation, mounting, and granular paint/subtree invalidation.
+    template <RetainedViewLike V, typename... Args>
+    ViewHandle<V> create_view(Args&&... args) {
+        view_registry().attach_window(this, [this]() { request_redraw(); });
+        return view_registry().create<V>(std::forward<Args>(args)...);
+    }
+
+    template <RetainedViewLike V>
+    V* get_view(ViewHandle<V> handle) const {
+        return view_registry().get<V>(handle);
+    }
+
+    template <RetainedViewLike V>
+    bool destroy_view(ViewHandle<V> handle) {
+        return view_registry().destroy<V>(handle);
+    }
+
+    template <RetainedViewLike V>
+    RetainedViewElement retained_view(ViewHandle<V> handle) {
+        view_registry().attach_window(this, [this]() { request_redraw(); });
+        return RetainedViewElement(&view_registry(), handle.id, handle.generation);
+    }
+
+    template <RetainedViewLike V>
+    void invalidate_view_paint(ViewHandle<V> handle) {
+        if (V* v = get_view(handle)) v->invalidate_paint();
+    }
+
+    template <RetainedViewLike V>
+    void invalidate_view(ViewHandle<V> handle) {
+        if (V* v = get_view(handle)) v->invalidate_subtree();
+    }
+
+    // Binds a `ViewHandle<V>` to an `Entity<E>` so entity updates invalidate only that subtree (or paint slice).
+    template <RetainedViewLike V, typename E>
+    SubscriptionId bind_view_to_entity(ViewHandle<V> view_handle, Entity<E> entity_handle, bool paint_only = false) {
+        return observe<E>(entity_handle, [vh = view_handle, paint_only](const E&, Window& win) {
+            if (paint_only) {
+                win.invalidate_view_paint(vh);
+            } else {
+                win.invalidate_view(vh);
+            }
+        });
+    }
+
+    // Reactive Entity model (`Entity<T>`, `observe`, `notify_entity`).
     template <typename T, typename... Args>
     Entity<T> create_entity(Args&&... args) {
         return entity_store().create<T>(std::forward<Args>(args)...);
@@ -179,7 +259,8 @@ public:
     }
 
     template <typename T>
-    SubscriptionId observe(Entity<T> handle, std::function<void(const T&, Window&)> callback) {
+    SubscriptionId observe(Entity<T> handle,
+                           std::type_identity_t<std::function<void(const T&, Window&)>> callback) {
         return entity_store().observe<T>(handle, std::move(callback));
     }
 
@@ -215,12 +296,18 @@ protected:
     FrameArena frame_arena_{64 * 1024};
     StateStore state_store_{};
     EntityStore entity_store_{};
+    ViewRegistry view_registry_{};
     DragController drag_controller_{};
     uint64_t next_focus_handle_id_ = 1;
     uint64_t local_focused_id_ = 0;
     Rect local_ime_rect_{};
     bool local_pointer_locked_ = false;
 };
+
+template <RetainedViewLike V>
+inline RetainedViewElement retained_view(Window& window, ViewHandle<V> handle) {
+    return window.retained_view(handle);
+}
 
 inline bool FocusHandle::is_focused(const Window& window) const {
     return valid() && window.focused_id() == id;
@@ -247,6 +334,21 @@ public:
     bool create_standalone(const WindowOptions& options, RenderRootFn render_root);
     bool attach_to_parent(void* native_parent, const WindowOptions& options, RenderRootFn render_root);
 
+    template <RetainedViewLike V, typename... Args>
+    bool create_standalone_retained(const WindowOptions& options, ViewHandle<V>* out_handle, Args&&... args) {
+        ViewHandle<V> vh{};
+        bool ok = create_standalone(options, [&, tup = std::make_tuple(std::forward<Args>(args)...)](Window& w) mutable -> ElementPtr {
+            if (!vh.valid()) {
+                vh = std::apply([&](auto&&... unpacked) {
+                    return w.create_view<V>(std::forward<decltype(unpacked)>(unpacked)...);
+                }, std::move(tup));
+                if (out_handle) *out_handle = vh;
+            }
+            return w.retained_view(vh).size_full().into_any();
+        });
+        return ok;
+    }
+
     void resize_embedded(int dip_w, int dip_h);
     void drain_tasks();
     void render_frame();
@@ -260,6 +362,7 @@ public:
     void collect_poll_fds(std::vector<int>& out_fds) const;
     bool run_custom_loop(std::function<void()> tick);
     Status last_status() const;
+    std::shared_ptr<SharedGpuDevice> shared_gpu_device() const;
     Window* window();
 
 private:
@@ -275,12 +378,25 @@ public:
     App(const App&) = delete;
     App& operator=(const App&) = delete;
 
+    // When enabled (default), windows opened through this `App` instance share a single `SharedGpuDevice`
+    // so textures, glyph atlases, and offscreen canvas render targets work across floating windows zero-copy.
+    void set_share_gpu_device(bool enabled) noexcept { share_gpu_device_ = enabled; }
+    bool share_gpu_device() const noexcept { return share_gpu_device_; }
+    std::shared_ptr<SharedGpuDevice> shared_gpu_device() const noexcept { return shared_device_; }
+
     UiSurface* open_window(const WindowOptions& options, RenderRootFn render_root);
+
+    // Opens a native floating OS window (`HWND` / X11 `Window` / `xdg_toplevel`) owned by `owner`
+    // and sharing `owner`'s GPU device so canvas/brush textures can be sampled directly without copies.
+    UiSurface* open_floating_window(UiSurface& owner, WindowOptions options, RenderRootFn render_root);
+
     int run();
 
     size_t window_count() const { return surfaces_.size(); }
 
 private:
+    bool share_gpu_device_ = true;
+    std::shared_ptr<SharedGpuDevice> shared_device_;
     std::vector<std::unique_ptr<UiSurface>> surfaces_;
 };
 

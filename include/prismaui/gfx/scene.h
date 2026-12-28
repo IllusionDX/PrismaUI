@@ -2,8 +2,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
-#include <string>
+#include <span>
 #include <utility>
 #include <vector>
 #include "prismaui/core/types.h"
@@ -13,16 +14,16 @@
 namespace pui {
 
 enum class PrimitiveKind : uint8_t {
-    Quad,
-    Shadow,
-    TextureQuad,
-    MsdfIcon,
-    CpuFramebuffer,
-    Line,
-    TriangleMesh,
-    PushLayer,
-    PopLayer,
-    CustomGpuDraw
+    Quad = 0,
+    Shadow = 1,
+    TextureQuad = 2,
+    MsdfIcon = 3,
+    CpuFramebuffer = 4,
+    Line = 5,
+    CustomGpuDraw = 6,
+    TriangleMesh = 7,
+    PushLayer = 8,
+    PopLayer = 9
 };
 
 enum class GradientDirection : uint8_t {
@@ -30,12 +31,13 @@ enum class GradientDirection : uint8_t {
     Vertical = 1,
     Horizontal = 2
 };
+using GradientKind = GradientDirection;
 
 struct ShadowSpec {
-    Vec2 offset{0.0f, 4.0f};
-    float blur = 12.0f;
+    Vec2 offset{};
+    float blur = 0.0f;
     float spread = 0.0f;
-    Color color{0.0f, 0.0f, 0.0f, 0.0f};
+    Color color{};
     bool inset = false;
 
     constexpr bool is_visible() const {
@@ -43,25 +45,16 @@ struct ShadowSpec {
     }
 };
 
-struct RoundedClip {
-    Rect rect{};
-    Corners radii{};
-
-    constexpr bool has_radii() const {
-        return radii.tl > 0.0f || radii.tr > 0.0f || radii.br > 0.0f || radii.bl > 0.0f;
-    }
-};
-
 struct QuadPrimitive {
     Rect bounds{};
     Color background{};
     Color background_end{};
-    GradientDirection gradient = GradientDirection::None;
+    GradientKind gradient = GradientKind::None;
     Color border_color{};
     float border_width = 0.0f;
     Corners corner_radii{};
-    bool snap_to_pixel = true;
-    Edges border_widths{}; // Optional per-side border widths (overrides `border_width` when non-zero)
+    bool snap_to_pixel = false;
+    Edges border_widths{};
 };
 
 struct ShadowPrimitive {
@@ -103,7 +96,7 @@ struct LinePrimitive {
 struct TriangleMeshPrimitive {
     Rect bounds{};
     uint32_t first_vertex = 0;
-    uint32_t vertex_count = 0; // Multiple of 3 into `Scene::mesh_vertices()`
+    uint32_t vertex_count = 0;
 };
 
 struct LayerPrimitive {
@@ -111,9 +104,18 @@ struct LayerPrimitive {
     float opacity = 1.0f;
 };
 
+struct RoundedClip {
+    Rect rect{};
+    Corners radii{};
+
+    bool has_radii() const {
+        return !rect.empty() && (radii.tl > 0.0f || radii.tr > 0.0f || radii.br > 0.0f || radii.bl > 0.0f);
+    }
+};
+
 struct SceneCommand {
     PrimitiveKind kind = PrimitiveKind::Quad;
-    Rect clip{};                // Exact intersected AABB scissor in logical DIPs
+    Rect clip{};                // Intersected axis-aligned scissor in logical DIPs
     Rect clip_rect{};           // Primary rounded clip box in logical DIPs
     Corners clip_radii{};       // Primary rounded clip radii in logical DIPs
     Rect outer_clip_rect{};     // Ancestor rounded clip box when nested rounded clips coexist
@@ -130,9 +132,17 @@ struct SceneCommand {
     Rect custom_bounds{};
 };
 
-/// Atomic per-frame display list built during `paint()` and executed in a single pass.
-/// Supports dual nested rounded SDF clipping, true offscreen group opacity layers (`push_layer`),
-/// 2D affine transforms (`push_transform`), per-side borders, inset shadows, and vector `PathBuilder` meshes.
+// Cached slice of `SceneCommand`s and `PathVertex` data recorded by a retained `ViewNode`.
+// Vertex indices inside `commands` are stored relative to `mesh_vertices[0]` so the slice can be
+// replayed into future frames in O(slice_size) without re-running `Element::paint()`.
+struct RecordedSceneSlice {
+    Vec2 recorded_origin{};
+    std::vector<SceneCommand> commands;
+    std::vector<PathVertex> mesh_vertices;
+    std::vector<GpuPrePassCallback> pre_passes;
+};
+
+// Atomic per-frame display list built during `paint()` and executed in a single pass.
 class Scene {
 public:
     struct ClipEntry {
@@ -144,6 +154,7 @@ public:
     void clear(Rect viewport_bounds) {
         commands_.clear();
         mesh_vertices_.clear();
+        pre_passes_.clear();
         clip_stack_.clear();
         transform_stack_.clear();
         layer_depth_ = 0;
@@ -182,7 +193,7 @@ public:
         if (transform_stack_.size() > 1) transform_stack_.pop_back();
     }
 
-    /// Begins an isolated group-opacity compositing layer (prevents alpha double-bleed on overlapping children).
+    // Begins an isolated group-opacity compositing layer so overlapping children composite once at `opacity`.
     void push_layer(float opacity, Rect bounds = {}) {
         const float clamped_op = std::clamp(opacity, 0.0f, 1.0f);
         Rect eff_bounds = bounds.empty() ? current_clip() : current_transform().apply_aabb(bounds).intersect(current_clip());
@@ -228,12 +239,18 @@ public:
         if (clip_stack_.size() > 1) clip_stack_.pop_back();
     }
 
+    // Schedules GPU compute or offscreen render-target work before the swapchain render pass opens.
+    void enqueue_gpu_pre_pass(GpuPrePassCallback cb) {
+        if (cb) pre_passes_.push_back(std::move(cb));
+    }
+
     void paint_quad(const QuadPrimitive& raw_q) {
         if (current_clip().empty() || raw_q.bounds.empty()) return;
 
         const Affine2D& xf = current_transform();
         if (!xf.is_axis_aligned()) {
-            // Rotated / sheared quad: tessellate via PathBuilder with exact transform & anti-aliased edges!
+            // Non-axis-aligned quads cannot use the screen-aligned SDF quad shader directly;
+            // tessellate via PathBuilder so rotated elements preserve subpixel edge anti-aliasing.
             PathBuilder pb;
             pb.rounded_rect(raw_q.bounds, raw_q.corner_radii);
             if (!raw_q.background.is_transparent()) {
@@ -265,7 +282,6 @@ public:
 
         const bool has_per_side = q.border_widths.any_positive() && !q.border_color.is_transparent();
         if (has_per_side && !q.border_widths.is_uniform()) {
-            // 1) Background fill without uniform border
             if (!q.background.is_transparent() || !q.background_end.is_transparent()) {
                 QuadPrimitive bg_q = q;
                 bg_q.border_width = 0.0f;
@@ -275,7 +291,6 @@ public:
                 cmd.quad = bg_q;
                 commands_.push_back(std::move(cmd));
             }
-            // 2) Per-side border strips (clipped to outer rounded corners when radii > 0)
             const bool has_r = (q.corner_radii.tl > 0.0f || q.corner_radii.tr > 0.0f ||
                                 q.corner_radii.br > 0.0f || q.corner_radii.bl > 0.0f);
             if (has_r) push_clip(raw_q.bounds, raw_q.corner_radii);
@@ -372,6 +387,10 @@ public:
         commands_.push_back(std::move(cmd));
     }
 
+    void paint_triangles(std::span<const PathVertex> verts) {
+        paint_triangles(verts.data(), verts.size());
+    }
+
     void paint_triangles(const PathVertex* verts, size_t count) {
         if (current_clip().empty() || !verts || count < 3) return;
         const size_t tri_verts = (count / 3) * 3;
@@ -465,8 +484,91 @@ public:
         commands_.push_back(std::move(cmd));
     }
 
+    // Extracts `[cmd_start..end)` and `[vert_start..end)` into a self-contained `RecordedSceneSlice`
+    // with `TriangleMeshPrimitive::first_vertex` normalized to 0-based slice indices.
+    RecordedSceneSlice capture_slice(size_t cmd_start, size_t vert_start, size_t pre_start, Vec2 origin) const {
+        RecordedSceneSlice slice{};
+        slice.recorded_origin = origin;
+        if (vert_start < mesh_vertices_.size()) {
+            slice.mesh_vertices.assign(mesh_vertices_.begin() + static_cast<std::ptrdiff_t>(vert_start),
+                                       mesh_vertices_.end());
+        }
+        if (cmd_start < commands_.size()) {
+            slice.commands.reserve(commands_.size() - cmd_start);
+            for (size_t i = cmd_start; i < commands_.size(); ++i) {
+                SceneCommand c = commands_[i];
+                if (c.kind == PrimitiveKind::TriangleMesh && c.mesh.first_vertex >= vert_start) {
+                    c.mesh.first_vertex -= static_cast<uint32_t>(vert_start);
+                }
+                slice.commands.push_back(std::move(c));
+            }
+        }
+        if (pre_start < pre_passes_.size()) {
+            slice.pre_passes.assign(pre_passes_.begin() + static_cast<std::ptrdiff_t>(pre_start),
+                                    pre_passes_.end());
+        }
+        return slice;
+    }
+
+    // Appends a cached `RecordedSceneSlice` into this frame's display list, translating coordinates
+    // when the retained view's parent origin moved without changing its internal size.
+    void replay_slice(const RecordedSceneSlice& slice, Vec2 current_origin) {
+        const Vec2 delta = current_origin - slice.recorded_origin;
+        const bool moved = (std::fabs(delta.x) > 1e-4f || std::fabs(delta.y) > 1e-4f);
+        const uint32_t vert_base = static_cast<uint32_t>(mesh_vertices_.size());
+
+        if (!slice.mesh_vertices.empty()) {
+            mesh_vertices_.reserve(mesh_vertices_.size() + slice.mesh_vertices.size());
+            for (const PathVertex& pv : slice.mesh_vertices) {
+                mesh_vertices_.push_back({moved ? (pv.pos + delta) : pv.pos, pv.color});
+            }
+        }
+
+        const Rect parent_clip = current_clip();
+        commands_.reserve(commands_.size() + slice.commands.size());
+        for (const SceneCommand& src_cmd : slice.commands) {
+            SceneCommand c = src_cmd;
+            if (moved) {
+                auto shift_rect = [&](Rect& r) {
+                    if (!r.empty()) {
+                        r.x += delta.x;
+                        r.y += delta.y;
+                    }
+                };
+                shift_rect(c.clip);
+                shift_rect(c.clip_rect);
+                shift_rect(c.outer_clip_rect);
+                switch (c.kind) {
+                    case PrimitiveKind::Quad:           shift_rect(c.quad.bounds); break;
+                    case PrimitiveKind::Shadow:         shift_rect(c.shadow.bounds); break;
+                    case PrimitiveKind::TextureQuad:    shift_rect(c.tex_quad.bounds); break;
+                    case PrimitiveKind::MsdfIcon:       shift_rect(c.msdf_icon.bounds); break;
+                    case PrimitiveKind::CpuFramebuffer: shift_rect(c.cpu_fb.bounds); break;
+                    case PrimitiveKind::Line:
+                        c.line.p0 = c.line.p0 + delta;
+                        c.line.p1 = c.line.p1 + delta;
+                        break;
+                    case PrimitiveKind::CustomGpuDraw:  shift_rect(c.custom_bounds); break;
+                    case PrimitiveKind::TriangleMesh:   shift_rect(c.mesh.bounds); break;
+                    case PrimitiveKind::PushLayer:      shift_rect(c.layer.bounds); break;
+                    case PrimitiveKind::PopLayer:       break;
+                }
+            }
+            c.clip = c.clip.intersect(parent_clip);
+            if (c.kind == PrimitiveKind::TriangleMesh) {
+                c.mesh.first_vertex += vert_base;
+            }
+            commands_.push_back(std::move(c));
+        }
+
+        for (const auto& pp : slice.pre_passes) {
+            if (pp) pre_passes_.push_back(pp);
+        }
+    }
+
     const std::vector<SceneCommand>& commands() const { return commands_; }
     const std::vector<PathVertex>& mesh_vertices() const { return mesh_vertices_; }
+    const std::vector<GpuPrePassCallback>& pre_pass_callbacks() const { return pre_passes_; }
     Rect viewport() const { return viewport_; }
 
 private:
@@ -489,6 +591,7 @@ private:
     std::vector<Affine2D> transform_stack_;
     std::vector<SceneCommand> commands_;
     std::vector<PathVertex> mesh_vertices_;
+    std::vector<GpuPrePassCallback> pre_passes_;
 };
 
 } // namespace pui

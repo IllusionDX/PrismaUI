@@ -16,11 +16,22 @@
 #include "prismaui/input/events.h"
 #include "prismaui/layout/flexbox.h"
 #include "prismaui/platform/platform_window.h"
+#include <unordered_map>
 #include "prismaui/text/glyph_cache.h"
+#include "prismaui/ui/native_viewport.h"
 #include "../gfx/renderer.h"
 #include "../platform/platform_factory.h"
 
 namespace pui {
+
+void NativeViewportElement::prepaint(Rect bounds, Window& window, PrepaintContext& cx) {
+    const Rect clipped = bounds.intersect(cx.clip_rect);
+    const bool vis = !clipped.empty();
+    void* handle = window.sync_child_viewport_surface(id_, vis ? clipped : bounds, vis);
+    if (on_sync_ && handle) {
+        on_sync_(handle, vis ? clipped : bounds, cx.dpi_scale);
+    }
+}
 
 std::vector<AccessibilityNode> build_accessibility_tree(const HitboxRegistry& hitboxes, uint64_t focused_id) {
     const auto& all = hitboxes.all();
@@ -123,6 +134,27 @@ struct UiSurface::Impl final : public Window {
     uint32_t current_device_epoch = 1;
     std::unordered_set<uint64_t> prev_hovered_ids;
 
+    struct ChildViewportSlot {
+        void* handle = nullptr;
+        Rect last_bounds{};
+        bool visible = false;
+        uint64_t last_seen_frame = 0;
+    };
+    uint64_t child_viewport_frame_gen = 0;
+    std::unordered_map<uint64_t, ChildViewportSlot> child_viewports;
+
+    ~Impl() override {
+        if (plat) {
+            for (auto& kv : child_viewports) {
+                if (kv.second.handle) {
+                    plat->destroy_child_viewport_surface(kv.second.handle);
+                    kv.second.handle = nullptr;
+                }
+            }
+        }
+        child_viewports.clear();
+    }
+
     // Multi-click (double/triple click) tracking
     std::chrono::steady_clock::time_point last_click_time{};
     Vec2 last_click_pos{};
@@ -170,6 +202,41 @@ struct UiSurface::Impl final : public Window {
     }
     bool is_pointer_locked() const override {
         return plat ? plat->is_pointer_locked() : local_pointer_locked_;
+    }
+    void* native_window_handle() const override {
+        return plat ? plat->native_handle() : nullptr;
+    }
+    Rect outer_bounds_px() const override {
+        return plat ? plat->outer_bounds_px() : Window::outer_bounds_px();
+    }
+    void set_outer_position_px(int screen_x, int screen_y) override {
+        if (plat) plat->set_outer_position_px(screen_x, screen_y);
+    }
+    void bring_to_front() override {
+        if (plat) plat->bring_to_front();
+    }
+    void* sync_child_viewport_surface(uint64_t elem_id, Rect bounds_dip, bool visible) override {
+        if (!plat || elem_id == 0) return nullptr;
+        auto& slot = child_viewports[elem_id];
+        if (!slot.handle) {
+            slot.handle = plat->create_child_viewport_surface(bounds_dip);
+            slot.last_bounds = bounds_dip;
+            slot.visible = true;
+        }
+        if (slot.handle) {
+            const bool changed = (slot.visible != visible) ||
+                std::fabs(slot.last_bounds.x - bounds_dip.x) > 0.05f ||
+                std::fabs(slot.last_bounds.y - bounds_dip.y) > 0.05f ||
+                std::fabs(slot.last_bounds.w - bounds_dip.w) > 0.05f ||
+                std::fabs(slot.last_bounds.h - bounds_dip.h) > 0.05f;
+            if (changed) {
+                plat->update_child_viewport_surface(slot.handle, bounds_dip, visible);
+                slot.last_bounds = bounds_dip;
+                slot.visible = visible;
+            }
+            slot.last_seen_frame = child_viewport_frame_gen;
+        }
+        return slot.handle;
     }
     void minimize_window() override { if (plat) plat->minimize(); }
     void toggle_maximize_window() override { if (plat) plat->toggle_maximize(); }
@@ -269,7 +336,7 @@ struct UiSurface::Impl final : public Window {
     }
 
     bool init_backends() {
-        renderer = create_platform_renderer(*plat, opts.backend);
+        renderer = create_platform_renderer(*plat, opts.backend, opts.shared_device);
         if (!renderer) {
             last_status = Status::error(StatusCode::GraphicsError, "Failed to initialize any renderer backend");
             log(LogLevel::Error, last_status.message);
@@ -300,6 +367,8 @@ struct UiSurface::Impl final : public Window {
             return;
         }
         ++current_device_epoch;
+        // Cached display-list slices may reference texture handles from the lost device epoch.
+        view_registry_.mark_all_dirty();
         soft->gpu().set_device_epoch(current_device_epoch);
         renderer = std::move(soft);
         if (font_rasterizer) {
@@ -775,6 +844,7 @@ struct UiSurface::Impl final : public Window {
     void build_and_record_scene(float dt) {
         Size vp = viewport_size();
         frame_arena_.reset();
+        ++child_viewport_frame_gen;
         state_store_.begin_frame();
         if (glyph_cache) glyph_cache->begin_frame();
 
@@ -844,6 +914,17 @@ struct UiSurface::Impl final : public Window {
             transitions.end_frame();
         }
 
+        if (plat && !child_viewports.empty()) {
+            // Hide child swapchain surfaces whose host element was not visited in this frame
+            // so inactive tab viewports do not remain visible above newly mounted UI panels.
+            for (auto& kv : child_viewports) {
+                auto& slot = kv.second;
+                if (slot.handle && slot.visible && slot.last_seen_frame != child_viewport_frame_gen) {
+                    plat->update_child_viewport_surface(slot.handle, slot.last_bounds, false);
+                    slot.visible = false;
+                }
+            }
+        }
         state_store_.end_frame();
     }
 
@@ -888,6 +969,7 @@ bool UiSurface::create_standalone(const WindowOptions& options, RenderRootFn ren
     impl_->plat = create_platform_window();
     if (impl_->plat) {
         impl_->plat->configure_window_style(options.decorations, options.kind, options.always_on_top);
+        impl_->plat->configure_window_placement(options.initial_position_px, options.owner_native_window);
     }
     if (!impl_->plat || !impl_->plat->create_toplevel(options.title, options.width, options.height, impl_->make_callbacks())) {
         impl_->last_status = Status::error(StatusCode::PlatformError, "Failed to create top-level platform window");
@@ -964,24 +1046,54 @@ bool UiSurface::run_custom_loop(std::function<void()> tick) {
     return impl_->plat ? impl_->plat->run_custom_loop(std::move(tick)) : false;
 }
 Status UiSurface::last_status() const { return impl_->last_status; }
+std::shared_ptr<SharedGpuDevice> UiSurface::shared_gpu_device() const {
+    return impl_->renderer ? impl_->renderer->gpu().shared_device() : nullptr;
+}
 Window* UiSurface::window() { return impl_.get(); }
 
 UiSurface* App::open_window(const WindowOptions& options, RenderRootFn render_root) {
+    WindowOptions eff_opts = options;
+    if (share_gpu_device_ && !eff_opts.shared_device && shared_device_) {
+        eff_opts.shared_device = shared_device_;
+    }
     auto surf = std::make_unique<UiSurface>();
-    if (!surf->create_standalone(options, std::move(render_root))) {
+    if (!surf->create_standalone(eff_opts, std::move(render_root))) {
         return nullptr;
+    }
+    if (share_gpu_device_ && !shared_device_) {
+        shared_device_ = surf->shared_gpu_device();
     }
     UiSurface* ptr = surf.get();
     surfaces_.push_back(std::move(surf));
     return ptr;
 }
 
+UiSurface* App::open_floating_window(UiSurface& owner, WindowOptions options, RenderRootFn render_root) {
+    if (!options.owner_native_window && owner.window()) {
+        options.owner_native_window = owner.window()->native_window_handle();
+    }
+    if (options.kind == WindowKind::Normal) {
+        options.kind = WindowKind::FloatingUtility;
+    }
+    if (!options.shared_device) {
+        options.shared_device = owner.shared_gpu_device();
+        if (!options.shared_device && share_gpu_device_) {
+            options.shared_device = shared_device_;
+        }
+    }
+    return open_window(options, std::move(render_root));
+}
+
 int App::run() {
     if (surfaces_.empty()) return 0;
 
     auto step_all = [this]() -> bool {
-        for (auto& s : surfaces_) {
-            if (s && s->is_open()) s->pump_events();
+        // Index-based iteration avoids vector iterator invalidation when an input callback
+        // opens a tear-off floating window during `pump_events()` or `drain_tasks()`.
+        for (size_t i = 0; i < surfaces_.size(); ++i) {
+            if (surfaces_[i] && surfaces_[i]->is_open()) {
+                surfaces_[i]->pump_events();
+            }
         }
 
         surfaces_.erase(
@@ -991,7 +1103,9 @@ int App::run() {
         if (surfaces_.empty()) return false;
 
         bool any_active = false;
-        for (auto& s : surfaces_) {
+        for (size_t i = 0; i < surfaces_.size(); ++i) {
+            auto& s = surfaces_[i];
+            if (!s) continue;
             s->drain_tasks();
             if (s->needs_redraw() || s->has_active_animations()) {
                 s->render_frame();

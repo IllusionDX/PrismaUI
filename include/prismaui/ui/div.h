@@ -1,5 +1,6 @@
 #pragma once
 
+#include <concepts>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -32,11 +33,55 @@ struct StyleRef {
     StyleRef& opacity(float a) { opacity_val = a; has_opacity = true; return *this; }
 };
 
+// Structured property aggregate supporting C++20 designated initializers (`div({ .width = Length::px(240), .gap = 8.0f })`).
+struct DivProps {
+    uint64_t id = 0;
+    FlexDirection direction = FlexDirection::Column;
+    FlexWrap wrap = FlexWrap::NoWrap;
+    AlignItems align_items = AlignItems::Stretch;
+    JustifyContent justify = JustifyContent::Start;
+    Length width = Length::auto_size();
+    Length height = Length::auto_size();
+    float flex_grow = 0.0f;
+    float flex_shrink = 1.0f;
+    float gap = 0.0f;
+    Edges padding{};
+    Edges margin{};
+    Color bg = Color::transparent();
+    Color border_color = Color::transparent();
+    float border_width = 0.0f;
+    Corners radius{};
+    float opacity = 1.0f;
+    bool clip = false;
+};
+
 constexpr float px(float v) { return v; }
 
 class Div : public Element {
 public:
     Div() = default;
+
+    explicit Div(const DivProps& props) {
+        id_ = props.id;
+        style_.direction = props.direction;
+        style_.flex_wrap = props.wrap;
+        style_.align_items = props.align_items;
+        style_.justify_content = props.justify;
+        style_.width = props.width;
+        style_.height = props.height;
+        style_.flex_grow = props.flex_grow;
+        style_.flex_shrink = props.flex_shrink;
+        style_.gap = props.gap;
+        style_.padding = props.padding;
+        style_.margin = props.margin;
+        bg_ = props.bg;
+        bg_end_ = props.bg;
+        border_color_ = props.border_color;
+        border_width_ = props.border_width;
+        corners_ = props.radius;
+        opacity_ = props.opacity;
+        clip_children_ = props.clip;
+    }
     Div(Div&&) noexcept = default;
     Div& operator=(Div&&) noexcept = default;
 
@@ -387,6 +432,18 @@ public:
         return std::move(*this);
     }
 
+    template <typename... ChildArgs>
+    Div& children(ChildArgs&&... args) & {
+        (child(std::forward<ChildArgs>(args)), ...);
+        return *this;
+    }
+
+    template <typename... ChildArgs>
+    Div&& children(ChildArgs&&... args) && {
+        (child(std::forward<ChildArgs>(args)), ...);
+        return std::move(*this);
+    }
+
     ElementPtr into_any() && {
         return ElementPtr(new Div(std::move(*this)), ElementDeleter{false});
     }
@@ -477,5 +534,6 @@ private:
 };
 
 inline Div div() { return Div{}; }
+inline Div div(const DivProps& props) { return Div{props}; }
 
 } // namespace pui

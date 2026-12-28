@@ -293,10 +293,42 @@ void Win32Window::set_wintab_enabled(bool enabled) {
     }
 }
 
+namespace {
+
+constexpr wchar_t kChildViewportClassName[] = L"PrismaUIChildViewport";
+
+LRESULT CALLBACK child_viewport_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    // Suppress background erase so an external DXGI/Vulkan swapchain bound to this child HWND
+    // does not flash the GDI brush color during synchronous live window resizing.
+    if (msg == WM_ERASEBKGND) return 1;
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+bool ensure_child_viewport_class(HINSTANCE hinst) {
+    WNDCLASSEXW existing{};
+    if (GetClassInfoExW(hinst, kChildViewportClassName, &existing)) return true;
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.style = CS_HREDRAW | CS_VREDRAW;
+    wc.lpfnWndProc = &child_viewport_wnd_proc;
+    wc.hInstance = hinst;
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.hbrBackground = nullptr;
+    wc.lpszClassName = kChildViewportClassName;
+    return RegisterClassExW(&wc) != 0;
+}
+
+} // namespace
+
 void Win32Window::configure_window_style(WindowDecorations decorations, WindowKind kind, bool always_on_top) {
     decorations_ = decorations;
     kind_ = kind;
     always_on_top_ = always_on_top;
+}
+
+void Win32Window::configure_window_placement(std::optional<Vec2> initial_pos_px, void* owner_native_handle) {
+    initial_pos_px_ = initial_pos_px;
+    owner_hwnd_ = static_cast<HWND>(owner_native_handle);
 }
 
 bool Win32Window::create_toplevel(const std::string& title, int dip_w, int dip_h, PlatformWindowCallbacks cbs) {
@@ -323,13 +355,18 @@ bool Win32Window::create_toplevel(const std::string& title, int dip_w, int dip_h
         AdjustWindowRectExForDpi(&wr, style, FALSE, ex_style, dpi);
     }
 
+    const int init_x = initial_pos_px_.has_value() ? static_cast<int>(std::lround(initial_pos_px_->x)) : CW_USEDEFAULT;
+    const int init_y = initial_pos_px_.has_value() ? static_cast<int>(std::lround(initial_pos_px_->y)) : CW_USEDEFAULT;
+    // Passing `owner_hwnd_` without `WS_CHILD` creates an owned top-level HWND so floating tool palettes
+    // stay stacked above the studio window and minimize with it without creating separate taskbar items.
+    const HWND owner_for_toplevel = (owner_hwnd_ && IsWindow(owner_hwnd_)) ? owner_hwnd_ : nullptr;
     std::wstring wtitle = utf8_to_wide(title);
     hwnd_ = CreateWindowExW(
         ex_style, kWinClassName, wtitle.c_str(),
         style,
-        CW_USEDEFAULT, CW_USEDEFAULT,
+        init_x, init_y,
         wr.right - wr.left, wr.bottom - wr.top,
-        nullptr, nullptr, hinst, this);
+        owner_for_toplevel, nullptr, hinst, this);
     if (!hwnd_) return false;
 
     BOOL dark = TRUE;
@@ -386,6 +423,64 @@ void Win32Window::set_animation_timer(bool active) {
         SetTimer(hwnd_, kAnimTimerId, 8, nullptr);
     } else {
         KillTimer(hwnd_, kAnimTimerId);
+    }
+}
+
+Rect Win32Window::outer_bounds_px() const {
+    if (!hwnd_) return {0.0f, 0.0f, static_cast<float>(phys_w_), static_cast<float>(phys_h_)};
+    RECT r{};
+    if (!GetWindowRect(hwnd_, &r)) return {};
+    return {
+        static_cast<float>(r.left),
+        static_cast<float>(r.top),
+        static_cast<float>(std::max<LONG>(0, r.right - r.left)),
+        static_cast<float>(std::max<LONG>(0, r.bottom - r.top))
+    };
+}
+
+void Win32Window::set_outer_position_px(int screen_x, int screen_y) {
+    if (!hwnd_) return;
+    SetWindowPos(hwnd_, nullptr, screen_x, screen_y, 0, 0,
+                 SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+void Win32Window::bring_to_front() {
+    if (!hwnd_) return;
+    BringWindowToTop(hwnd_);
+    SetForegroundWindow(hwnd_);
+}
+
+void* Win32Window::create_child_viewport_surface(Rect bounds_dip) {
+    if (!hwnd_) return nullptr;
+    HINSTANCE hinst = GetModuleHandleW(nullptr);
+    if (!ensure_child_viewport_class(hinst)) return nullptr;
+    const int x = static_cast<int>(std::lround(bounds_dip.x * dpi_scale_));
+    const int y = static_cast<int>(std::lround(bounds_dip.y * dpi_scale_));
+    const int w = std::max(1, static_cast<int>(std::lround(bounds_dip.w * dpi_scale_)));
+    const int h = std::max(1, static_cast<int>(std::lround(bounds_dip.h * dpi_scale_)));
+    HWND child = CreateWindowExW(
+        0, kChildViewportClassName, L"",
+        WS_CHILD | WS_CLIPSIBLINGS | WS_VISIBLE,
+        x, y, w, h,
+        hwnd_, nullptr, hinst, nullptr);
+    return child;
+}
+
+void Win32Window::update_child_viewport_surface(void* child_handle, Rect bounds_dip, bool visible) {
+    HWND child = static_cast<HWND>(child_handle);
+    if (!child || !IsWindow(child)) return;
+    const int x = static_cast<int>(std::lround(bounds_dip.x * dpi_scale_));
+    const int y = static_cast<int>(std::lround(bounds_dip.y * dpi_scale_));
+    const int w = std::max(1, static_cast<int>(std::lround(bounds_dip.w * dpi_scale_)));
+    const int h = std::max(1, static_cast<int>(std::lround(bounds_dip.h * dpi_scale_)));
+    UINT flags = SWP_NOZORDER | SWP_NOACTIVATE | (visible ? SWP_SHOWWINDOW : SWP_HIDEWINDOW);
+    SetWindowPos(child, nullptr, x, y, w, h, flags);
+}
+
+void Win32Window::destroy_child_viewport_surface(void* child_handle) {
+    HWND child = static_cast<HWND>(child_handle);
+    if (child && IsWindow(child)) {
+        DestroyWindow(child);
     }
 }
 

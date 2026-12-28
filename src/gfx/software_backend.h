@@ -16,7 +16,8 @@ public:
 
     explicit SoftwareBackend(void* native_hwnd = nullptr,
                              void* native_display = nullptr,
-                             PresentCallback custom_present = nullptr);
+                             PresentCallback custom_present = nullptr,
+                             std::shared_ptr<SharedGpuDevice> shared_dev = nullptr);
     ~SoftwareBackend() override;
 
     GpuContext& gpu() override { return *this; }
@@ -32,13 +33,21 @@ public:
         return "Software CPU";
 #endif
     }
-    void* native_device() const override { return nullptr; }
-    void* native_context() const override { return nullptr; }
+    void* native_device() const override { return shared_dev_.get(); }
+    void* native_context() const override { return pixels_; }
+    std::shared_ptr<SharedGpuDevice> shared_device() const override;
 
     TextureHandle create_rgba8_texture(int width, int height, const uint8_t* initial_rgba8) override;
     bool update_rgba8_texture(TextureHandle tex, int x, int y, int w, int h,
                               const uint8_t* rgba8, int stride_bytes) override;
     void destroy_texture(TextureHandle& tex) override;
+    TextureHandle create_texture(const TextureDesc& desc) override;
+    bool update_texture(TextureHandle tex, int x, int y, int w, int h,
+                        const void* data, int stride_bytes) override;
+    TextureHandle import_native_texture(const NativeTextureImportDesc& desc) override;
+    void release_imported_texture(TextureHandle& tex) override;
+    void* native_texture_resource(TextureHandle tex) const override;
+    void* native_texture_render_target(TextureHandle tex) const override;
 
     int width() const { return width_; }
     int height() const { return height_; }
@@ -50,8 +59,19 @@ private:
     struct SoftTexture {
         int width = 0;
         int height = 0;
+        TextureFormat format = TextureFormat::Rgba8Unorm;
+        bool imported = false;
         uint64_t version = 1;
         std::vector<uint8_t> rgba8;
+        std::vector<uint8_t> raw_storage;
+        void* external_ptr = nullptr;
+    };
+
+    struct SharedState final : public SharedGpuDevice {
+        uint64_t next_tex_id = 1;
+        std::unordered_map<uint64_t, SoftTexture> textures;
+        GpuBackendKind backend_kind() const override { return GpuBackendKind::Software; }
+        void* native_device() const override { return const_cast<SharedState*>(this); }
     };
 
     struct CmdSnapshot {
@@ -107,8 +127,7 @@ private:
 
     int width_ = 0;
     int height_ = 0;
-    uint64_t next_tex_id_ = 1;
-    std::unordered_map<uint64_t, SoftTexture> textures_;
+    std::shared_ptr<SharedState> shared_dev_;
 
     bool full_dirty_ = true;
     uint32_t last_clear_px_ = 0;
