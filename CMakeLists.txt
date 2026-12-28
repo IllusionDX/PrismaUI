@@ -6,6 +6,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(PRISMAUI_HEADLESS_ONLY "Build PrismaUI with headless Software and Vulkan backends only (skip native X11/Wayland discovery)" OFF)
+option(PRISMAUI_ENABLE_THORVG "Fetch and statically link ThorVG v1.1.4 via CPM.cmake for arbitrary SVG and Lottie support" ON)
 
 add_library(prismaui STATIC
     src/input/actions.cpp
@@ -14,6 +15,7 @@ add_library(prismaui STATIC
     src/gfx/msdf_atlas.cpp
     src/gfx/path.cpp
     src/gfx/software_backend.cpp
+    src/gfx/thorvg_rasterizer.cpp
     src/text/glyph_cache.cpp
     src/text/text_shaper.cpp
     src/ui/div.cpp
@@ -183,6 +185,14 @@ endif()
 target_include_directories(prismaui PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
 )
+
+if (PRISMAUI_ENABLE_THORVG)
+    include(cmake/ThorVG.cmake)
+    if (TARGET thorvg::thorvg)
+        target_link_libraries(prismaui PRIVATE thorvg::thorvg)
+        target_compile_definitions(prismaui PRIVATE PRISMAUI_HAS_THORVG)
+    endif()
+endif()
 
 if (MSVC)
     target_compile_options(prismaui PRIVATE /W4 /permissive- /utf-8)

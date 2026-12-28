@@ -22,6 +22,7 @@ namespace prismaui {
 class Window;
 class TransitionStore;
 class GlyphCache;
+class VectorCache;
 
 struct DeferredOverlayEntry {
     int priority = 1;
@@ -125,6 +126,7 @@ struct PaintContext {
     const HitboxRegistry* hitboxes = nullptr;
     DeferredOverlayQueue* deferred_queue = nullptr;
     uint64_t active_drop_target_id = 0;
+    VectorCache* vectors = nullptr;
 
     void flush_deferred(Scene& scene) {
         if (deferred_queue) deferred_queue->flush_paint(scene, *this);

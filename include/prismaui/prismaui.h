@@ -10,6 +10,7 @@
 #include "prismaui/gfx/msdf_atlas.h"
 #include "prismaui/gfx/path.h"
 #include "prismaui/gfx/scene.h"
+#include "prismaui/gfx/vector_asset.h"
 #include "prismaui/input/actions.h"
 #include "prismaui/input/dnd.h"
 #include "prismaui/input/events.h"
@@ -27,4 +28,5 @@
 #include "prismaui/ui/portal.h"
 #include "prismaui/ui/retained_view.h"
 #include "prismaui/ui/text.h"
+#include "prismaui/ui/vector.h"
 #include "prismaui/ui/virtual_list.h"

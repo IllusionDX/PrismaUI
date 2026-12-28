@@ -18,6 +18,7 @@
 #include "prismaui/platform/platform_window.h"
 #include <unordered_map>
 #include "prismaui/text/glyph_cache.h"
+#include "prismaui/gfx/vector_asset.h"
 #include "prismaui/ui/native_viewport.h"
 #include "../gfx/renderer.h"
 #include "../platform/platform_factory.h"
@@ -111,6 +112,7 @@ struct UiSurface::Impl final : public Window {
     std::unique_ptr<Renderer> renderer;
     std::unique_ptr<FontRasterizer> font_rasterizer;
     std::unique_ptr<GlyphCache> glyph_cache;
+    std::unique_ptr<VectorCache> vector_cache;
     WindowOptions opts{};
     RenderRootFn render_fn;
     FileDropHandler file_drop_fn;
@@ -350,6 +352,7 @@ struct UiSurface::Impl final : public Window {
         } else {
             log(LogLevel::Warning, "No platform font rasterizer available; text rendering disabled");
         }
+        vector_cache = std::make_unique<VectorCache>(renderer->gpu(), 128);
         last_status = Status::Ok();
         return true;
     }
@@ -360,6 +363,7 @@ struct UiSurface::Impl final : public Window {
         if (renderer && renderer->gpu().backend_kind() == GpuBackendKind::Software) return;
 
         glyph_cache.reset();
+        vector_cache.reset();
         auto soft = create_platform_renderer(*plat, PreferredBackend::Software);
         if (!soft) {
             last_status = Status::error(StatusCode::GraphicsError, "Fallback to Software backend failed");
@@ -374,6 +378,7 @@ struct UiSurface::Impl final : public Window {
         if (font_rasterizer) {
             glyph_cache = std::make_unique<GlyphCache>(*font_rasterizer, renderer->gpu(), 1024);
         }
+        vector_cache = std::make_unique<VectorCache>(renderer->gpu(), 128);
         if (device_lost_fn) {
             device_lost_fn(*this);
         }
@@ -906,7 +911,8 @@ struct UiSurface::Impl final : public Window {
                 {0.0f, 0.0f},
                 &hitboxes,
                 &deferred_queue,
-                drag_controller_.hovered_drop_target_id()
+                drag_controller_.hovered_drop_target_id(),
+                vector_cache.get()
             };
             root->paint(layout.bounds(root_id), scene, paint_cx);
             paint_cx.flush_deferred(scene);
