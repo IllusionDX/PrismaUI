@@ -910,7 +910,9 @@ void GL3LinuxBackend::render(const Scene& scene, Color clear_color, float dpi_sc
                 }
                 if (w <= 0.0f || h <= 0.0f) continue;
                 float rect[4] = {x, y, w, h};
-                float zero4[4] = {0, 0, 0, 0};
+                const bool is_chk = (q.gradient == GradientDirection::Checkerboard);
+                float inner[4] = {is_chk ? (q.pattern_offset.x * dpi_scale) : 0.0f,
+                                  is_chk ? (q.pattern_offset.y * dpi_scale) : 0.0f, 0.0f, 0.0f};
                 float bg0[4] = {q.background.r, q.background.g, q.background.b, q.background.a};
                 float bg1[4] = {q.background_end.r, q.background_end.g, q.background_end.b, q.background_end.a};
                 float border[4] = {q.border_color.r, q.border_color.g, q.border_color.b, q.border_color.a};
@@ -922,10 +924,9 @@ void GL3LinuxBackend::render(const Scene& scene, Color clear_color, float dpi_sc
                                ? (q.snap_to_pixel ? std::max(1.0f, std::round(q.border_width * dpi_scale))
                                                   : q.border_width * dpi_scale)
                                : 0.0f;
-                float gdir = q.gradient == GradientDirection::Vertical ? 1.0f
-                           : (q.gradient == GradientDirection::Horizontal ? 2.0f : 0.0f);
-                float params[4] = {bw, 0.0f, 0.0f, gdir};
-                emit_quad_verts(rect, zero4, bg0, bg1, border, radii, params);
+                float cell_px = is_chk ? std::max(1.0f, q.pattern_size * dpi_scale) : 0.0f;
+                float params[4] = {bw, cell_px, 0.0f, static_cast<float>(q.gradient)};
+                emit_quad_verts(rect, inner, bg0, bg1, border, radii, params);
             } else {
                 const auto& s = cmd.shadow;
                 float blur = std::max(0.0f, s.shadow.blur * dpi_scale);

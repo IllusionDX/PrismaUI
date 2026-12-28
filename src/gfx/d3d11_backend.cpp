@@ -158,7 +158,13 @@ float4 PSUber(UberVSOut inp) : SV_Target {
     if (outerAlpha <= 0.001) discard;
 
     float4 fill = inp.bg_start;
-    if (inp.params.w > 0.5) {
+    if (inp.params.w > 2.5) {
+        float cellPx = max(1.0, inp.params.y);
+        float2 cell = floor(((inp.screenPx - inp.rect.xy) + inp.inner_rect.xy) / cellPx);
+        float s = cell.x + cell.y;
+        float parity = s - 2.0 * floor(s * 0.5);
+        fill = (parity < 0.5) ? inp.bg_start : inp.bg_end;
+    } else if (inp.params.w > 0.5) {
         float gt = (inp.params.w < 1.5) ? inp.uv.y : inp.uv.x;
         fill = lerp(inp.bg_start, inp.bg_end, gt);
         fill.rgb = saturate(fill.rgb + ignDither(inp.pos.xy));
@@ -997,6 +1003,11 @@ void D3D11Backend::render(const Scene& scene, Color clear_color, float dpi_scale
                 inst.radii[1] = q.corner_radii.br * dpi_scale;
                 inst.radii[2] = q.corner_radii.tl * dpi_scale;
                 inst.radii[3] = q.corner_radii.bl * dpi_scale;
+                if (q.gradient == GradientDirection::Checkerboard) {
+                    inst.inner_rect[0] = q.pattern_offset.x * dpi_scale;
+                    inst.inner_rect[1] = q.pattern_offset.y * dpi_scale;
+                    inst.params[1] = std::max(1.0f, q.pattern_size * dpi_scale);
+                }
                 inst.params[0] = bw;
                 inst.params[2] = 0.0f;
                 inst.params[3] = static_cast<float>(q.gradient);

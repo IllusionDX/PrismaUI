@@ -29,7 +29,8 @@ enum class PrimitiveKind : uint8_t {
 enum class GradientDirection : uint8_t {
     None = 0,
     Vertical = 1,
-    Horizontal = 2
+    Horizontal = 2,
+    Checkerboard = 3
 };
 using GradientKind = GradientDirection;
 
@@ -55,6 +56,8 @@ struct QuadPrimitive {
     Corners corner_radii{};
     bool snap_to_pixel = false;
     Edges border_widths{};
+    float pattern_size = 8.0f;
+    Vec2 pattern_offset{};
 };
 
 struct ShadowPrimitive {
@@ -244,6 +247,24 @@ public:
         if (cb) pre_passes_.push_back(std::move(cb));
     }
 
+    void paint_checkerboard(Rect bounds,
+                            float cell_size_dip = 8.0f,
+                            Color color_a = rgb(0x2A2A2E),
+                            Color color_b = rgb(0x1E1E22),
+                            Corners corner_radii = {},
+                            Vec2 phase_offset_dip = {}) {
+        QuadPrimitive q{};
+        q.bounds = bounds;
+        q.background = color_a;
+        q.background_end = color_b;
+        q.gradient = GradientDirection::Checkerboard;
+        q.pattern_size = std::max(1.0f, cell_size_dip);
+        q.pattern_offset = phase_offset_dip;
+        q.corner_radii = corner_radii;
+        q.snap_to_pixel = true;
+        paint_quad(q);
+    }
+
     void paint_quad(const QuadPrimitive& raw_q) {
         if (current_clip().empty() || raw_q.bounds.empty()) return;
 
@@ -278,6 +299,8 @@ public:
             q.border_width *= s;
             q.border_widths = {q.border_widths.left * s, q.border_widths.top * s,
                                q.border_widths.right * s, q.border_widths.bottom * s};
+            q.pattern_size = std::max(1.0f, q.pattern_size * s);
+            q.pattern_offset = {q.pattern_offset.x * s, q.pattern_offset.y * s};
         }
 
         const bool has_per_side = q.border_widths.any_positive() && !q.border_color.is_transparent();
@@ -484,8 +507,6 @@ public:
         commands_.push_back(std::move(cmd));
     }
 
-    // Extracts `[cmd_start..end)` and `[vert_start..end)` into a self-contained `RecordedSceneSlice`
-    // with `TriangleMeshPrimitive::first_vertex` normalized to 0-based slice indices.
     RecordedSceneSlice capture_slice(size_t cmd_start, size_t vert_start, size_t pre_start, Vec2 origin) const {
         RecordedSceneSlice slice{};
         slice.recorded_origin = origin;
@@ -510,8 +531,6 @@ public:
         return slice;
     }
 
-    // Appends a cached `RecordedSceneSlice` into this frame's display list, translating coordinates
-    // when the retained view's parent origin moved without changing its internal size.
     void replay_slice(const RecordedSceneSlice& slice, Vec2 current_origin) {
         const Vec2 delta = current_origin - slice.recorded_origin;
         const bool moved = (std::fabs(delta.x) > 1e-4f || std::fabs(delta.y) > 1e-4f);

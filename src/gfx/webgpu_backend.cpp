@@ -125,7 +125,13 @@ fn fs_main(i: VSOut) -> @location(0) vec4<f32> {
     if (outerA <= 0.001) { discard; }
 
     var fill = i.bg_start;
-    if (i.params.w > 0.5) {
+    if (i.params.w > 2.5) {
+        let cellPx = max(1.0, i.params.y);
+        let cell = floor(((i.screen_px - i.rect.xy) + i.inner_rect.xy) / cellPx);
+        let s = cell.x + cell.y;
+        let parity = s - 2.0 * floor(s * 0.5);
+        fill = select(i.bg_end, i.bg_start, parity < 0.5);
+    } else if (i.params.w > 0.5) {
         let gt = select(i.uv.x, i.uv.y, i.params.w < 1.5);
         fill = mix(i.bg_start, i.bg_end, gt);
         fill = vec4<f32>(clamp(fill.rgb + vec3<f32>(ignDither(i.screen_px)), vec3<f32>(0.0), vec3<f32>(1.0)), fill.a);
@@ -685,8 +691,12 @@ void WebGPUBackend::render(const Scene& scene, Color clear_color, float dpi_scal
                              ? (q.snap_to_pixel ? std::max(1.0f, std::round(q.border_width * dpi_scale))
                                                 : q.border_width * dpi_scale)
                              : 0.0f;
-                prm[3] = q.gradient == GradientDirection::Vertical ? 1.0f
-                       : (q.gradient == GradientDirection::Horizontal ? 2.0f : 0.0f);
+                if (q.gradient == GradientDirection::Checkerboard) {
+                    inner[0] = q.pattern_offset.x * dpi_scale;
+                    inner[1] = q.pattern_offset.y * dpi_scale;
+                    prm[1] = std::max(1.0f, q.pattern_size * dpi_scale);
+                }
+                prm[3] = static_cast<float>(q.gradient);
             } else {
                 const auto& s = cmd.shadow;
                 float blur = std::max(0.0f, s.shadow.blur * dpi_scale);

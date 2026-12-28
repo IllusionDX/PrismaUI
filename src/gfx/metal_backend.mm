@@ -136,7 +136,13 @@ fragment float4 quad_fs(QuadOut i [[stage_in]], constant Uniforms& u [[buffer(1)
     if (outerA <= 0.001) discard_fragment();
 
     float4 fill = i.bg_start;
-    if (i.params.w > 0.5) {
+    if (i.params.w > 2.5) {
+        float cellPx = max(1.0, i.params.y);
+        float2 cell = floor(((i.screen_px - i.rect.xy) + i.inner_rect.xy) / cellPx);
+        float s = cell.x + cell.y;
+        float parity = s - 2.0 * floor(s * 0.5);
+        fill = (parity < 0.5) ? i.bg_start : i.bg_end;
+    } else if (i.params.w > 0.5) {
         float gt = (i.params.w < 1.5) ? i.uv.y : i.uv.x;
         fill = mix(i.bg_start, i.bg_end, gt);
         fill.rgb = clamp(fill.rgb + ignDither(i.screen_px), 0.0, 1.0);
@@ -532,8 +538,12 @@ void MetalBackend::render(const Scene& scene, Color clear_color, float dpi_scale
                                  ? (q.snap_to_pixel ? std::max(1.0f, std::round(q.border_width * dpi_scale))
                                                     : q.border_width * dpi_scale)
                                  : 0.0f;
-                    prm[3] = q.gradient == GradientDirection::Vertical ? 1.0f
-                           : (q.gradient == GradientDirection::Horizontal ? 2.0f : 0.0f);
+                    if (q.gradient == GradientDirection::Checkerboard) {
+                        inner[0] = q.pattern_offset.x * dpi_scale;
+                        inner[1] = q.pattern_offset.y * dpi_scale;
+                        prm[1] = std::max(1.0f, q.pattern_size * dpi_scale);
+                    }
+                    prm[3] = static_cast<float>(q.gradient);
                 } else {
                     const auto& s = c.shadow;
                     float blur = std::max(0.0f, s.shadow.blur * dpi_scale);

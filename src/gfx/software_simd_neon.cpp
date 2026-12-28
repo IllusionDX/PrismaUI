@@ -154,6 +154,71 @@ void neon_horiz_gradient_span(uint32_t* dst, int start_x, int count,
     }
 }
 
+void neon_checkerboard_span(uint32_t* dst, int start_x, int count,
+                            float origin_x, float cell_px, int row_parity,
+                            uint8_t r0, uint8_t g0, uint8_t b0, uint8_t a0,
+                            uint8_t r1, uint8_t g1, uint8_t b1, uint8_t a1) {
+    if (count <= 0) return;
+    if (a0 == 0 && a1 == 0) return;
+
+    const float safe_cell = std::max(1.0f, cell_px);
+    const int rp = row_parity & 1;
+    int i = 0;
+
+#if defined(__aarch64__) || defined(_M_ARM64)
+    static constexpr float kOff0[4] = {0.5f, 1.5f, 2.5f, 3.5f};
+    static constexpr float kOff1[4] = {4.5f, 5.5f, 6.5f, 7.5f};
+    const float32x4_t v_off0 = vld1q_f32(kOff0);
+    const float32x4_t v_off1 = vld1q_f32(kOff1);
+    const float32x4_t v_orig = vdupq_n_f32(origin_x);
+    const float32x4_t v_cell = vdupq_n_f32(safe_cell);
+    const int32x4_t v_rp     = vdupq_n_s32(rp);
+    const int32x4_t v_one_i  = vdupq_n_s32(1);
+
+    if (a0 == 255 && a1 == 255) {
+        const uint32x4_t v_px0 = vdupq_n_u32(neon_pack_bgra(r0, g0, b0, 255));
+        const uint32x4_t v_px1 = vdupq_n_u32(neon_pack_bgra(r1, g1, b1, 255));
+        for (; i + 8 <= count; i += 8) {
+            const float32x4_t base = vdupq_n_f32(static_cast<float>(start_x + i));
+            const int32x4_t c0 = vcvtq_s32_f32(vrndmq_f32(vdivq_f32(vsubq_f32(vaddq_f32(base, v_off0), v_orig), v_cell)));
+            const int32x4_t c1 = vcvtq_s32_f32(vrndmq_f32(vdivq_f32(vsubq_f32(vaddq_f32(base, v_off1), v_orig), v_cell)));
+            const uint32x4_t m0 = vceqq_s32(vandq_s32(veorq_s32(c0, v_rp), v_one_i), v_one_i);
+            const uint32x4_t m1 = vceqq_s32(vandq_s32(veorq_s32(c1, v_rp), v_one_i), v_one_i);
+            vst1q_u32(dst + i,     vbslq_u32(m0, v_px1, v_px0));
+            vst1q_u32(dst + i + 4, vbslq_u32(m1, v_px1, v_px0));
+        }
+        for (; i + 4 <= count; i += 4) {
+            const float32x4_t base = vdupq_n_f32(static_cast<float>(start_x + i));
+            const int32x4_t c0 = vcvtq_s32_f32(vrndmq_f32(vdivq_f32(vsubq_f32(vaddq_f32(base, v_off0), v_orig), v_cell)));
+            const uint32x4_t m0 = vceqq_s32(vandq_s32(veorq_s32(c0, v_rp), v_one_i), v_one_i);
+            vst1q_u32(dst + i, vbslq_u32(m0, v_px1, v_px0));
+        }
+    } else {
+        const uint8x8_t vr0 = vdup_n_u8(r0), vg0 = vdup_n_u8(g0), vb0 = vdup_n_u8(b0), va0 = vdup_n_u8(a0);
+        const uint8x8_t vr1 = vdup_n_u8(r1), vg1 = vdup_n_u8(g1), vb1 = vdup_n_u8(b1), va1 = vdup_n_u8(a1);
+        for (; i + 8 <= count; i += 8) {
+            const float32x4_t base = vdupq_n_f32(static_cast<float>(start_x + i));
+            const int32x4_t c0 = vcvtq_s32_f32(vrndmq_f32(vdivq_f32(vsubq_f32(vaddq_f32(base, v_off0), v_orig), v_cell)));
+            const int32x4_t c1 = vcvtq_s32_f32(vrndmq_f32(vdivq_f32(vsubq_f32(vaddq_f32(base, v_off1), v_orig), v_cell)));
+            const uint16x4_t m0_16 = vmovn_u32(vceqq_s32(vandq_s32(veorq_s32(c0, v_rp), v_one_i), v_one_i));
+            const uint16x4_t m1_16 = vmovn_u32(vceqq_s32(vandq_s32(veorq_s32(c1, v_rp), v_one_i), v_one_i));
+            const uint8x8_t m8 = vmovn_u16(vcombine_u16(m0_16, m1_16));
+            neon_blend8_straight_store(dst + i,
+                                       vbsl_u8(m8, vr1, vr0),
+                                       vbsl_u8(m8, vg1, vg0),
+                                       vbsl_u8(m8, vb1, vb0),
+                                       vbsl_u8(m8, va1, va0));
+        }
+    }
+#endif
+
+    if (i < count) {
+        get_software_simd_ops_scalar().checkerboard_span(
+            dst + i, start_x + i, count - i, origin_x, safe_cell, rp,
+            r0, g0, b0, a0, r1, g1, b1, a1);
+    }
+}
+
 void neon_sdf_quad_span(uint32_t* dst, int start_x, int count,
                         const SdfQuadSpanParams& p) {
     if (count <= 0) return;
@@ -218,6 +283,12 @@ void neon_sdf_quad_span(uint32_t* dst, int start_x, int count,
             uint8_t sr = p.fill_r, sg = p.fill_g, sb = p.fill_b, sa = p.fill_a;
             if (p.has_border && border_lanes[k] != 0u) {
                 sr = p.border_r; sg = p.border_g; sb = p.border_b; sa = p.border_a;
+            } else if (p.is_checkerboard) {
+                const float safe_cell = std::max(1.0f, p.checker_cell_px);
+                const int cx_idx = static_cast<int>(std::floor((fx_lanes[k] - p.checker_origin_x) / safe_cell));
+                if ((cx_idx ^ p.checker_row_parity) & 1) {
+                    sr = p.fill2_r; sg = p.fill2_g; sb = p.fill2_b; sa = p.fill2_a;
+                }
             } else if (p.is_horiz_gradient) {
                 const float gt = std::clamp((fx_lanes[k] - p.grad_x0) * p.grad_inv_w, 0.0f, 1.0f);
                 auto to_u8 = [](float v) -> uint8_t {
@@ -362,6 +433,7 @@ const SoftwareSimdOps* get_software_simd_ops_neon() noexcept {
         "NEON",
         &neon_fill_span,
         &neon_horiz_gradient_span,
+        &neon_checkerboard_span,
         &neon_sdf_quad_span,
         &neon_blit_rgba8_1to1,
         &neon_composite_layer_span,

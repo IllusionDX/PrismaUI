@@ -1261,7 +1261,8 @@ struct UiSurface::Impl final : public Window {
             }
 
             layout.clear();
-            LayoutContext lcx{layout, glyph_cache.get(), plat->dpi_scale(), image_cache_ptr.get()};
+            layout.set_root_font_size(root_font_size());
+            LayoutContext lcx{layout, glyph_cache.get(), plat->dpi_scale(), image_cache_ptr.get(), root_font_size()};
             LayoutNodeId root_id = root->request_layout(kInvalidLayoutNode, lcx);
             layout.compute(root_id, vp);
 
@@ -1374,6 +1375,9 @@ UiSurface::~UiSurface() = default;
 
 bool UiSurface::create_standalone(const WindowOptions& options, RenderRootFn render_root) {
     impl_->opts = options;
+    if (options.root_font_size > 0.0f) {
+        impl_->set_root_font_size(options.root_font_size);
+    }
     if (options.background_executor) {
         impl_->set_background_executor(options.background_executor);
     }
@@ -1412,6 +1416,9 @@ bool UiSurface::create_standalone(const WindowOptions& options, RenderRootFn ren
 
 bool UiSurface::attach_to_parent(void* native_parent, const WindowOptions& options, RenderRootFn render_root) {
     impl_->opts = options;
+    if (options.root_font_size > 0.0f) {
+        impl_->set_root_font_size(options.root_font_size);
+    }
     if (options.background_executor) {
         impl_->set_background_executor(options.background_executor);
     }

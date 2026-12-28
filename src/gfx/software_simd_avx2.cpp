@@ -225,6 +225,59 @@ void avx2_horiz_gradient_span(uint32_t* dst, int start_x, int count,
     }
 }
 
+void avx2_checkerboard_span(uint32_t* dst, int start_x, int count,
+                            float origin_x, float cell_px, int row_parity,
+                            uint8_t r0, uint8_t g0, uint8_t b0, uint8_t a0,
+                            uint8_t r1, uint8_t g1, uint8_t b1, uint8_t a1) {
+    if (count <= 0) return;
+    if (a0 == 0 && a1 == 0) return;
+
+    const float safe_cell = std::max(1.0f, cell_px);
+    const int rp = row_parity & 1;
+    const uint32_t px0 = avx2_pack_bgra(r0, g0, b0, a0);
+    const uint32_t px1 = avx2_pack_bgra(r1, g1, b1, a1);
+
+    const __m256 v_lane_off = _mm256_setr_ps(0.5f, 1.5f, 2.5f, 3.5f, 4.5f, 5.5f, 6.5f, 7.5f);
+    const __m256 v_orig_x   = _mm256_set1_ps(origin_x);
+    const __m256 v_cell     = _mm256_set1_ps(safe_cell);
+    const __m256i v_rp      = _mm256_set1_epi32(rp);
+    const __m256i v_one_i   = _mm256_set1_epi32(1);
+    const __m256i v_px0     = _mm256_set1_epi32(static_cast<int>(px0));
+    const __m256i v_px1     = _mm256_set1_epi32(static_cast<int>(px1));
+
+    int i = 0;
+    if (a0 == 255 && a1 == 255) {
+        for (; i + 8 <= count; i += 8) {
+            const __m256 fx = _mm256_add_ps(_mm256_set1_ps(static_cast<float>(start_x + i)), v_lane_off);
+            const __m256 fl = _mm256_floor_ps(_mm256_div_ps(_mm256_sub_ps(fx, v_orig_x), v_cell));
+            const __m256i ci = _mm256_cvttps_epi32(fl);
+            const __m256i par = _mm256_and_si256(_mm256_xor_si256(ci, v_rp), v_one_i);
+            const __m256i mask = _mm256_cmpeq_epi32(par, v_one_i);
+            const __m256i out = _mm256_blendv_epi8(v_px0, v_px1, mask);
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i), out);
+        }
+        _mm256_zeroupper();
+    } else {
+        for (; i + 8 <= count; i += 8) {
+            const __m256 fx = _mm256_add_ps(_mm256_set1_ps(static_cast<float>(start_x + i)), v_lane_off);
+            const __m256 fl = _mm256_floor_ps(_mm256_div_ps(_mm256_sub_ps(fx, v_orig_x), v_cell));
+            const __m256i ci = _mm256_cvttps_epi32(fl);
+            const __m256i par = _mm256_and_si256(_mm256_xor_si256(ci, v_rp), v_one_i);
+            const __m256i mask = _mm256_cmpeq_epi32(par, v_one_i);
+            const __m256i src_bgra = _mm256_blendv_epi8(v_px0, v_px1, mask);
+            const __m256i d_dst = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst + i));
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i), avx2_blend8_straight_bgra(d_dst, src_bgra));
+        }
+        _mm256_zeroupper();
+    }
+
+    if (i < count) {
+        get_software_simd_ops_scalar().checkerboard_span(
+            dst + i, start_x + i, count - i, origin_x, safe_cell, rp,
+            r0, g0, b0, a0, r1, g1, b1, a1);
+    }
+}
+
 void avx2_sdf_quad_span(uint32_t* dst, int start_x, int count,
                         const SdfQuadSpanParams& p) {
     if (count <= 0) return;
@@ -300,7 +353,19 @@ void avx2_sdf_quad_span(uint32_t* dst, int start_x, int count,
         __m256i bi = v_fill_b;
         __m256i ai = v_fill_a;
 
-        if (p.is_horiz_gradient) {
+        if (p.is_checkerboard) {
+            const __m256 v_c_orig = _mm256_set1_ps(p.checker_origin_x);
+            const __m256 v_c_cell = _mm256_set1_ps(std::max(1.0f, p.checker_cell_px));
+            const __m256i v_c_rp  = _mm256_set1_epi32(p.checker_row_parity & 1);
+            const __m256i v_one_i = _mm256_set1_epi32(1);
+            const __m256 fl = _mm256_floor_ps(_mm256_div_ps(_mm256_sub_ps(fx, v_c_orig), v_c_cell));
+            const __m256i ci = _mm256_cvttps_epi32(fl);
+            const __m256i cmask = _mm256_cmpeq_epi32(_mm256_and_si256(_mm256_xor_si256(ci, v_c_rp), v_one_i), v_one_i);
+            ri = _mm256_blendv_epi8(ri, _mm256_set1_epi32(p.fill2_r), cmask);
+            gi = _mm256_blendv_epi8(gi, _mm256_set1_epi32(p.fill2_g), cmask);
+            bi = _mm256_blendv_epi8(bi, _mm256_set1_epi32(p.fill2_b), cmask);
+            ai = _mm256_blendv_epi8(ai, _mm256_set1_epi32(p.fill2_a), cmask);
+        } else if (p.is_horiz_gradient) {
             const __m256 gt = _mm256_min_ps(
                 _mm256_max_ps(_mm256_mul_ps(_mm256_sub_ps(fx, v_gx0), v_ginv), v_zero), v_one);
             ri = _mm256_cvtps_epi32(_mm256_mul_ps(
@@ -533,6 +598,7 @@ const SoftwareSimdOps* get_software_simd_ops_avx2() noexcept {
         "AVX2",
         &avx2_fill_span,
         &avx2_horiz_gradient_span,
+        &avx2_checkerboard_span,
         &avx2_sdf_quad_span,
         &avx2_blit_rgba8_1to1,
         &avx2_composite_layer_span,

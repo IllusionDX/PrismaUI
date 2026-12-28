@@ -58,6 +58,7 @@ struct WindowOptions {
     bool vsync = true;
     bool enable_wintab = false;
     TabletBackendMode tablet_backend = TabletBackendMode::WindowsInk;
+    float root_font_size = 16.0f;
     LogCallback log_callback;
 };
 
@@ -85,6 +86,15 @@ public:
 
     virtual Size viewport_size() const = 0;
     virtual float dpi_scale() const = 0;
+    virtual float root_font_size() const noexcept { return root_font_size_; }
+    virtual void set_root_font_size(float px_val) {
+        const float clamped = (px_val > 1.0f) ? px_val : 1.0f;
+        if (std::fabs(clamped - root_font_size_) > 1e-4f) {
+            root_font_size_ = clamped;
+            view_registry_.mark_all_dirty();
+            request_redraw();
+        }
+    }
     virtual WindowAppearance appearance() const { return WindowAppearance::Dark; }
     virtual GpuContext& gpu() = 0;
     virtual ImageCache* image_cache() { return nullptr; }
@@ -470,6 +480,7 @@ protected:
     Rect local_ime_rect_{};
     std::unordered_map<uint64_t, TextInputHandler*> local_input_handlers_{};
     bool local_pointer_locked_ = false;
+    float root_font_size_ = 16.0f;
 };
 
 template <RetainedViewLike V>

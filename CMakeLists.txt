@@ -268,6 +268,7 @@ if (PRISMAUI_BUILD_TESTS)
         tests/test_tablet_input.cpp
         tests/test_software_simd.cpp
         tests/test_image_and_animation.cpp
+        tests/test_grid_group_rem_checkerboard.cpp
     )
     target_link_libraries(prismaui_tests PRIVATE prismaui Catch2::Catch2WithMain)
 

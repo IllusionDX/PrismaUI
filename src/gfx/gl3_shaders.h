@@ -144,7 +144,13 @@ void main() {
     if (outerAlpha <= 0.001) discard;
 
     vec4 fill = vBgStart;
-    if (vParams.w > 0.5) {
+    if (vParams.w > 2.5) {
+        float cellPx = max(1.0, vParams.y);
+        vec2 cell = floor(((vScreenPx - vRect.xy) + vInnerRect.xy) / cellPx);
+        float s = cell.x + cell.y;
+        float parity = s - 2.0 * floor(s * 0.5);
+        fill = (parity < 0.5) ? vBgStart : vBgEnd;
+    } else if (vParams.w > 0.5) {
         float gt = (vParams.w < 1.5) ? vUv.y : vUv.x;
         fill = mix(vBgStart, vBgEnd, gt);
         fill.rgb = clamp(fill.rgb + ignDither(vScreenPx), 0.0, 1.0);

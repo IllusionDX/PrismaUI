@@ -4,7 +4,36 @@
 namespace prismaui {
 
 LayoutNodeId Div::request_layout(LayoutNodeId parent, LayoutContext& cx) {
-    layout_id_ = cx.tree.add_node(style_, parent);
+    const float root_em = (cx.root_font_size > 0.0f) ? cx.root_font_size : cx.tree.root_font_size();
+    FlexStyle eff_style = style_;
+
+    if (min_w_rem_.has_value()) eff_style.min_width = *min_w_rem_ * root_em;
+    if (min_h_rem_.has_value()) eff_style.min_height = *min_h_rem_ * root_em;
+    if (max_w_rem_.has_value()) eff_style.max_width = *max_w_rem_ * root_em;
+    if (max_h_rem_.has_value()) eff_style.max_height = *max_h_rem_ * root_em;
+
+    if (gap_rem_.has_value())     eff_style.gap = *gap_rem_ * root_em;
+    if (row_gap_rem_.has_value()) eff_style.row_gap = *row_gap_rem_ * root_em;
+    if (col_gap_rem_.has_value()) eff_style.column_gap = *col_gap_rem_ * root_em;
+
+    if (pad_rem_mask_ != 0) {
+        if (pad_rem_mask_ & 0x1u) eff_style.padding.left = pad_rem_.left * root_em;
+        if (pad_rem_mask_ & 0x2u) eff_style.padding.top = pad_rem_.top * root_em;
+        if (pad_rem_mask_ & 0x4u) eff_style.padding.right = pad_rem_.right * root_em;
+        if (pad_rem_mask_ & 0x8u) eff_style.padding.bottom = pad_rem_.bottom * root_em;
+    }
+    if (margin_rem_mask_ != 0) {
+        if (margin_rem_mask_ & 0x1u) eff_style.margin.left = margin_rem_.left * root_em;
+        if (margin_rem_mask_ & 0x2u) eff_style.margin.top = margin_rem_.top * root_em;
+        if (margin_rem_mask_ & 0x4u) eff_style.margin.right = margin_rem_.right * root_em;
+        if (margin_rem_mask_ & 0x8u) eff_style.margin.bottom = margin_rem_.bottom * root_em;
+    }
+
+    effective_corners_ = rounded_rem_.has_value()
+        ? Corners::all(std::max(0.0f, *rounded_rem_ * root_em))
+        : corners_;
+
+    layout_id_ = cx.tree.add_node(eff_style, parent);
     child_layout_ids_.clear();
     child_layout_ids_.reserve(children_.size());
     for (auto& ch : children_) {
@@ -25,6 +54,7 @@ void Div::prepaint(Rect bounds, Window& window, PrepaintContext& cx) {
     is_hovered_ = !visible.empty() && visible.contains(cx.mouse_pos);
 
     const bool has_handlers =
+        (group_name_id_ != 0) ||
         (cursor_ != CursorKind::Default) ||
         tab_stop_ || focusable_ || (role_ != Role::None) || (window_control_ != WindowControlArea::None) ||
         !aria_label_.empty() || !key_context_.empty() ||
@@ -56,6 +86,8 @@ void Div::prepaint(Rect bounds, Window& window, PrepaintContext& cx) {
     const bool should_emit_hitbox = (id_ != 0) || has_handlers;
     effective_id_ = id_;
     if (should_emit_hitbox && effective_id_ == 0) {
+        effective_id_ = cx.hitboxes.allocate_auto_id();
+    } else if (effective_id_ == 0 && transition_mode_ != TransitionMode::None && any_group_hover_rules()) {
         effective_id_ = cx.hitboxes.allocate_auto_id();
     }
 
@@ -115,6 +147,10 @@ void Div::prepaint(Rect bounds, Window& window, PrepaintContext& cx) {
         child_cx.parent_hitbox_id = effective_id_;
     }
 
+    if (group_name_id_ != 0 && effective_id_ != 0) {
+        child_cx.group_stack.push_back({group_name_id_, effective_id_});
+    }
+
     if (clip_children_) {
         child_cx.clip_rect = visible;
     }
@@ -131,17 +167,48 @@ void Div::prepaint(Rect bounds, Window& window, PrepaintContext& cx) {
 }
 
 void Div::paint(Rect bounds, Scene& scene, PaintContext& cx) {
+    const Corners eff_corners = rounded_rem_.has_value() ? effective_corners_ : corners_;
     const bool hovered = (cx.hitboxes && effective_id_ != 0)
                              ? cx.hitboxes->is_hovered(effective_id_)
                              : is_hovered_;
     const bool drag_targeted = (effective_id_ != 0 && effective_id_ == cx.active_drop_target_id);
 
-    Color target_bg = (hover_style_.has_bg && hovered) ? hover_style_.bg_color : bg_;
-    Color target_bg_end = (gradient_ != GradientDirection::None)
-                              ? ((hover_style_.has_bg && hovered) ? hover_style_.bg_color : bg_end_)
-                              : target_bg;
-    Color target_border = (hover_style_.has_border && hovered) ? hover_style_.border_col : border_color_;
-    float target_opacity = (hover_style_.has_opacity && hovered) ? hover_style_.opacity_val : opacity_;
+    GradientDirection eff_gradient = gradient_;
+    Color target_bg = bg_;
+    Color target_bg_end = (gradient_ != GradientDirection::None) ? bg_end_ : bg_;
+    Color target_border = border_color_;
+    float target_opacity = opacity_;
+
+    // Apply ancestor `group_hover` overrides first, followed by direct element `hover` overrides.
+    for (const auto& rule : group_hover_rules_) {
+        if (!cx.is_group_hovered(rule.group_name_id)) continue;
+        if (rule.style.has_bg) {
+            target_bg = rule.style.bg_color;
+            target_bg_end = rule.style.bg_color;
+            eff_gradient = GradientDirection::None;
+        }
+        if (rule.style.has_border) {
+            target_border = rule.style.border_col;
+        }
+        if (rule.style.has_opacity) {
+            target_opacity = rule.style.opacity_val;
+        }
+    }
+
+    if (hovered) {
+        if (hover_style_.has_bg) {
+            target_bg = hover_style_.bg_color;
+            target_bg_end = hover_style_.bg_color;
+            eff_gradient = GradientDirection::None;
+        }
+        if (hover_style_.has_border) {
+            target_border = hover_style_.border_col;
+        }
+        if (hover_style_.has_opacity) {
+            target_opacity = hover_style_.opacity_val;
+        }
+    }
+
     float effective_bw = border_width_;
     Edges effective_bws = border_widths_;
 
@@ -149,6 +216,7 @@ void Div::paint(Rect bounds, Scene& scene, PaintContext& cx) {
         if (drag_over_style_.has_bg) {
             target_bg = drag_over_style_.bg_color;
             target_bg_end = drag_over_style_.bg_color;
+            eff_gradient = GradientDirection::None;
         }
         if (drag_over_style_.has_border) {
             target_border = drag_over_style_.border_col;
@@ -181,7 +249,7 @@ void Div::paint(Rect bounds, Scene& scene, PaintContext& cx) {
             return col;
         };
         target_bg = step_col(kBgKey, target_bg);
-        if (gradient_ != GradientDirection::None && !drag_targeted) {
+        if (eff_gradient != GradientDirection::None && !drag_targeted) {
             target_bg_end = step_col(kEndKey, target_bg_end);
         } else {
             target_bg_end = target_bg;
@@ -220,7 +288,7 @@ void Div::paint(Rect bounds, Scene& scene, PaintContext& cx) {
     if (shadow_.is_visible() && !shadow_.inset) {
         ShadowPrimitive sp{};
         sp.bounds = bounds;
-        sp.corner_radii = corners_;
+        sp.corner_radii = eff_corners;
         sp.shadow = shadow_;
         sp.shadow.color = sp.shadow.color.mul_alpha(target_opacity);
         scene.paint_shadow(sp);
@@ -236,23 +304,26 @@ void Div::paint(Rect bounds, Scene& scene, PaintContext& cx) {
             q.bounds = bounds;
             q.background = target_bg;
             q.background_end = target_bg_end;
-            q.gradient = gradient_;
+            q.gradient = eff_gradient;
+            q.pattern_size = pattern_size_;
+            q.pattern_offset = pattern_offset_;
             q.border_color = target_border;
             q.border_width = effective_bw;
             q.border_widths = effective_bws;
-            q.corner_radii = corners_;
+            q.corner_radii = eff_corners;
             q.snap_to_pixel = snap_to_pixel_;
             scene.paint_quad(q);
         }
     } else {
-        // CSS Box Decoration Order: 1) Background fill -> 2) Inset shadow in padding-box -> 3) Crisp border on top
         if (has_any_bg) {
             QuadPrimitive bg_q{};
             bg_q.bounds = bounds;
             bg_q.background = target_bg;
             bg_q.background_end = target_bg_end;
-            bg_q.gradient = gradient_;
-            bg_q.corner_radii = corners_;
+            bg_q.gradient = eff_gradient;
+            bg_q.pattern_size = pattern_size_;
+            bg_q.pattern_offset = pattern_offset_;
+            bg_q.corner_radii = eff_corners;
             bg_q.snap_to_pixel = snap_to_pixel_;
             scene.paint_quad(bg_q);
         }
@@ -267,10 +338,10 @@ void Div::paint(Rect bounds, Scene& scene, PaintContext& cx) {
             std::max(0.0f, bounds.h - pad_bw.vertical())
         };
         const Corners pad_corners{
-            std::max(0.0f, corners_.tl - 0.5f * (pad_bw.left + pad_bw.top)),
-            std::max(0.0f, corners_.tr - 0.5f * (pad_bw.right + pad_bw.top)),
-            std::max(0.0f, corners_.br - 0.5f * (pad_bw.right + pad_bw.bottom)),
-            std::max(0.0f, corners_.bl - 0.5f * (pad_bw.left + pad_bw.bottom))
+            std::max(0.0f, eff_corners.tl - 0.5f * (pad_bw.left + pad_bw.top)),
+            std::max(0.0f, eff_corners.tr - 0.5f * (pad_bw.right + pad_bw.top)),
+            std::max(0.0f, eff_corners.br - 0.5f * (pad_bw.right + pad_bw.bottom)),
+            std::max(0.0f, eff_corners.bl - 0.5f * (pad_bw.left + pad_bw.bottom))
         };
 
         if (!pad_box.empty()) {
@@ -301,18 +372,21 @@ void Div::paint(Rect bounds, Scene& scene, PaintContext& cx) {
             bdr_q.border_color = target_border;
             bdr_q.border_width = effective_bw;
             bdr_q.border_widths = effective_bws;
-            bdr_q.corner_radii = corners_;
+            bdr_q.corner_radii = eff_corners;
             bdr_q.snap_to_pixel = snap_to_pixel_;
             scene.paint_quad(bdr_q);
         }
     }
 
     if (clip_children_) {
-        scene.push_clip(bounds, corners_);
+        scene.push_clip(bounds, eff_corners);
     }
 
     PaintContext child_cx = cx;
     child_cx.offset = cx.offset - scroll_offset_;
+    if (group_name_id_ != 0 && effective_id_ != 0) {
+        child_cx.group_stack.push_back({group_name_id_, effective_id_});
+    }
 
     for (size_t i = 0; i < children_.size(); ++i) {
         Rect cb = cx.tree.bounds(child_layout_ids_[i]);
