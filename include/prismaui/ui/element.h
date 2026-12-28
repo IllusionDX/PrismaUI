@@ -17,7 +17,7 @@
 #include "prismaui/input/events.h"
 #include "prismaui/layout/flexbox.h"
 
-namespace pui {
+namespace prismaui {
 
 class Window;
 class TransitionStore;
@@ -175,4 +175,4 @@ ElementPtr make_arena_element(FrameArena& arena, Args&&... args) {
     return ElementPtr(raw, ElementDeleter{true});
 }
 
-} // namespace pui
+} // namespace prismaui

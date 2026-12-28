@@ -2,7 +2,7 @@
 
 #include "prismaui/core/types.h"
 
-namespace pui {
+namespace prismaui {
 
 /// Semantic UI theme tokens (zero global state — pass or store per app / VST instance).
 struct Theme {
@@ -60,4 +60,4 @@ struct Theme {
     }
 };
 
-} // namespace pui
+} // namespace prismaui

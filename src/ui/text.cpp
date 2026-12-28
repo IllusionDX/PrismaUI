@@ -2,7 +2,7 @@
 
 #include <cmath>
 
-namespace pui {
+namespace prismaui {
 
 LayoutNodeId TextElement::request_layout(LayoutNodeId parent, LayoutContext& cx) {
     FlexStyle style{};
@@ -52,4 +52,4 @@ void TextElement::paint(Rect bounds, Scene& scene, PaintContext& cx) {
     }
 }
 
-} // namespace pui
+} // namespace prismaui

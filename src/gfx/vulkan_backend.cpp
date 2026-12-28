@@ -14,7 +14,7 @@
 #include <cstdio>
 #include <cstring>
 
-namespace pui {
+namespace prismaui {
 
 namespace {
 
@@ -2360,6 +2360,6 @@ void VulkanBackend::destroy_texture(TextureHandle& tex) {
     tex = {};
 }
 
-} // namespace pui
+} // namespace prismaui
 
 #endif // _WIN32 || __linux__

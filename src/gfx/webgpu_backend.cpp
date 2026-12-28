@@ -8,7 +8,7 @@
 #include <cstddef>
 #include <cstring>
 
-namespace pui {
+namespace prismaui {
 
 namespace {
 
@@ -1019,6 +1019,6 @@ void WebGPUBackend::destroy_texture(TextureHandle& tex) {
     tex = {};
 }
 
-} // namespace pui
+} // namespace prismaui
 
 #endif // __EMSCRIPTEN__ && PRISMAUI_HAS_WEBGPU

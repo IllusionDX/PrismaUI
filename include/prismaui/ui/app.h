@@ -25,7 +25,7 @@
 #include "prismaui/ui/element.h"
 #include "prismaui/ui/retained_view.h"
 
-namespace pui {
+namespace prismaui {
 
 enum class PreferredBackend : uint8_t {
     Auto = 0,
@@ -406,4 +406,4 @@ inline int run_view(const WindowOptions& options, View& root_view) {
     return run_app(options, [&](Window& w) { return root_view.render(w); });
 }
 
-} // namespace pui
+} // namespace prismaui

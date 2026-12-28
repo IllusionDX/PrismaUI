@@ -7,7 +7,7 @@
 #include <cmath>
 #include <string>
 
-namespace pui {
+namespace prismaui {
 
 namespace {
 
@@ -137,6 +137,6 @@ RasterizedGlyph WasmFontRasterizer::rasterize_glyph(const FontKey& font, uint32_
     return out;
 }
 
-} // namespace pui
+} // namespace prismaui
 
 #endif // __EMSCRIPTEN__

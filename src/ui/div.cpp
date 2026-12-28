@@ -1,7 +1,7 @@
 #include "prismaui/ui/div.h"
 #include "prismaui/ui/app.h"
 
-namespace pui {
+namespace prismaui {
 
 LayoutNodeId Div::request_layout(LayoutNodeId parent, LayoutContext& cx) {
     layout_id_ = cx.tree.add_node(style_, parent);
@@ -310,4 +310,4 @@ void Div::paint(Rect bounds, Scene& scene, PaintContext& cx) {
     }
 }
 
-} // namespace pui
+} // namespace prismaui

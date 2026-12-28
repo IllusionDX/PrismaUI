@@ -7,7 +7,7 @@
 #include <string_view>
 #include <vector>
 
-namespace pui {
+namespace prismaui {
 
 struct FontKey {
     std::string family = "Segoe UI";
@@ -106,4 +106,4 @@ public:
     }
 };
 
-} // namespace pui
+} // namespace prismaui

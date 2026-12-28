@@ -7,7 +7,7 @@
 #include "prismaui/input/events.h"
 #include "prismaui/ui/element.h"
 
-namespace pui {
+namespace prismaui {
 
 using NativeViewportCallback = std::function<void(void* native_surface_handle, Rect bounds_dip, float dpi_scale)>;
 
@@ -74,4 +74,4 @@ inline NativeViewportElement native_viewport_host(std::string_view stable_name, 
     return NativeViewportElement(stable_name).on_surface_sync(std::move(on_sync));
 }
 
-} // namespace pui
+} // namespace prismaui

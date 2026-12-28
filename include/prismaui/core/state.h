@@ -13,7 +13,7 @@
 #include <vector>
 #include "prismaui/core/types.h"
 
-namespace pui {
+namespace prismaui {
 
 class Window;
 
@@ -326,4 +326,4 @@ private:
     std::unordered_map<SubscriptionId, uint64_t> sub_to_entity_;
 };
 
-} // namespace pui
+} // namespace prismaui

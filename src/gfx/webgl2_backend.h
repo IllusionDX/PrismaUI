@@ -10,7 +10,7 @@
 #include <vector>
 #include "renderer.h"
 
-namespace pui {
+namespace prismaui {
 
 /// WebAssembly WebGL 2.0 (GLSL ES 3.00) atomic single-pass renderer.
 /// Full feature parity with D3D11/OpenGL3: 4-corner SDF quads, analytical drop shadows,
@@ -116,6 +116,6 @@ private:
     TextureHandle cpu_upload_tex_{};
 };
 
-} // namespace pui
+} // namespace prismaui
 
 #endif // __EMSCRIPTEN__

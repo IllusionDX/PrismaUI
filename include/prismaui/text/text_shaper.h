@@ -5,7 +5,7 @@
 #include <vector>
 #include "prismaui/text/font_rasterizer.h"
 
-namespace pui {
+namespace prismaui {
 
 struct ShapedRun {
     FontMetrics metrics{};
@@ -19,4 +19,4 @@ using CodepointAdvanceFn = std::function<float(uint32_t codepoint)>;
 ShapedRun shape_text(FontRasterizer& rasterizer, std::string_view utf8, const FontKey& font, float dpi_scale,
                      const CodepointAdvanceFn& cached_advance_fn = {});
 
-} // namespace pui
+} // namespace prismaui

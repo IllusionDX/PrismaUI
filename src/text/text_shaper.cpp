@@ -3,7 +3,7 @@
 #include <algorithm>
 #include <cmath>
 
-namespace pui {
+namespace prismaui {
 
 namespace {
 
@@ -125,4 +125,4 @@ ShapedRun shape_text(FontRasterizer& rasterizer, std::string_view utf8, const Fo
     return out;
 }
 
-} // namespace pui
+} // namespace prismaui

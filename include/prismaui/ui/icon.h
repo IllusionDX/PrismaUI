@@ -4,7 +4,7 @@
 #include "prismaui/gfx/msdf_atlas.h"
 #include "prismaui/ui/element.h"
 
-namespace pui {
+namespace prismaui {
 
 /// First-class MSDF icon element consuming a pre-baked `MsdfIconRef`:
 ///   icon(atlas.icon("brush")).size(16).color(theme.text)
@@ -57,4 +57,4 @@ inline IconElement icon(MsdfIconRef ref) {
     return IconElement(ref);
 }
 
-} // namespace pui
+} // namespace prismaui

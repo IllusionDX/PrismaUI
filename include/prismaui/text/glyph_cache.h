@@ -11,7 +11,7 @@
 #include "prismaui/text/font_rasterizer.h"
 #include "prismaui/text/text_shaper.h"
 
-namespace pui {
+namespace prismaui {
 
 struct CachedGlyph {
     GlyphMetrics metrics{};
@@ -146,4 +146,4 @@ private:
     std::unordered_map<CacheKey, CachedGlyph, CacheKeyHash> entries_;
 };
 
-} // namespace pui
+} // namespace prismaui

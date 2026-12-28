@@ -24,7 +24,7 @@
 #include <cstdio>
 #include <cstring>
 
-namespace pui {
+namespace prismaui {
 
 namespace {
 
@@ -1287,6 +1287,6 @@ void GL3LinuxBackend::destroy_texture(TextureHandle& tex) {
     tex = {};
 }
 
-} // namespace pui
+} // namespace prismaui
 
 #endif // __linux__ && (PRISMAUI_HAS_GLX || PRISMAUI_HAS_EGL)

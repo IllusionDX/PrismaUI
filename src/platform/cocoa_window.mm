@@ -11,8 +11,8 @@
 
 namespace {
 
-pui::Modifiers cocoa_mods(NSEventModifierFlags flags) {
-    pui::Modifiers m{};
+prismaui::Modifiers cocoa_mods(NSEventModifierFlags flags) {
+    prismaui::Modifiers m{};
     m.shift = (flags & NSEventModifierFlagShift) != 0;
     m.ctrl  = (flags & NSEventModifierFlagControl) != 0;
     m.alt   = (flags & NSEventModifierFlagOption) != 0;
@@ -22,19 +22,19 @@ pui::Modifiers cocoa_mods(NSEventModifierFlags flags) {
 
 uint32_t cocoa_key_to_keycode(unsigned short keyCode, NSString* chars) {
     switch (keyCode) {
-        case 53:  return pui::key::Escape;
+        case 53:  return prismaui::key::Escape;
         case 36:
-        case 76:  return pui::key::Enter;
-        case 48:  return pui::key::Tab;
-        case 49:  return pui::key::Space;
-        case 51:  return pui::key::Backspace;
-        case 117: return pui::key::Delete;
-        case 115: return pui::key::Home;
-        case 119: return pui::key::End;
-        case 123: return pui::key::Left;
-        case 124: return pui::key::Right;
-        case 125: return pui::key::Down;
-        case 126: return pui::key::Up;
+        case 76:  return prismaui::key::Enter;
+        case 48:  return prismaui::key::Tab;
+        case 49:  return prismaui::key::Space;
+        case 51:  return prismaui::key::Backspace;
+        case 117: return prismaui::key::Delete;
+        case 115: return prismaui::key::Home;
+        case 119: return prismaui::key::End;
+        case 123: return prismaui::key::Left;
+        case 124: return prismaui::key::Right;
+        case 125: return prismaui::key::Down;
+        case 126: return prismaui::key::Up;
         default: break;
     }
     if (chars && chars.length > 0) {
@@ -49,16 +49,16 @@ uint32_t cocoa_key_to_keycode(unsigned short keyCode, NSString* chars) {
 uint32_t cocoa_pressed_buttons_mask() {
     NSUInteger pressed = [NSEvent pressedMouseButtons];
     uint32_t mask = 0;
-    if (pressed & (1u << 0)) mask |= pui::pointer_buttons::Left;
-    if (pressed & (1u << 1)) mask |= pui::pointer_buttons::Right;
-    if (pressed & (1u << 2)) mask |= pui::pointer_buttons::Middle;
+    if (pressed & (1u << 0)) mask |= prismaui::pointer_buttons::Left;
+    if (pressed & (1u << 1)) mask |= prismaui::pointer_buttons::Right;
+    if (pressed & (1u << 2)) mask |= prismaui::pointer_buttons::Middle;
     return mask;
 }
 
 } // namespace
 
 @interface PrismaWindowDelegate : NSObject <NSWindowDelegate>
-@property (nonatomic, assign) pui::CocoaWindow* owner;
+@property (nonatomic, assign) prismaui::CocoaWindow* owner;
 @end
 
 @implementation PrismaWindowDelegate
@@ -78,14 +78,14 @@ uint32_t cocoa_pressed_buttons_mask() {
 @end
 
 @interface PrismaNSView : NSView
-@property (nonatomic, assign) pui::CocoaWindow* owner;
+@property (nonatomic, assign) prismaui::CocoaWindow* owner;
 @property (nonatomic, strong) CAMetalLayer* metalLayer;
 @property (nonatomic, strong) NSTrackingArea* trackingArea;
 @end
 
 @implementation PrismaNSView
 
-- (instancetype)initWithFrame:(NSRect)frameRect owner:(pui::CocoaWindow*)owner {
+- (instancetype)initWithFrame:(NSRect)frameRect owner:(prismaui::CocoaWindow*)owner {
     self = [super initWithFrame:frameRect];
     if (self) {
         _owner = owner;
@@ -132,23 +132,23 @@ uint32_t cocoa_pressed_buttons_mask() {
     if (self.owner) self.owner->notify_paint();
 }
 
-- (pui::Vec2)localPos:(NSEvent*)ev {
+- (prismaui::Vec2)localPos:(NSEvent*)ev {
     NSPoint p = [self convertPoint:ev.locationInWindow fromView:nil];
     return {static_cast<float>(p.x), static_cast<float>(p.y)};
 }
 
-- (BOOL)tryEmitTabletEvent:(NSEvent*)ev action:(pui::PointerAction)action button:(pui::MouseButton)btn {
+- (BOOL)tryEmitTabletEvent:(NSEvent*)ev action:(prismaui::PointerAction)action button:(prismaui::MouseButton)btn {
     if (ev.subtype != NSEventSubtypeTabletPoint) return NO;
-    pui::PointerEvent pe{};
+    prismaui::PointerEvent pe{};
     pe.pointer_id = static_cast<uint32_t>(ev.pointingDeviceID);
     pe.pointer_type = (ev.pointingDeviceType == NSPointingDeviceTypeEraser)
-                          ? pui::PointerType::Eraser
-                          : pui::PointerType::Pen;
+                          ? prismaui::PointerType::Eraser
+                          : prismaui::PointerType::Pen;
     pe.action = action;
     pe.is_primary = true;
     pe.button = btn;
     pe.buttons_mask = cocoa_pressed_buttons_mask();
-    if (pe.pointer_type == pui::PointerType::Eraser) pe.buttons_mask |= pui::pointer_buttons::Eraser;
+    if (pe.pointer_type == prismaui::PointerType::Eraser) pe.buttons_mask |= prismaui::pointer_buttons::Eraser;
     pe.sample.position = [self localPos:ev];
     pe.sample.pressure = std::clamp(ev.pressure, 0.0f, 1.0f);
     pe.sample.tilt_x = static_cast<float>(ev.tilt.x * 60.0);
@@ -163,24 +163,24 @@ uint32_t cocoa_pressed_buttons_mask() {
 
 - (void)mouseDown:(NSEvent*)ev {
     if (!self.owner) return;
-    if (![self tryEmitTabletEvent:ev action:pui::PointerAction::Down button:pui::MouseButton::Left]) {
-        self.owner->dispatch_mouse_down([self localPos:ev], pui::MouseButton::Left, cocoa_mods(ev.modifierFlags));
+    if (![self tryEmitTabletEvent:ev action:prismaui::PointerAction::Down button:prismaui::MouseButton::Left]) {
+        self.owner->dispatch_mouse_down([self localPos:ev], prismaui::MouseButton::Left, cocoa_mods(ev.modifierFlags));
     }
 }
 - (void)rightMouseDown:(NSEvent*)ev {
     if (!self.owner) return;
-    if (![self tryEmitTabletEvent:ev action:pui::PointerAction::Down button:pui::MouseButton::Right]) {
-        self.owner->dispatch_mouse_down([self localPos:ev], pui::MouseButton::Right, cocoa_mods(ev.modifierFlags));
+    if (![self tryEmitTabletEvent:ev action:prismaui::PointerAction::Down button:prismaui::MouseButton::Right]) {
+        self.owner->dispatch_mouse_down([self localPos:ev], prismaui::MouseButton::Right, cocoa_mods(ev.modifierFlags));
     }
 }
 - (void)otherMouseDown:(NSEvent*)ev {
     if (!self.owner) return;
-    self.owner->dispatch_mouse_down([self localPos:ev], pui::MouseButton::Middle, cocoa_mods(ev.modifierFlags));
+    self.owner->dispatch_mouse_down([self localPos:ev], prismaui::MouseButton::Middle, cocoa_mods(ev.modifierFlags));
 }
 
 - (void)mouseDragged:(NSEvent*)ev {
     if (!self.owner) return;
-    if (![self tryEmitTabletEvent:ev action:pui::PointerAction::Move button:pui::MouseButton::Left]) {
+    if (![self tryEmitTabletEvent:ev action:prismaui::PointerAction::Move button:prismaui::MouseButton::Left]) {
         self.owner->dispatch_mouse_move([self localPos:ev], cocoa_pressed_buttons_mask(), cocoa_mods(ev.modifierFlags));
     }
 }
@@ -188,26 +188,26 @@ uint32_t cocoa_pressed_buttons_mask() {
 - (void)otherMouseDragged:(NSEvent*)ev { [self mouseDragged:ev]; }
 - (void)mouseMoved:(NSEvent*)ev {
     if (!self.owner) return;
-    if (![self tryEmitTabletEvent:ev action:pui::PointerAction::Move button:pui::MouseButton::Left]) {
+    if (![self tryEmitTabletEvent:ev action:prismaui::PointerAction::Move button:prismaui::MouseButton::Left]) {
         self.owner->dispatch_mouse_move([self localPos:ev], cocoa_pressed_buttons_mask(), cocoa_mods(ev.modifierFlags));
     }
 }
 
 - (void)mouseUp:(NSEvent*)ev {
     if (!self.owner) return;
-    if (![self tryEmitTabletEvent:ev action:pui::PointerAction::Up button:pui::MouseButton::Left]) {
-        self.owner->dispatch_mouse_up([self localPos:ev], pui::MouseButton::Left, cocoa_mods(ev.modifierFlags));
+    if (![self tryEmitTabletEvent:ev action:prismaui::PointerAction::Up button:prismaui::MouseButton::Left]) {
+        self.owner->dispatch_mouse_up([self localPos:ev], prismaui::MouseButton::Left, cocoa_mods(ev.modifierFlags));
     }
 }
 - (void)rightMouseUp:(NSEvent*)ev {
     if (!self.owner) return;
-    if (![self tryEmitTabletEvent:ev action:pui::PointerAction::Up button:pui::MouseButton::Right]) {
-        self.owner->dispatch_mouse_up([self localPos:ev], pui::MouseButton::Right, cocoa_mods(ev.modifierFlags));
+    if (![self tryEmitTabletEvent:ev action:prismaui::PointerAction::Up button:prismaui::MouseButton::Right]) {
+        self.owner->dispatch_mouse_up([self localPos:ev], prismaui::MouseButton::Right, cocoa_mods(ev.modifierFlags));
     }
 }
 - (void)otherMouseUp:(NSEvent*)ev {
     if (!self.owner) return;
-    self.owner->dispatch_mouse_up([self localPos:ev], pui::MouseButton::Middle, cocoa_mods(ev.modifierFlags));
+    self.owner->dispatch_mouse_up([self localPos:ev], prismaui::MouseButton::Middle, cocoa_mods(ev.modifierFlags));
 }
 
 - (void)scrollWheel:(NSEvent*)ev {
@@ -257,7 +257,7 @@ uint32_t cocoa_pressed_buttons_mask() {
 
 @end
 
-namespace pui {
+namespace prismaui {
 
 struct CocoaWindow::ObjcState {
     NSWindow* window = nil;
@@ -670,6 +670,6 @@ void CocoaWindow::dispatch_file_drop(std::vector<std::string> paths) {
     if (cbs_.on_file_drop) cbs_.on_file_drop(std::move(paths));
 }
 
-} // namespace pui
+} // namespace prismaui
 
 #endif // __APPLE__

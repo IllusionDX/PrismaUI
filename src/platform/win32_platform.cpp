@@ -10,7 +10,7 @@
 #include "dwrite_rasterizer.h"
 #include "win32_window.h"
 
-namespace pui {
+namespace prismaui {
 
 std::unique_ptr<PlatformWindow> create_platform_window() {
     return std::make_unique<Win32Window>();
@@ -65,6 +65,6 @@ std::unique_ptr<FontRasterizer> create_platform_font_rasterizer() {
     return std::make_unique<DWriteFontRasterizer>();
 }
 
-} // namespace pui
+} // namespace prismaui
 
 #endif // _WIN32

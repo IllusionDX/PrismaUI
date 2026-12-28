@@ -8,7 +8,7 @@
 #include <vector>
 #include "prismaui/input/events.h"
 
-namespace pui {
+namespace prismaui {
 
 class Window;
 
@@ -74,4 +74,4 @@ private:
     std::unordered_map<std::string, ActionHandler> handlers_;
 };
 
-} // namespace pui
+} // namespace prismaui

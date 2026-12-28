@@ -11,7 +11,7 @@
 #include "prismaui/core/types.h"
 #include "prismaui/input/dnd.h"
 
-namespace pui {
+namespace prismaui {
 
 class Window;
 
@@ -422,4 +422,4 @@ private:
     uint64_t next_auto_id_ = 1;
 };
 
-} // namespace pui
+} // namespace prismaui

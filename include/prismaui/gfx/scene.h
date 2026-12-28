@@ -11,7 +11,7 @@
 #include "prismaui/gfx/gpu_context.h"
 #include "prismaui/gfx/path.h"
 
-namespace pui {
+namespace prismaui {
 
 enum class PrimitiveKind : uint8_t {
     Quad = 0,
@@ -594,4 +594,4 @@ private:
     std::vector<GpuPrePassCallback> pre_passes_;
 };
 
-} // namespace pui
+} // namespace prismaui

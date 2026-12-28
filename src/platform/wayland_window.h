@@ -20,7 +20,7 @@
 #include <vector>
 #include "prismaui/platform/platform_window.h"
 
-namespace pui {
+namespace prismaui {
 
 /// Linux Wayland implementation of `PlatformWindow` (`wl_display` + `xdg_wm_base` + `wl_shm` + `wl_seat`).
 /// Zero singletons / zero global state: owns its Wayland display connection, SHM buffer, and wakeup pipe per instance.
@@ -151,6 +151,6 @@ private:
     PlatformWindowCallbacks cbs_{};
 };
 
-} // namespace pui
+} // namespace prismaui
 
 #endif // __linux__ && PRISMAUI_HAS_WAYLAND

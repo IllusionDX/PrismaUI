@@ -10,7 +10,7 @@
 #include <vector>
 #include "prismaui/ui/element.h"
 
-namespace pui {
+namespace prismaui {
 
 using VirtualItemBuilder = std::function<ElementPtr(size_t index, Window& window)>;
 using VirtualItemExtentFn = std::function<float(size_t index)>;
@@ -320,4 +320,4 @@ inline VirtualList virtual_list_variable(size_t item_count, VirtualItemExtentFn 
     return VirtualList(item_count, std::move(extent_fn), scroll_offset_px, std::move(builder));
 }
 
-} // namespace pui
+} // namespace prismaui

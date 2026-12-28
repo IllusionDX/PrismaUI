@@ -10,7 +10,7 @@
 #include <string_view>
 #include "prismaui/platform/platform_window.h"
 
-namespace pui {
+namespace prismaui {
 
 /// WebAssembly / Emscripten implementation of `PlatformWindow`.
 /// Mounts on an HTML5 `<canvas>` element (`#canvas` by default or a custom CSS selector in `create_embedded`).
@@ -86,6 +86,6 @@ private:
     PlatformWindowCallbacks cbs_{};
 };
 
-} // namespace pui
+} // namespace prismaui
 
 #endif // __EMSCRIPTEN__

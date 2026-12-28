@@ -6,7 +6,7 @@
 #include "prismaui/ui/app.h"
 #include "prismaui/ui/element.h"
 
-namespace pui {
+namespace prismaui {
 
 /// Mechanical portal / deferred overlay primitive.
 /// Escapes ancestor `overflow_hidden` / scroll clips and renders + hit-tests in a top-level overlay pass
@@ -226,4 +226,4 @@ inline DeferredElement anchored(Vec2 screen_pos, TElement&& child, int priority 
         priority);
 }
 
-} // namespace pui
+} // namespace prismaui

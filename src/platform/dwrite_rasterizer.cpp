@@ -8,7 +8,7 @@
 #include <cmath>
 #include <cstring>
 
-namespace pui {
+namespace prismaui {
 
 namespace {
 
@@ -622,6 +622,6 @@ bool DWriteFontRasterizer::shape_text_run(std::string_view utf8, const FontKey& 
     return true;
 }
 
-} // namespace pui
+} // namespace prismaui
 
 #endif // _WIN32

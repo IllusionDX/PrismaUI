@@ -11,7 +11,7 @@
 #include <vector>
 #include "renderer.h"
 
-namespace pui {
+namespace prismaui {
 
 class GL3Backend final : public Renderer, public GpuContext {
 public:
@@ -159,6 +159,6 @@ private:
     TextureHandle cpu_upload_tex_{};
 };
 
-} // namespace pui
+} // namespace prismaui
 
 #endif // _WIN32

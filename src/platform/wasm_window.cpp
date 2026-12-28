@@ -7,7 +7,7 @@
 #include <cstring>
 #include "prismaui/input/actions.h"
 
-namespace pui {
+namespace prismaui {
 
 namespace {
 
@@ -362,6 +362,6 @@ EM_BOOL WasmWindow::on_resize_cb(const EmscriptenUiEvent*) {
     return EM_FALSE;
 }
 
-} // namespace pui
+} // namespace prismaui
 
 #endif // __EMSCRIPTEN__

@@ -16,7 +16,7 @@
 #include <vector>
 #include "prismaui/platform/platform_window.h"
 
-namespace pui {
+namespace prismaui {
 
 /// Linux X11 implementation of `PlatformWindow` (standalone top-level + embedded VST3 child Window).
 /// Zero singletons / zero global state: owns its X11 Display connection, XIM/XIC context, and wakeup pipe per instance.
@@ -152,6 +152,6 @@ private:
     PlatformWindowCallbacks cbs_{};
 };
 
-} // namespace pui
+} // namespace prismaui
 
 #endif // __linux__ && PRISMAUI_HAS_X11

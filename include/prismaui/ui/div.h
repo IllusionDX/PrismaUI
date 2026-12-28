@@ -16,7 +16,7 @@
 #include "prismaui/ui/element.h"
 #include "prismaui/ui/text.h"
 
-namespace pui {
+namespace prismaui {
 
 struct StyleRef {
     bool has_bg = false;
@@ -536,4 +536,4 @@ private:
 inline Div div() { return Div{}; }
 inline Div div(const DivProps& props) { return Div{props}; }
 
-} // namespace pui
+} // namespace prismaui

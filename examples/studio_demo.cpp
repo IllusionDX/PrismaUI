@@ -9,7 +9,7 @@
 #endif
 #include "prismaui/prismaui.h"
 
-using namespace pui;
+using namespace prismaui;
 
 namespace {
 

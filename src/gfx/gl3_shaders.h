@@ -1,6 +1,6 @@
 #pragma once
 
-namespace pui::gl3_shaders {
+namespace prismaui::gl3_shaders {
 
 // Pure GLSL 1.30 (OpenGL 3.0+) shaders shared across Windows (WGL) and Linux (GLX/EGL).
 // Supports dual nested rounded SDF clip intersection, premultiplied vs straight alpha textures,
@@ -399,4 +399,4 @@ void main() {
 }
 )GLSL";
 
-} // namespace pui::gl3_shaders
+} // namespace prismaui::gl3_shaders

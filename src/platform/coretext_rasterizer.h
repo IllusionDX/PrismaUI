@@ -11,7 +11,7 @@
 #include <vector>
 #include "prismaui/text/font_rasterizer.h"
 
-namespace pui {
+namespace prismaui {
 
 /// Native macOS CoreText + CoreGraphics implementation of `FontRasterizer`.
 /// Zero singletons / zero global state: owns its `CTFontRef` and `CTFontDescriptorRef` caches per instance.
@@ -37,6 +37,6 @@ private:
     std::unordered_map<std::string, CTFontRef> font_cache_;
 };
 
-} // namespace pui
+} // namespace prismaui
 
 #endif // __APPLE__

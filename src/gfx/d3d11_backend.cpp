@@ -8,7 +8,7 @@
 #include <cstdio>
 #include <cstring>
 
-namespace pui {
+namespace prismaui {
 
 namespace {
 
@@ -1337,6 +1337,6 @@ void D3D11Backend::destroy_texture(TextureHandle& tex) {
     tex = {};
 }
 
-} // namespace pui
+} // namespace prismaui
 
 #endif // _WIN32

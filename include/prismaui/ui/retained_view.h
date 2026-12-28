@@ -14,7 +14,7 @@
 #include "prismaui/layout/flexbox.h"
 #include "prismaui/ui/element.h"
 
-namespace pui {
+namespace prismaui {
 
 class Window;
 class ViewRegistry;
@@ -233,4 +233,4 @@ private:
     LayoutNodeId layout_id_ = kInvalidLayoutNode;
 };
 
-} // namespace pui
+} // namespace prismaui

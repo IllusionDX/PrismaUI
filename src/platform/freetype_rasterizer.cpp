@@ -12,7 +12,7 @@
 #include <cstring>
 #include <unistd.h>
 
-namespace pui {
+namespace prismaui {
 
 namespace {
 
@@ -441,6 +441,6 @@ bool FreeTypeFontRasterizer::shape_text_run(std::string_view utf8, const FontKey
 #endif
 }
 
-} // namespace pui
+} // namespace prismaui
 
 #endif // __linux__ && PRISMAUI_HAS_FREETYPE

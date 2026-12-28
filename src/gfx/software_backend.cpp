@@ -23,7 +23,7 @@
 #endif
 #endif
 
-namespace pui {
+namespace prismaui {
 
 namespace {
 
@@ -1482,4 +1482,4 @@ void SoftwareBackend::destroy_texture(TextureHandle& tex) {
     tex = {};
 }
 
-} // namespace pui
+} // namespace prismaui

@@ -4,7 +4,7 @@
 #include <cmath>
 #include <cstdint>
 
-namespace pui {
+namespace prismaui {
 
 struct Modifiers {
     bool shift = false;
@@ -242,4 +242,4 @@ constexpr Color operator""_rgba(unsigned long long hex) noexcept { return rgba(s
 
 } // namespace literals
 
-} // namespace pui
+} // namespace prismaui

@@ -3,7 +3,7 @@
 #include <algorithm>
 #include <cmath>
 
-namespace pui {
+namespace prismaui {
 
 namespace {
 
@@ -640,4 +640,4 @@ void PathBuilder::build_fill(Color color, FillRule rule, bool anti_alias,
     }
 }
 
-} // namespace pui
+} // namespace prismaui
