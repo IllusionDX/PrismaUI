@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -8,6 +9,7 @@
 #include "prismaui/core/types.h"
 #include "prismaui/gfx/gpu_context.h"
 #include "prismaui/text/font_rasterizer.h"
+#include "prismaui/text/text_shaper.h"
 
 namespace pui {
 
@@ -15,6 +17,7 @@ struct CachedGlyph {
     GlyphMetrics metrics{};
     Rect uv_rect{};
     uint32_t page_index = 0;
+    bool is_color = false;
     bool valid = false;
 };
 
@@ -22,6 +25,7 @@ struct PositionedGlyph {
     Rect bounds{};
     Rect uv_rect{};
     uint32_t page_index = 0;
+    bool is_color = false;
 };
 
 struct GlyphCluster {
@@ -35,23 +39,46 @@ struct GlyphCluster {
 struct TextLayout {
     Size size{};
     int line_count = 1;
+    float line_height = 16.0f;
+    float ascent = 12.0f;
+    float descent = 4.0f;
     std::vector<PositionedGlyph> glyphs;
     std::vector<GlyphCluster> clusters;
+    std::vector<Rect> decoration_rects; // Underline / strikethrough quads in local DIPs
 
     size_t hit_test_x(float x_dip, int line_index = 0) const;
+    size_t hit_test_point(Vec2 local_pt) const;
+    std::vector<Rect> rects_for_range(size_t byte_start, size_t byte_end) const;
+    Vec2 cursor_pos_for_byte(size_t byte_offset) const;
 };
 
-/// Multi-page DPI-exact CPU->GPU glyph atlas cache.
-/// Never wipes active atlas pages mid-frame when a page fills up — allocates additional pages seamlessly.
+/// Multi-page DPI-exact CPU->GPU glyph atlas cache with bounded LRU page eviction,
+/// 4-phase horizontal subpixel positioning, and RGBA8 color glyph support.
 class GlyphCache {
 public:
-    GlyphCache(FontRasterizer& rasterizer, GpuContext& gpu, int atlas_size = 1024);
+    GlyphCache(FontRasterizer& rasterizer, GpuContext& gpu, int atlas_size = 1024, size_t max_pages = 8);
     ~GlyphCache();
 
     GlyphCache(const GlyphCache&) = delete;
     GlyphCache& operator=(const GlyphCache&) = delete;
 
-    const CachedGlyph& get_glyph(const FontKey& font, uint32_t codepoint, float dpi_scale);
+    void begin_frame() noexcept { ++frame_tick_; }
+    void set_max_pages(size_t max_pages) noexcept { max_pages_ = max_pages < 2 ? 2 : max_pages; }
+    size_t max_pages() const noexcept { return max_pages_; }
+    size_t eviction_count() const noexcept { return eviction_count_; }
+
+    void set_subpixel_positioning(bool enabled) noexcept { subpixel_positioning_ = enabled; }
+    bool subpixel_positioning() const noexcept { return subpixel_positioning_; }
+
+    FontRasterizer& rasterizer() noexcept { return rasterizer_; }
+    const FontRasterizer& rasterizer() const noexcept { return rasterizer_; }
+
+    const CachedGlyph& get_glyph(const FontKey& font, uint32_t codepoint, float dpi_scale,
+                                 uint8_t subpixel_phase = 0);
+
+    const CachedGlyph& get_shaped_glyph(const FontKey& font, uint32_t glyph_id, bool is_glyph_index,
+                                        uint32_t fallback_codepoint, float dpi_scale,
+                                        uint8_t subpixel_phase = 0);
 
     TextLayout layout_text(std::string_view utf8, const FontKey& font, float dpi_scale);
     TextLayout layout_text_wrapped(std::string_view utf8, const FontKey& font, float dpi_scale, float max_width);
@@ -73,18 +100,28 @@ private:
         int cursor_x = 1;
         int cursor_y = 1;
         int shelf_h = 0;
+        uint64_t last_used_frame = 0;
     };
 
     struct CacheKey {
         std::string family;
         int size_tenths = 0;
         int dpi_percent = 100;
-        bool bold = false;
-        uint32_t codepoint = 0;
+        uint16_t weight = 400;
+        bool italic = false;
+        bool is_glyph_index = false;
+        uint8_t subpixel_phase = 0;
+        uint32_t glyph_or_cp = 0;
 
         bool operator==(const CacheKey& o) const {
-            return codepoint == o.codepoint && size_tenths == o.size_tenths &&
-                   dpi_percent == o.dpi_percent && bold == o.bold && family == o.family;
+            return glyph_or_cp == o.glyph_or_cp &&
+                   size_tenths == o.size_tenths &&
+                   dpi_percent == o.dpi_percent &&
+                   weight == o.weight &&
+                   italic == o.italic &&
+                   is_glyph_index == o.is_glyph_index &&
+                   subpixel_phase == o.subpixel_phase &&
+                   family == o.family;
         }
     };
 
@@ -93,12 +130,17 @@ private:
     };
 
     uint32_t add_atlas_page(int min_dim = 0);
+    bool evict_lru_page(int min_dim, uint32_t& out_page);
     bool alloc_in_page(AtlasPage& page, int w, int h, int& out_x, int& out_y);
     bool alloc_glyph_rect(int w, int h, uint32_t& out_page, int& out_x, int& out_y);
 
     FontRasterizer& rasterizer_;
     GpuContext& gpu_;
     int atlas_size_ = 1024;
+    size_t max_pages_ = 8;
+    uint64_t frame_tick_ = 1;
+    size_t eviction_count_ = 0;
+    bool subpixel_positioning_ = true;
     std::vector<AtlasPage> pages_;
     std::vector<uint8_t> upload_scratch_;
     std::unordered_map<CacheKey, CachedGlyph, CacheKeyHash> entries_;

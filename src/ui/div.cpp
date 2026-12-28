@@ -33,6 +33,7 @@ void Div::prepaint(Rect bounds, Window& window, PrepaintContext& cx) {
         static_cast<bool>(on_key_capture_) ||
         static_cast<bool>(on_key_) ||
         static_cast<bool>(on_text_input_) ||
+        static_cast<bool>(on_ime_composition_) ||
         static_cast<bool>(on_focus_) ||
         static_cast<bool>(on_blur_) ||
         static_cast<bool>(on_dismiss_) ||
@@ -92,6 +93,7 @@ void Div::prepaint(Rect bounds, Window& window, PrepaintContext& cx) {
         hb.on_key_capture = on_key_capture_;
         hb.on_key = on_key_;
         hb.on_text_input = on_text_input_;
+        hb.on_ime_composition = on_ime_composition_;
         hb.on_focus = on_focus_;
         hb.on_blur = on_blur_;
         hb.on_dismiss = on_dismiss_;

@@ -25,6 +25,7 @@ public:
     void set_cursor(CursorKind kind) override;
     void set_capture(bool capture) override;
     void set_wintab_enabled(bool enabled) override;
+    void set_text_input_rect(Rect cursor_dip) override;
     void invalidate() override;
     void set_animation_timer(bool active) override;
 
@@ -53,6 +54,7 @@ private:
     bool handle_wm_pointer(HWND hwnd, UINT msg, WPARAM wParam);
     bool handle_wintab_packet(HWND hwnd, WPARAM wParam, LPARAM lParam);
     void apply_cursor();
+    void apply_ime_rect();
 
     HWND hwnd_ = nullptr;
     int phys_w_ = 1280;
@@ -68,6 +70,7 @@ private:
     uint16_t pending_high_surrogate_ = 0;
     Vec2 last_mouse_{};
     bool has_last_mouse_ = false;
+    Rect ime_cursor_rect_{};
     PlatformWindowCallbacks cbs_{};
 };
 

@@ -32,6 +32,7 @@ struct PlatformWindowCallbacks {
     std::function<void(PointerEvent&)> on_pointer;
     std::function<void(KeyEvent&)> on_key;
     std::function<void(TextInputEvent&)> on_text_input;
+    std::function<void(ImeCompositionEvent&)> on_ime_composition;
     std::function<void(std::vector<std::string>)> on_file_drop;
     std::function<void()> on_wake;
     std::function<void()> on_close;
@@ -52,6 +53,7 @@ public:
     virtual void set_cursor(CursorKind kind) = 0;
     virtual void set_capture(bool capture) = 0;
     virtual void set_wintab_enabled(bool /*enabled*/) {}
+    virtual void set_text_input_rect(Rect /*cursor_dip*/) {}
     virtual void invalidate() = 0;
     virtual void set_animation_timer(bool active) = 0;
 

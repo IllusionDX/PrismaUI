@@ -91,6 +91,21 @@ struct UiSurface::Impl final : public Window {
     uint64_t captured_hitbox() const override { return captured_id; }
     uint64_t focused_id() const override { return focused_id_val; }
 
+    bool register_font_bytes(const uint8_t* data, size_t size, std::string alias) override {
+        if (!font_rasterizer) return false;
+        bool ok = font_rasterizer->register_font_bytes(data, size, std::move(alias));
+        if (ok) {
+            if (glyph_cache) glyph_cache->clear();
+            needs_redraw = true;
+        }
+        return ok;
+    }
+
+    void set_text_input_rect(Rect cursor_dip) override {
+        local_ime_rect_ = cursor_dip;
+        if (plat) plat->set_text_input_rect(cursor_dip);
+    }
+
     void apply_focus_change(uint64_t new_id, bool keyboard_visible) {
         if (focused_id_val == new_id) {
             focus_visible_val = keyboard_visible;
@@ -271,10 +286,9 @@ struct UiSurface::Impl final : public Window {
             }
 
             std::vector<const Hitbox*> stack;
-            hitboxes.hits_at(ev.position, stack); // [0] = innermost/topmost .. [N-1] = outermost
+            hitboxes.hits_at(ev.position, stack);
 
             if (!stack.empty()) {
-                // Phase 1: Capture (outermost -> innermost)
                 ev.phase = EventPhase::Capture;
                 for (int i = static_cast<int>(stack.size()) - 1; i >= 0; --i) {
                     const Hitbox* hb = stack[static_cast<size_t>(i)];
@@ -284,7 +298,6 @@ struct UiSurface::Impl final : public Window {
                     }
                 }
 
-                // Determine focus & press target from innermost hit outward
                 uint64_t next_focus = 0;
                 for (const Hitbox* hb : stack) {
                     if (ev.button == MouseButton::Left && pressed_id == 0 &&
@@ -296,7 +309,6 @@ struct UiSurface::Impl final : public Window {
                     }
                 }
 
-                // Phase 2: Bubble (innermost -> outermost)
                 if (!ev.handled) {
                     ev.phase = EventPhase::Bubble;
                     for (const Hitbox* hb : stack) {
@@ -575,7 +587,7 @@ struct UiSurface::Impl final : public Window {
             }
             if (focused_id_val != 0) {
                 std::vector<const Hitbox*> chain;
-                hitboxes.ancestor_chain(focused_id_val, chain); // [0] = root .. [N-1] = focused target
+                hitboxes.ancestor_chain(focused_id_val, chain);
 
                 ev.phase = EventPhase::Capture;
                 for (size_t i = 0; i < chain.size(); ++i) {
@@ -637,6 +649,19 @@ struct UiSurface::Impl final : public Window {
                 }
             }
         };
+        cbs.on_ime_composition = [this](ImeCompositionEvent& ev) {
+            if (focused_id_val != 0) {
+                if (const Hitbox* hb = hitboxes.find_by_id(focused_id_val)) {
+                    if (hb->on_ime_composition) {
+                        hb->on_ime_composition(ev, *this);
+                        if (ev.handled) {
+                            needs_redraw = true;
+                            if (plat->is_embedded()) plat->invalidate();
+                        }
+                    }
+                }
+            }
+        };
         return cbs;
     }
 
@@ -644,6 +669,7 @@ struct UiSurface::Impl final : public Window {
         Size vp = viewport_size();
         frame_arena_.reset();
         state_store_.begin_frame();
+        if (glyph_cache) glyph_cache->begin_frame();
 
         {
             ElementPtr root = render_fn(*this);

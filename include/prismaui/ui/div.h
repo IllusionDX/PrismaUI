@@ -86,6 +86,7 @@ public:
     PUI_DIV_METHOD(on_click, (ClickHandler h), { on_click_ = std::move(h); })
     PUI_DIV_METHOD(on_key, (KeyHandler h), { on_key_ = std::move(h); })
     PUI_DIV_METHOD(on_text_input, (TextInputHandler h), { on_text_input_ = std::move(h); })
+    PUI_DIV_METHOD(on_ime_composition, (ImeCompositionHandler h), { on_ime_composition_ = std::move(h); })
     PUI_DIV_METHOD(on_focus, (FocusHandler h), { on_focus_ = std::move(h); })
     PUI_DIV_METHOD(on_blur, (FocusHandler h), { on_blur_ = std::move(h); })
     PUI_DIV_METHOD(on_dismiss, (std::function<void()> h), { on_dismiss_ = std::move(h); })
@@ -227,9 +228,14 @@ public:
     PUI_DIV_METHOD(hover_border, (Color c), { hover_style_.border_color(c); })
     PUI_DIV_METHOD(hover, (const std::function<void(StyleRef&)>& fn), { if (fn) fn(hover_style_); })
 
+    PUI_DIV_METHOD(font_family, (std::string fam), { text_family_ = std::move(fam); })
     PUI_DIV_METHOD(text_color, (Color c), { text_color_ = c; has_text_color_ = true; })
     PUI_DIV_METHOD(text_size, (float px_val), { text_size_ = px_val; })
-    PUI_DIV_METHOD(font_bold, (bool b = true), { text_bold_ = b; })
+    PUI_DIV_METHOD(font_bold, (bool b = true), { text_bold_ = b; text_weight_ = b ? 700u : 400u; })
+    PUI_DIV_METHOD(font_weight, (uint16_t w), { text_weight_ = w; text_bold_ = (w >= 600u); })
+    PUI_DIV_METHOD(font_italic, (bool it = true), { text_italic_ = it; })
+    PUI_DIV_METHOD(letter_spacing, (float dip), { text_letter_spacing_ = dip; })
+    PUI_DIV_METHOD(tabular_nums, (bool enabled = true), { text_tabular_nums_ = enabled; })
 
     // ---- Borders & independent corner radii ----
     PUI_DIV_METHOD(border, (float width, Color c), { border_width_ = width; border_color_ = c; })
@@ -334,7 +340,13 @@ public:
     }
 
     Div& child(std::string_view label) & {
-        auto t = text(std::string(label)).size(text_size_).bold(text_bold_);
+        auto t = text(std::string(label))
+                     .size(text_size_)
+                     .weight(text_weight_)
+                     .italic(text_italic_)
+                     .letter_spacing(text_letter_spacing_)
+                     .tabular_nums(text_tabular_nums_);
+        if (!text_family_.empty()) t.family(text_family_);
         if (has_text_color_) t.color(text_color_);
         children_.push_back(std::move(t).into_any());
         return *this;
@@ -346,7 +358,13 @@ public:
     }
 
     Div& child_in(FrameArena& arena, std::string_view label) & {
-        auto t = text(std::string(label)).size(text_size_).bold(text_bold_);
+        auto t = text(std::string(label))
+                     .size(text_size_)
+                     .weight(text_weight_)
+                     .italic(text_italic_)
+                     .letter_spacing(text_letter_spacing_)
+                     .tabular_nums(text_tabular_nums_);
+        if (!text_family_.empty()) t.family(text_family_);
         if (has_text_color_) t.color(text_color_);
         children_.push_back(make_arena_element<TextElement>(arena, std::move(t)));
         return *this;
@@ -388,10 +406,15 @@ private:
     bool is_hovered_ = false;
     bool is_focused_ = false;
 
+    std::string text_family_;
     Color text_color_ = rgb(0xEDEDEF);
     bool has_text_color_ = false;
     float text_size_ = 13.0f;
     bool text_bold_ = false;
+    uint16_t text_weight_ = 400;
+    bool text_italic_ = false;
+    float text_letter_spacing_ = 0.0f;
+    bool text_tabular_nums_ = false;
 
     Color border_color_ = Color::transparent();
     float border_width_ = 0.0f;
@@ -415,6 +438,7 @@ private:
     KeyHandler on_key_capture_;
     KeyHandler on_key_;
     TextInputHandler on_text_input_;
+    ImeCompositionHandler on_ime_composition_;
     FocusHandler on_focus_;
     FocusHandler on_blur_;
     std::function<void()> on_dismiss_;

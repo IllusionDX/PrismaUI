@@ -16,6 +16,7 @@
 #include "prismaui/platform/platform_window.h"
 #include "prismaui/text/font_rasterizer.h"
 #include "prismaui/text/glyph_cache.h"
+#include "prismaui/text/text_shaper.h"
 #include "prismaui/ui/app.h"
 #include "prismaui/ui/canvas.h"
 #include "prismaui/ui/div.h"

@@ -2,11 +2,13 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
 #include <thread>
 #include <vector>
 
 #include "prismaui/prismaui.h"
 #include "../src/gfx/software_backend.h"
+#include "../src/platform/platform_factory.h"
 #ifdef _WIN32
 #include "../src/gfx/d3d11_backend.h"
 #include "../src/gfx/gl3_backend.h"
@@ -1666,6 +1668,245 @@ void test_wave3_flexbox_wrap_virtual_list_portals_and_dnd() {
     }
 }
 
+
+class ColorGlyphMockRasterizer final : public FontRasterizer {
+public:
+    bool supports_subpixel_positioning() const override { return true; }
+    FontMetrics measure_font(const FontKey& font, float) override {
+        return {font.size_px * 0.8f, font.size_px * 0.2f, font.size_px * 1.25f};
+    }
+
+    RasterizedGlyph rasterize_glyph(const FontKey& font, uint32_t codepoint, float dpi_scale) override {
+        return rasterize_glyph_by_id(font, codepoint, dpi_scale, 0, codepoint);
+    }
+
+    RasterizedGlyph rasterize_glyph_by_id(const FontKey& font, uint32_t glyph_id, float dpi_scale,
+                                          uint8_t subpixel_phase, uint32_t /*fallback_cp*/) override {
+        last_subpixel_phase = subpixel_phase;
+        RasterizedGlyph g{};
+        int w = std::max(4, static_cast<int>(std::lround(font.size_px * 0.5f * dpi_scale)));
+        int h = std::max(6, static_cast<int>(std::lround(font.size_px * 0.8f * dpi_scale)));
+        g.metrics.width_px = w;
+        g.metrics.height_px = h;
+        g.metrics.bearing_x_px = 0.0f;
+        g.metrics.bearing_y_px = static_cast<float>(h);
+        // Make '1' narrower than '8' when proportional so tabular_nums equalization is verifiable!
+        g.metrics.advance_x = (glyph_id == '1') ? (font.size_px * 0.35f) : (font.size_px * 0.60f);
+
+        if (glyph_id == 0x1F525u) { // Color emoji glyph (solid bright orange-red #FF6600)
+            g.is_color = true;
+            g.rgba8.resize(static_cast<size_t>(w) * static_cast<size_t>(h) * 4);
+            for (size_t i = 0; i < static_cast<size_t>(w) * static_cast<size_t>(h); ++i) {
+                g.rgba8[i * 4 + 0] = 0xFFu;
+                g.rgba8[i * 4 + 1] = 0x66u;
+                g.rgba8[i * 4 + 2] = 0x00u;
+                g.rgba8[i * 4 + 3] = 0xFFu;
+            }
+        } else {
+            g.alpha8.assign(static_cast<size_t>(w) * static_cast<size_t>(h), 255u);
+        }
+        return g;
+    }
+
+    uint8_t last_subpixel_phase = 0;
+};
+
+void test_wave4_shaping_memory_fonts_lru_subpixel_color_and_ime() {
+    SoftwareBackend backend;
+    backend.resize(240, 160);
+    HeadlessWindow win(backend);
+
+    // 1) Combining-mark cluster shaping, tabular_nums equalization, letter_spacing,
+    //    2D multiline rects_for_range + hit_test_point + cursor_pos_for_byte
+    {
+        ColorGlyphMockRasterizer mock;
+        GlyphCache cache(mock, backend.gpu(), 256, 4);
+
+        FontKey prop_fk{"TestSans", 16.0f, false};
+        FontKey tab_fk = prop_fk;
+        tab_fk.tabular_nums = true;
+        Size w_111_prop = cache.measure_text("111", prop_fk, 1.0f);
+        Size w_888_prop = cache.measure_text("888", prop_fk, 1.0f);
+        CHECK(w_111_prop.width + 2.0f < w_888_prop.width);
+
+        Size w_111_tab = cache.measure_text("111", tab_fk, 1.0f);
+        Size w_888_tab = cache.measure_text("888", tab_fk, 1.0f);
+        CHECK_NEAR(w_111_tab.width, w_888_tab.width, 0.01f);
+
+        // Combining mark "e\xCC\x81" ('e' + U+0301 acute accent = 3 UTF-8 bytes, 1 grapheme cluster!)
+        TextLayout comb_tl = cache.layout_text("e\xCC\x81x", prop_fk, 1.0f);
+        CHECK(comb_tl.clusters.size() == 2);
+        CHECK(comb_tl.clusters[0].byte_start == 0 && comb_tl.clusters[0].byte_end == 3);
+        CHECK(comb_tl.clusters[1].byte_start == 3 && comb_tl.clusters[1].byte_end == 4);
+
+        // Multiline selection rects_for_range & 2D hit_test_point
+        std::string para = "Alpha Beta\nGamma Delta";
+        TextLayout wrap_tl = cache.layout_text_wrapped(para, prop_fk, 1.0f, 300.0f);
+        CHECK(wrap_tl.line_count == 2);
+        std::vector<Rect> sel_rects = wrap_tl.rects_for_range(6, 16); // "Beta\nGamma" -> 2 line highlight rects!
+        CHECK(sel_rects.size() == 2);
+        CHECK(sel_rects[0].y < sel_rects[1].y);
+
+        Vec2 caret_l2 = wrap_tl.cursor_pos_for_byte(11); // Start of "Gamma" on line 1
+        CHECK_NEAR(caret_l2.x, 0.0f, 0.01f);
+        CHECK_NEAR(caret_l2.y, wrap_tl.line_height, 0.01f);
+        CHECK(wrap_tl.hit_test_point({2.0f, wrap_tl.line_height + 4.0f}) == 11);
+    }
+
+    // 2) 4-phase horizontal subpixel positioning + RGBA8 color glyph untinted rendering + underline/strikethrough
+    {
+        ColorGlyphMockRasterizer mock;
+        GlyphCache cache(mock, backend.gpu(), 256, 4);
+        FontKey fk{"TestSans", 16.0f, false};
+        fk.underline = true;
+        fk.strikethrough = true;
+
+        const CachedGlyph& g_p0 = cache.get_glyph(fk, 'A', 1.0f, 0);
+        const CachedGlyph& g_p2 = cache.get_glyph(fk, 'A', 1.0f, 2);
+        CHECK(g_p0.valid && g_p2.valid);
+        CHECK(std::fabs(g_p0.uv_rect.x - g_p2.uv_rect.x) > 1e-5f ||
+              std::fabs(g_p0.uv_rect.y - g_p2.uv_rect.y) > 1e-5f);
+
+        // Render U+1F525 (🔥) with blue text color -> color glyph MUST preserve its native #FF6600 RGB!
+        auto root = div().w(240).h(160).bg(rgb(0x101010))
+            .child(
+                text("\xF0\x9F\x94\xA5").size(20.0f).underline().strikethrough().color(rgb(0x2288FF))
+            );
+        LayoutTree layout;
+        LayoutContext lcx{layout, &cache, 1.0f};
+        auto rid = root.request_layout(kInvalidLayoutNode, lcx);
+        layout.compute(rid, {240, 160});
+        HitboxRegistry hb;
+        PrepaintContext pcx{layout, hb, {}, 0, 0, false, {0, 0, 240, 160}, {}, &cache, 1.0f};
+        root.prepaint(layout.bounds(rid), win, pcx);
+        Scene sc;
+        sc.clear({0, 0, 240, 160});
+        PaintContext paint_cx{layout, backend.gpu(), 1.0f, {}, 0.016f, nullptr, &cache, {}, &hb};
+        root.paint(layout.bounds(rid), sc, paint_cx);
+        backend.invalidate_all();
+        backend.render(sc, rgb(0x101010), 1.0f);
+
+        // Top of emoji glyph (avoiding strikethrough line at ~68% ascent) is bright orange #FF6600, NOT blue!
+        CHECK(backend.pixel_bgra(3, 4) == 0xFFFF6600u);
+    }
+
+    // 3) Bounded Multi-Page LRU eviction (max_pages = 2 evicts older frame's page cleanly without exceeding cap!)
+    {
+        ColorGlyphMockRasterizer mock;
+        GlyphCache lru_cache(mock, backend.gpu(), 128, /*max_pages=*/2);
+        FontKey big_fk{"TestSans", 44.0f, false};
+
+        // Frame 1: allocate 14 glyphs (~15 fit per 128x128 page at 22x35 px) -> fills Page 0
+        lru_cache.begin_frame();
+        for (uint32_t cp = 0x41u; cp < 0x41u + 14u; ++cp) {
+            (void)lru_cache.get_glyph(big_fk, cp, 1.0f);
+        }
+        CHECK(lru_cache.page_count() == 1);
+
+        // Frame 2: allocate 14 more glyphs -> spills to Page 1 (page_count == 2), leaving Page 0 older!
+        lru_cache.begin_frame();
+        for (uint32_t cp = 0x100u; cp < 0x100u + 14u; ++cp) {
+            (void)lru_cache.get_glyph(big_fk, cp, 1.0f);
+        }
+        CHECK(lru_cache.page_count() == 2);
+
+        // Frame 3: allocate 14 fresh glyphs -> Page 0 (oldest LRU) is evicted & recycled, page_count stays == 2!
+        lru_cache.begin_frame();
+        for (uint32_t cp = 0x200u; cp < 0x200u + 14u; ++cp) {
+            (void)lru_cache.get_glyph(big_fk, cp, 1.0f);
+        }
+        CHECK(lru_cache.eviction_count() >= 1);
+        CHECK(lru_cache.page_count() == 2);
+    }
+
+    // 4) Real platform FontRasterizer: in-memory .ttf loading (`register_font_bytes`) + native HarfBuzz/DWrite shaping
+    if (auto native_rast = create_platform_font_rasterizer(); native_rast && native_rast->supports_subpixel_positioning()) {
+        static const char* kCandidateTtfs[] = {
+            "/usr/share/fonts/truetype/remy-style-packs/Calistoga-Regular.ttf",
+            "/usr/share/fonts/truetype/remy-style-packs/Anton-Regular.ttf",
+            "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf"
+        };
+        std::vector<uint8_t> ttf_bytes;
+        for (const char* p : kCandidateTtfs) {
+            std::ifstream ifs(p, std::ios::binary | std::ios::ate);
+            if (ifs) {
+                auto sz = ifs.tellg();
+                if (sz > 64) {
+                    ttf_bytes.resize(static_cast<size_t>(sz));
+                    ifs.seekg(0);
+                    ifs.read(reinterpret_cast<char*>(ttf_bytes.data()), sz);
+                    break;
+                }
+            }
+        }
+        if (!ttf_bytes.empty()) {
+            CHECK(native_rast->register_font_bytes(ttf_bytes.data(), ttf_bytes.size(), "EmbeddedStudioFont"));
+            FontKey mem_fk{"EmbeddedStudioFont", 18.0f, false};
+            ShapedRun run = shape_text(*native_rast, "PrismaUI AV fi 123", mem_fk, 1.0f);
+            CHECK(!run.glyphs.empty());
+            CHECK(run.width_dip > 20.0f);
+            CHECK(run.glyphs[0].is_glyph_index); // Native HarfBuzz / DirectWrite / CoreText shaped glyph IDs!
+
+            GlyphCache nat_cache(*native_rast, backend.gpu(), 256, 4);
+            TextLayout nat_tl = nat_cache.layout_text("PrismaUI", mem_fk, 1.25f);
+            CHECK(!nat_tl.glyphs.empty());
+            CHECK(nat_tl.size.width > 15.0f);
+        }
+    }
+
+    // 5) IME composition contract (`on_ime_composition` + `set_text_input_rect`)
+    {
+        FocusHandle editor_fh = win.create_focus_handle();
+        editor_fh.focus(win);
+        win.set_text_input_rect({44.0f, 82.0f, 2.0f, 18.0f});
+        CHECK_NEAR(win.text_input_rect().x, 44.0f, 0.01f);
+        CHECK_NEAR(win.text_input_rect().h, 18.0f, 0.01f);
+
+        std::string active_preedit;
+        std::string final_commit;
+        size_t preedit_caret = 0;
+
+        auto root = div().w(240).h(160)
+            .child(
+                div().track_focus(editor_fh).w(200).h(32)
+                    .on_ime_composition([&](ImeCompositionEvent& ev, Window&) {
+                        if (ev.committed) {
+                            final_commit += ev.committed_text;
+                            active_preedit.clear();
+                        } else {
+                            active_preedit = ev.preedit_text;
+                            preedit_caret = ev.selection_end;
+                        }
+                        ev.stop_propagation();
+                    })
+            );
+
+        LayoutTree layout;
+        LayoutContext lcx{layout};
+        auto rid = root.request_layout(kInvalidLayoutNode, lcx);
+        layout.compute(rid, {240, 160});
+        HitboxRegistry hb;
+        PrepaintContext pcx{layout, hb, {}, 0, win.focused_id(), true, {0, 0, 240, 160}};
+        root.prepaint(layout.bounds(rid), win, pcx);
+
+        const Hitbox* focused_hb = hb.find_by_id(editor_fh.id);
+        CHECK(focused_hb != nullptr && static_cast<bool>(focused_hb->on_ime_composition));
+
+        ImeCompositionEvent pre_ev{};
+        pre_ev.preedit_text = "\xE3\x81\xAB\xE3\x81\xBB\xE3\x82\x93"; // "にほん"
+        pre_ev.selection_start = 6;
+        pre_ev.selection_end = 6;
+        focused_hb->on_ime_composition(pre_ev, win);
+        CHECK(pre_ev.handled && active_preedit == "\xE3\x81\xAB\xE3\x81\xBB\xE3\x82\x93" && preedit_caret == 6);
+
+        ImeCompositionEvent com_ev{};
+        com_ev.committed_text = "\xE6\x97\xA5\xE6\x9C\xAC"; // "日本"
+        com_ev.committed = true;
+        focused_hb->on_ime_composition(com_ev, win);
+        CHECK(com_ev.handled && active_preedit.empty() && final_commit == "\xE6\x97\xA5\xE6\x9C\xAC");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1695,9 +1936,10 @@ int main() {
     test_wave1_nested_clips_z_hover_auto_id_and_texture_subrect();
     test_wave2_arena_destructors_state_entities_focus_and_capture_bubble();
     test_wave3_flexbox_wrap_virtual_list_portals_and_dnd();
+    test_wave4_shaping_memory_fonts_lru_subpixel_color_and_ime();
 
     if (g_failed == 0) {
-        std::printf("PrismaUI tests: ALL PASSED (24/24)\n");
+        std::printf("PrismaUI tests: ALL PASSED (25/25)\n");
         return 0;
     }
     std::fprintf(stderr, "PrismaUI tests: %d FAILED\n", g_failed);
