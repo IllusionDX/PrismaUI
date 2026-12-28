@@ -4,6 +4,7 @@
 
 #include <commdlg.h>
 #include <dwmapi.h>
+#include <imm.h>
 #include <shellapi.h>
 #include <windowsx.h>
 #include <algorithm>
@@ -247,6 +248,34 @@ Win32Window::~Win32Window() {
         DestroyWindow(hwnd_);
         hwnd_ = nullptr;
     }
+}
+
+void Win32Window::set_text_input_rect(Rect cursor_dip) {
+    ime_cursor_rect_ = cursor_dip;
+    apply_ime_rect();
+}
+
+void Win32Window::apply_ime_rect() {
+    if (!hwnd_) return;
+    HIMC himc = ImmGetContext(hwnd_);
+    if (!himc) return;
+    const LONG px_x = static_cast<LONG>(std::lround(ime_cursor_rect_.x * dpi_scale_));
+    const LONG px_y = static_cast<LONG>(std::lround(ime_cursor_rect_.y * dpi_scale_));
+    const LONG px_h = std::max<LONG>(1, static_cast<LONG>(std::lround(ime_cursor_rect_.h * dpi_scale_)));
+
+    COMPOSITIONFORM cf{};
+    cf.dwStyle = CFS_POINT;
+    cf.ptCurrentPos = {px_x, px_y};
+    ImmSetCompositionWindow(himc, &cf);
+
+    CANDIDATEFORM cand{};
+    cand.dwIndex = 0;
+    cand.dwStyle = CFS_EXCLUDE;
+    cand.ptCurrentPos = {px_x, px_y + px_h};
+    cand.rcArea = {px_x, px_y, px_x + 2, px_y + px_h};
+    ImmSetCandidateWindow(himc, &cand);
+
+    ImmReleaseContext(hwnd_, himc);
 }
 
 void Win32Window::set_wintab_enabled(bool enabled) {
@@ -827,6 +856,64 @@ LRESULT Win32Window::handle_msg(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 return DefWindowProcW(hwnd, msg, wParam, lParam);
             }
             return 0;
+        }
+
+        case WM_IME_STARTCOMPOSITION: {
+            apply_ime_rect();
+            return DefWindowProcW(hwnd, msg, wParam, lParam);
+        }
+
+        case WM_IME_COMPOSITION: {
+            apply_ime_rect();
+            HIMC himc = ImmGetContext(hwnd);
+            if (!himc) break;
+
+            bool consumed_result = false;
+            if ((lParam & GCS_RESULTSTR) != 0 && cbs_.on_ime_composition) {
+                LONG bytes = ImmGetCompositionStringW(himc, GCS_RESULTSTR, nullptr, 0);
+                if (bytes > 0) {
+                    std::wstring ws(static_cast<size_t>(bytes / sizeof(wchar_t)), L'\0');
+                    ImmGetCompositionStringW(himc, GCS_RESULTSTR, ws.data(), static_cast<DWORD>(bytes));
+                    ImeCompositionEvent ev{};
+                    ev.committed_text = wide_to_utf8(ws.data(), static_cast<int>(ws.size()));
+                    ev.committed = true;
+                    cbs_.on_ime_composition(ev);
+                    if (ev.handled) consumed_result = true;
+                }
+            }
+            if ((lParam & GCS_COMPSTR) != 0 && cbs_.on_ime_composition) {
+                LONG bytes = ImmGetCompositionStringW(himc, GCS_COMPSTR, nullptr, 0);
+                std::wstring ws;
+                if (bytes > 0) {
+                    ws.resize(static_cast<size_t>(bytes / sizeof(wchar_t)), L'\0');
+                    ImmGetCompositionStringW(himc, GCS_COMPSTR, ws.data(), static_cast<DWORD>(bytes));
+                }
+                LONG cursor_wchars = ImmGetCompositionStringW(himc, GCS_CURSORPOS, nullptr, 0);
+                if (cursor_wchars < 0) cursor_wchars = 0;
+                if (static_cast<size_t>(cursor_wchars) > ws.size()) cursor_wchars = static_cast<LONG>(ws.size());
+                std::string preedit = wide_to_utf8(ws.data(), static_cast<int>(ws.size()));
+                std::string prefix = wide_to_utf8(ws.data(), static_cast<int>(cursor_wchars));
+
+                ImeCompositionEvent ev{};
+                ev.preedit_text = std::move(preedit);
+                ev.selection_start = prefix.size();
+                ev.selection_end = prefix.size();
+                ev.committed = false;
+                cbs_.on_ime_composition(ev);
+            }
+            ImmReleaseContext(hwnd, himc);
+            if (consumed_result) {
+                return 0; // Prevent duplicate WM_IME_CHAR / WM_CHAR when on_ime_composition handled commit
+            }
+            return DefWindowProcW(hwnd, msg, wParam, lParam);
+        }
+
+        case WM_IME_ENDCOMPOSITION: {
+            if (cbs_.on_ime_composition) {
+                ImeCompositionEvent ev{};
+                cbs_.on_ime_composition(ev);
+            }
+            return DefWindowProcW(hwnd, msg, wParam, lParam);
         }
 
         case WM_CHAR: {

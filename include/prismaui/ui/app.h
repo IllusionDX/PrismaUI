@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -72,6 +73,15 @@ public:
     FocusHandle create_focus_handle() {
         return FocusHandle{0x4000000000000000ull | (next_focus_handle_id_++)};
     }
+
+    /// Registers an in-memory `.ttf` / `.otf` font buffer scoped to this window's FontRasterizer.
+    virtual bool register_font_bytes(const uint8_t* /*data*/, size_t /*size*/, std::string /*alias*/ = {}) {
+        return false;
+    }
+
+    /// Updates the focused text input caret/selection rectangle (in DIPs) for OS IME candidate window placement.
+    virtual void set_text_input_rect(Rect cursor_dip) { local_ime_rect_ = cursor_dip; }
+    virtual Rect text_input_rect() const { return local_ime_rect_; }
 
     virtual FrameArena& frame_arena() { return frame_arena_; }
     virtual StateStore& state_store() { return state_store_; }
@@ -177,6 +187,7 @@ protected:
     DragController drag_controller_{};
     uint64_t next_focus_handle_id_ = 1;
     uint64_t local_focused_id_ = 0;
+    Rect local_ime_rect_{};
 };
 
 inline bool FocusHandle::is_focused(const Window& window) const {

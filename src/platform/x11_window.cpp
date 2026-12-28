@@ -168,6 +168,8 @@ X11Window::~X11Window() {
     if (display_) {
         if (active_xcursor_) XFreeCursor(display_, active_xcursor_);
         if (hidden_xcursor_) XFreeCursor(display_, hidden_xcursor_);
+        if (xic_) { XDestroyIC(xic_); xic_ = nullptr; }
+        if (xim_) { XCloseIM(xim_); xim_ = nullptr; }
         if (window_) XDestroyWindow(display_, window_);
         XCloseDisplay(display_);
         display_ = nullptr;
@@ -275,6 +277,12 @@ bool X11Window::init_common(int dip_w, int dip_h, ::Window parent, bool embedded
                     reinterpret_cast<const unsigned char*>(&xdnd_ver), 1);
 
     init_xinput2();
+    XSetLocaleModifiers("");
+    xim_ = XOpenIM(display_, nullptr, nullptr, nullptr);
+    if (xim_) {
+        xic_ = XCreateIC(xim_, XNInputStyle, XIMPreeditNothing | XIMStatusNothing,
+                         XNClientWindow, window_, XNFocusWindow, window_, nullptr);
+    }
 
     open_ = true;
     return true;
@@ -352,6 +360,19 @@ void X11Window::set_capture(bool capture) {
         XUngrabPointer(display_, CurrentTime);
     }
     XFlush(display_);
+}
+
+void X11Window::set_text_input_rect(Rect cursor_dip) {
+    ime_cursor_rect_ = cursor_dip;
+    if (!display_ || !xic_) return;
+    XPoint spot{};
+    spot.x = static_cast<short>(std::clamp<long>(std::lround(cursor_dip.x * dpi_scale_), -32767, 32767));
+    spot.y = static_cast<short>(std::clamp<long>(std::lround((cursor_dip.y + cursor_dip.h) * dpi_scale_), -32767, 32767));
+    XVaNestedList attr = XVaCreateNestedList(0, XNSpotLocation, &spot, nullptr);
+    if (attr) {
+        XSetICValues(xic_, XNPreeditAttributes, attr, nullptr);
+        XFree(attr);
+    }
 }
 
 void X11Window::invalidate() {
@@ -823,18 +844,40 @@ void X11Window::handle_event(XEvent& ev) {
             if (cbs_.on_mouse_move) cbs_.on_mouse_move(mme);
             break;
         }
+        case FocusIn:
+            if (xic_) XSetICFocus(xic_);
+            break;
+        case FocusOut:
+            if (xic_) XUnsetICFocus(xic_);
+            break;
         case KeyPress:
         case KeyRelease: {
-            char buf[32]{};
+            if (xic_ && XFilterEvent(&ev, window_)) break;
+            char buf[64]{};
             KeySym ks = NoSymbol;
-            int n = XLookupString(&ev.xkey, buf, sizeof(buf) - 1, &ks, nullptr);
+            int n = 0;
+            if (ev.type == KeyPress && xic_) {
+                int lookup_status = 0;
+                n = Xutf8LookupString(xic_, &ev.xkey, buf, static_cast<int>(sizeof(buf) - 1), &ks, &lookup_status);
+            } else {
+                n = XLookupString(&ev.xkey, buf, static_cast<int>(sizeof(buf) - 1), &ks, nullptr);
+            }
             KeyEvent ke{};
             ke.key_code = keysym_to_key_code(ks);
             ke.pressed = (ev.type == KeyPress);
             ke.mods = x11_mods(ev.xkey.state);
             if (ke.key_code != 0 && cbs_.on_key) cbs_.on_key(ke);
-            if (ev.type == KeyPress && !ke.mods.ctrl && !ke.mods.alt && !ke.mods.super && n > 0 && cbs_.on_text_input) {
-                emit_utf8_text_events(buf, n, cbs_.on_text_input);
+            if (ev.type == KeyPress && !ke.mods.ctrl && !ke.mods.alt && !ke.mods.super && n > 0) {
+                if (cbs_.on_ime_composition && n > 1) {
+                    ImeCompositionEvent ice{};
+                    ice.committed_text.assign(buf, static_cast<size_t>(n));
+                    ice.committed = true;
+                    cbs_.on_ime_composition(ice);
+                    if (ice.handled) break;
+                }
+                if (cbs_.on_text_input) {
+                    emit_utf8_text_events(buf, n, cbs_.on_text_input);
+                }
             }
             break;
         }

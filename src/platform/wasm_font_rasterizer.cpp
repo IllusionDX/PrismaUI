@@ -16,7 +16,8 @@ std::string build_css_font(const FontKey& font, float dpi_scale) {
     std::string fam = font.family.empty()
                           ? "system-ui, -apple-system, 'Segoe UI', sans-serif"
                           : ("'" + font.family + "', system-ui, sans-serif");
-    return std::string(font.bold ? "700 " : "400 ") +
+    std::string prefix = font.italic ? "italic " : "";
+    return prefix + std::to_string(static_cast<int>(font.effective_weight())) + " " +
            std::to_string(static_cast<int>(px)) + "px " + fam;
 }
 
@@ -113,7 +114,7 @@ RasterizedGlyph WasmFontRasterizer::rasterize_glyph(const FontKey& font, uint32_
             var gh = maxY - minY + 1;
             HEAPF32[$4 >> 2] = gw;
             HEAPF32[($4 + 4) >> 2] = gh;
-            HEAPF32[($4 + 8) >> 2] = minX - ox;
+            HEAPF32[$4 + 8) >> 2] = minX - ox;
             HEAPF32[($4 + 12) >> 2] = oy - minY;
             for (var yy = 0; yy < gh; ++yy) {
                 for (var xx = 0; xx < gw; ++xx) {

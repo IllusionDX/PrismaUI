@@ -19,7 +19,7 @@
 namespace pui {
 
 /// Linux X11 implementation of `PlatformWindow` (standalone top-level + embedded VST3 child Window).
-/// Zero singletons / zero global state: owns its X11 Display connection and wakeup pipe per instance.
+/// Zero singletons / zero global state: owns its X11 Display connection, XIM/XIC context, and wakeup pipe per instance.
 class X11Window final : public PlatformWindow {
 public:
     X11Window() = default;
@@ -34,6 +34,7 @@ public:
     void close() override;
     void set_cursor(CursorKind kind) override;
     void set_capture(bool capture) override;
+    void set_text_input_rect(Rect cursor_dip) override;
     void invalidate() override;
     void set_animation_timer(bool active) override;
 
@@ -86,6 +87,9 @@ private:
 
     Display* display_ = nullptr;
     ::Window window_ = 0;
+    XIM xim_ = nullptr;
+    XIC xic_ = nullptr;
+    Rect ime_cursor_rect_{};
     int xi_opcode_ = -1;
     bool xi2_active_ = false;
     std::unordered_map<int, XiDeviceInfo> xi_devices_;

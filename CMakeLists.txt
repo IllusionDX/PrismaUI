@@ -14,6 +14,7 @@ add_library(prismaui STATIC
     src/gfx/msdf_atlas.cpp
     src/gfx/software_backend.cpp
     src/text/glyph_cache.cpp
+    src/text/text_shaper.cpp
     src/ui/div.cpp
     src/ui/canvas.cpp
     src/ui/text.cpp
@@ -88,6 +89,7 @@ elseif (UNIX)
         pkg_check_modules(PUI_WAYLAND_PROTOCOLS QUIET wayland-protocols)
         pkg_check_modules(PUI_FREETYPE QUIET freetype2)
         pkg_check_modules(PUI_FONTCONFIG QUIET fontconfig)
+        pkg_check_modules(PUI_HARFBUZZ QUIET harfbuzz)
         pkg_check_modules(PUI_GL QUIET gl)
         pkg_check_modules(PUI_EGL QUIET egl)
 
@@ -146,6 +148,11 @@ elseif (UNIX)
                 target_compile_definitions(prismaui PRIVATE PRISMAUI_HAS_FONTCONFIG)
                 target_include_directories(prismaui PRIVATE ${PUI_FONTCONFIG_INCLUDE_DIRS})
                 target_link_libraries(prismaui PUBLIC ${PUI_FONTCONFIG_LIBRARIES})
+            endif()
+            if (PUI_HARFBUZZ_FOUND)
+                target_compile_definitions(prismaui PRIVATE PRISMAUI_HAS_HARFBUZZ)
+                target_include_directories(prismaui PRIVATE ${PUI_HARFBUZZ_INCLUDE_DIRS})
+                target_link_libraries(prismaui PUBLIC ${PUI_HARFBUZZ_LIBRARIES})
             endif()
         endif()
 

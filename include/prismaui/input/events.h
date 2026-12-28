@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -188,6 +189,19 @@ struct TextInputEvent {
     void stop_propagation() noexcept { handled = true; }
 };
 
+/// Cross-platform Input Method Editor (IME) / dead-key composition event (`TextInputClient` contract).
+struct ImeCompositionEvent {
+    std::string preedit_text;   // Uncommitted composition string (UTF-8)
+    std::string committed_text; // Final committed UTF-8 string when `committed == true`
+    size_t selection_start = 0; // Caret / clause start byte offset inside `preedit_text`
+    size_t selection_end = 0;   // Caret / clause end byte offset inside `preedit_text`
+    bool committed = false;
+    bool canceled = false;
+    bool handled = false;
+
+    void stop_propagation() noexcept { handled = true; }
+};
+
 using MouseDownHandler = std::function<void(MouseDownEvent&)>;
 using MouseMoveHandler = std::function<void(MouseMoveEvent&)>;
 using MouseUpHandler = std::function<void(MouseUpEvent&)>;
@@ -196,6 +210,7 @@ using PointerHandler = std::function<void(PointerEvent&)>;
 using ClickHandler = std::function<void(ClickEvent&, Window&)>;
 using KeyHandler = std::function<void(KeyEvent&, Window&)>;
 using TextInputHandler = std::function<void(TextInputEvent&, Window&)>;
+using ImeCompositionHandler = std::function<void(ImeCompositionEvent&, Window&)>;
 using FocusHandler = std::function<void(Window&)>;
 
 struct Hitbox {
@@ -223,6 +238,7 @@ struct Hitbox {
     KeyHandler on_key_capture;
     KeyHandler on_key;
     TextInputHandler on_text_input;
+    ImeCompositionHandler on_ime_composition;
     FocusHandler on_focus;
     FocusHandler on_blur;
     std::function<void()> on_dismiss;
