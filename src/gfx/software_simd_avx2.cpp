@@ -2,7 +2,8 @@
 
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
 
-#if defined(__GNUC__) || defined(__clang__)
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC push_options
 #pragma GCC target("avx2")
 #endif
 
@@ -10,6 +11,10 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+
+#if defined(__clang__)
+#pragma clang attribute push(__attribute__((target("avx2"))), apply_to=function)
+#endif
 
 namespace prismaui {
 
@@ -537,6 +542,12 @@ const SoftwareSimdOps* get_software_simd_ops_avx2() noexcept {
 }
 
 } // namespace prismaui
+
+#if defined(__clang__)
+#pragma clang attribute pop
+#elif defined(__GNUC__)
+#pragma GCC pop_options
+#endif
 
 #else
 

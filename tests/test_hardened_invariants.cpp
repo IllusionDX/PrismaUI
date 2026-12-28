@@ -476,34 +476,36 @@ TEST_CASE("SoftwareBackend out-of-bounds primitive clipping and Concurrent Execu
             CHECK((*order_log)[static_cast<size_t>(i)] == i);
         }
 
-        // Concurrent AsyncWindowContext posts racing against Window destruction
+        // Concurrent AsyncWindowContext posts racing against Window destruction across repeated cycles
         BackgroundExecutor pool(4);
         SoftwareBackend backend;
         backend.resize(64, 64);
-        auto win = std::make_unique<HeadlessWindow>(backend);
-        Entity<int> model = win->create_entity<int>(0);
-        WeakEntity<int> weak_model = win->downgrade_entity(model);
-        AsyncWindowContext async_cx = win->async_context();
+        for (int cycle = 0; cycle < 32; ++cycle) {
+            auto win = std::make_unique<HeadlessWindow>(backend);
+            Entity<int> model = win->create_entity<int>(0);
+            WeakEntity<int> weak_model = win->downgrade_entity(model);
+            AsyncWindowContext async_cx = win->async_context();
 
-        std::vector<Task<int>> racers;
-        racers.reserve(48);
-        for (int i = 0; i < 48; ++i) {
-            racers.push_back(pool.spawn([async_cx, weak_model, i](const CancelToken& tok) mutable -> int {
-                if (tok.is_cancelled()) return -1;
-                async_cx.update_entity<int>(weak_model, [i](int& v) { v += i; });
-                return i;
-            }));
-        }
-        // Cancel every odd task while destroying the window midway
-        for (size_t i = 1; i < racers.size(); i += 2) {
-            racers[i].cancel();
-        }
-        win->drain_ui_tasks();
-        win.reset();
-        CHECK(!async_cx.is_alive());
+            std::vector<Task<int>> racers;
+            racers.reserve(48);
+            for (int i = 0; i < 48; ++i) {
+                racers.push_back(pool.spawn([async_cx, weak_model, i](const CancelToken& tok) mutable -> int {
+                    if (tok.is_cancelled()) return -1;
+                    async_cx.update_entity<int>(weak_model, [i](int& v) { v += i; });
+                    return i;
+                }));
+            }
+            // Cancel every odd task while destroying the window midway
+            for (size_t i = 1; i < racers.size(); i += 2) {
+                racers[i].cancel();
+            }
+            win->drain_ui_tasks();
+            win.reset();
+            CHECK(!async_cx.is_alive());
 
-        for (auto& r : racers) {
-            (void)r.wait();
+            for (auto& r : racers) {
+                (void)r.wait();
+            }
         }
     }
 }

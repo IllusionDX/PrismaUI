@@ -379,7 +379,21 @@ public:
     void notify() { request_redraw(); }
     virtual void quit() {}
 
-    virtual void post_to_ui(std::function<void()> /*task*/) {}
+    virtual void post_to_ui(std::function<void()> task) {
+        if (liveness_) {
+            liveness_->enqueue(std::move(task));
+        }
+    }
+
+    size_t drain_ui_tasks() {
+        if (!liveness_) return 0;
+        std::vector<std::function<void()>> batch;
+        if (liveness_->drain(batch) == 0) return 0;
+        for (auto& fn : batch) {
+            if (fn) fn();
+        }
+        return batch.size();
+    }
 
     // Event-loop-integrated timers (zero background threads, 0% CPU idle between ticks).
     virtual TimerId set_timeout(uint32_t /*delay_ms*/, TimerCallback /*cb*/) { return 0; }
@@ -429,6 +443,12 @@ public:
     virtual void log(LogLevel /*level*/, std::string_view /*message*/) const {}
 
 protected:
+    void set_async_wake_callback(std::function<void()> wake_fn) {
+        if (liveness_) {
+            liveness_->set_wake_callback(std::move(wake_fn));
+        }
+    }
+
     void invalidate_async_context() noexcept {
         if (liveness_) {
             liveness_->invalidate();

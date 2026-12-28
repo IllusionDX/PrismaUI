@@ -141,8 +141,11 @@ struct UiSurface::Impl final : public Window {
     TransitionStore transitions;
     ActionRegistry actions;
 
-    std::mutex task_mutex;
-    std::vector<std::function<void()>> pending_tasks;
+    Impl() {
+        set_async_wake_callback([this]() {
+            if (plat) plat->wake_event_loop();
+        });
+    }
 
     Vec2 mouse_pos{-10000.0f, -10000.0f};
     Vec2 last_pointer_pos{};
@@ -371,26 +374,10 @@ struct UiSurface::Impl final : public Window {
     void request_redraw() override { needs_redraw = true; }
     void quit() override { plat->close(); }
 
-    void post_to_ui(std::function<void()> task) override {
-        if (!task) return;
-        {
-            std::lock_guard<std::mutex> lock(task_mutex);
-            pending_tasks.push_back(std::move(task));
-        }
-        if (plat) plat->wake_event_loop();
-    }
-
     void drain_tasks() {
-        std::vector<std::function<void()>> batch;
-        {
-            std::lock_guard<std::mutex> lock(task_mutex);
-            if (pending_tasks.empty()) return;
-            batch.swap(pending_tasks);
+        if (drain_ui_tasks() > 0) {
+            needs_redraw = true;
         }
-        for (auto& fn : batch) {
-            if (fn) fn();
-        }
-        needs_redraw = true;
     }
 
     TimerId set_timeout(uint32_t delay_ms, TimerCallback cb) override {
