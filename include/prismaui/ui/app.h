@@ -13,6 +13,7 @@
 #include <utility>
 #include <vector>
 #include "prismaui/core/arena.h"
+#include "prismaui/core/executor.h"
 #include "prismaui/core/state.h"
 #include "prismaui/core/status.h"
 #include "prismaui/core/types.h"
@@ -48,6 +49,7 @@ struct WindowOptions {
     std::optional<Vec2> initial_position_px{};
     void* owner_native_window = nullptr;
     std::shared_ptr<SharedGpuDevice> shared_device;
+    std::shared_ptr<BackgroundExecutor> background_executor;
     Color clear_color = rgb(0x141414);
     PreferredBackend backend = PreferredBackend::Auto;
     WindowDecorations decorations = WindowDecorations::ServerSide;
@@ -71,10 +73,12 @@ std::vector<AccessibilityNode> build_accessibility_tree(const HitboxRegistry& hi
 
 class Window {
 public:
-    Window() {
+    Window() : liveness_(std::make_shared<detail::WindowLiveness>(this)) {
         view_registry_.attach_window(this, [this]() { request_redraw(); });
     }
-    virtual ~Window() = default;
+    virtual ~Window() {
+        invalidate_async_context();
+    }
 
     virtual Size viewport_size() const = 0;
     virtual float dpi_scale() const = 0;
@@ -250,21 +254,29 @@ public:
     }
 
     // Binds a `ViewHandle<V>` to an `Entity<E>` so entity updates invalidate only that subtree (or paint slice).
+    // The RAII `Subscription` is owned by the view and automatically unsubscribes when the view is destroyed.
     template <RetainedViewLike V, typename E>
-    SubscriptionId bind_view_to_entity(ViewHandle<V> view_handle, Entity<E> entity_handle, bool paint_only = false) {
-        return observe<E>(entity_handle, [vh = view_handle, paint_only](const E&, Window& win) {
+    void bind_view_to_entity(ViewHandle<V> view_handle, Entity<E> entity_handle, bool paint_only = false) {
+        if (!view_handle.valid()) return;
+        Subscription sub = observe<E>(entity_handle, [vh = view_handle, paint_only](const E&, Window& win) {
             if (paint_only) {
                 win.invalidate_view_paint(vh);
             } else {
                 win.invalidate_view(vh);
             }
         });
+        view_registry().attach_subscription(view_handle.id, std::move(sub));
     }
 
-    // Reactive Entity model (`Entity<T>`, `observe`, `notify_entity`).
+    // Reactive Entity model (`Entity<T>`, `WeakEntity<T>`, RAII `Subscription`, typed `EventEmitter`).
     template <typename T, typename... Args>
     Entity<T> create_entity(Args&&... args) {
         return entity_store().create<T>(std::forward<Args>(args)...);
+    }
+
+    template <typename T>
+    WeakEntity<T> downgrade_entity(Entity<T> handle) const {
+        return entity_store().downgrade<T>(handle);
     }
 
     template <typename T>
@@ -287,9 +299,23 @@ public:
     }
 
     template <typename T>
-    SubscriptionId observe(Entity<T> handle,
-                           std::type_identity_t<std::function<void(const T&, Window&)>> callback) {
+    [[nodiscard]] Subscription observe(Entity<T> handle,
+                                       std::type_identity_t<std::function<void(const T&, Window&)>> callback) {
         return entity_store().observe<T>(handle, std::move(callback));
+    }
+
+    template <typename T, typename E>
+    bool emit_event(Entity<T> handle, const E& event) {
+        bool ok = entity_store().emit<T, E>(handle, *this, event);
+        if (ok) request_redraw();
+        return ok;
+    }
+
+    template <typename T, typename E>
+    [[nodiscard]] Subscription subscribe_event(
+        Entity<T> handle,
+        std::type_identity_t<std::function<void(const T&, const E&, Window&)>> callback) {
+        return entity_store().subscribe<T, E>(handle, std::move(callback));
     }
 
     bool unobserve(SubscriptionId sub_id) {
@@ -299,6 +325,51 @@ public:
     template <typename T>
     bool destroy_entity(Entity<T> handle) {
         return entity_store().destroy<T>(handle);
+    }
+
+    // Integrated async executors (`BackgroundExecutor`, `DedicatedExecutor`, `ForegroundExecutor`, `AsyncWindowContext`).
+    AsyncWindowContext async_context() const noexcept {
+        return AsyncWindowContext(liveness_);
+    }
+
+    ForegroundExecutor foreground_executor() const noexcept {
+        return ForegroundExecutor(liveness_);
+    }
+
+    BackgroundExecutor& background_executor() {
+        if (!background_executor_) {
+            background_executor_ = std::make_shared<BackgroundExecutor>();
+        }
+        return *background_executor_;
+    }
+
+    std::shared_ptr<BackgroundExecutor> shared_background_executor() {
+        if (!background_executor_) {
+            background_executor_ = std::make_shared<BackgroundExecutor>();
+        }
+        return background_executor_;
+    }
+
+    void set_background_executor(std::shared_ptr<BackgroundExecutor> executor) {
+        background_executor_ = std::move(executor);
+    }
+
+    template <typename Fn>
+    auto spawn_background(Fn&& fn, TaskPriority priority = TaskPriority::Normal) {
+        return background_executor().spawn(std::forward<Fn>(fn), priority);
+    }
+
+    template <typename Fn>
+    auto spawn_foreground(Fn&& fn) {
+        return foreground_executor().spawn(std::forward<Fn>(fn));
+    }
+
+    Task<void> spawn_after_ui(uint32_t delay_ms, std::function<void(Window&)> fn) {
+        return foreground_executor().spawn_after(delay_ms, std::move(fn));
+    }
+
+    std::unique_ptr<DedicatedExecutor> create_dedicated_executor() const {
+        return std::make_unique<DedicatedExecutor>();
     }
 
     virtual void request_redraw() = 0;
@@ -355,6 +426,14 @@ public:
     virtual void log(LogLevel /*level*/, std::string_view /*message*/) const {}
 
 protected:
+    void invalidate_async_context() noexcept {
+        if (liveness_) {
+            liveness_->invalidate();
+        }
+    }
+
+    std::shared_ptr<detail::WindowLiveness> liveness_;
+    std::shared_ptr<BackgroundExecutor> background_executor_;
     FrameArena frame_arena_{64 * 1024};
     StateStore state_store_{};
     EntityStore entity_store_{};
@@ -378,6 +457,41 @@ inline bool FocusHandle::is_focused(const Window& window) const {
 
 inline void FocusHandle::focus(Window& window) const {
     if (valid()) window.set_focus(id);
+}
+
+template <typename T, typename MutFn>
+inline bool AsyncWindowContext::update_entity(WeakEntity<T> weak, MutFn&& fn) const {
+    if (weak.expired()) return false;
+    auto fn_ptr = std::make_shared<std::decay_t<MutFn>>(std::forward<MutFn>(fn));
+    return update([weak = std::move(weak), fn_ptr = std::move(fn_ptr)](Window& w) {
+        if (auto ent = weak.upgrade()) {
+            w.update_entity(*ent, *fn_ptr);
+        }
+    });
+}
+
+template <typename T, typename ReadFn>
+inline bool AsyncWindowContext::read_entity(WeakEntity<T> weak, ReadFn&& fn) const {
+    if (weak.expired()) return false;
+    auto fn_ptr = std::make_shared<std::decay_t<ReadFn>>(std::forward<ReadFn>(fn));
+    return update([weak = std::move(weak), fn_ptr = std::move(fn_ptr)](Window& w) {
+        if (auto ent = weak.upgrade()) {
+            if (const T* ptr = w.read_entity(*ent)) {
+                (*fn_ptr)(*ptr, w);
+            }
+        }
+    });
+}
+
+template <typename T, typename E>
+inline bool AsyncWindowContext::emit_event(WeakEntity<T> weak, E event) const {
+    if (weak.expired()) return false;
+    auto ev_ptr = std::make_shared<std::decay_t<E>>(std::move(event));
+    return update([weak = std::move(weak), ev_ptr = std::move(ev_ptr)](Window& w) {
+        if (auto ent = weak.upgrade()) {
+            w.emit_event(*ent, *ev_ptr);
+        }
+    });
 }
 
 class View {
@@ -449,6 +563,18 @@ public:
     void set_share_gpu_device(bool enabled) noexcept { share_gpu_device_ = enabled; }
     bool share_gpu_device() const noexcept { return share_gpu_device_; }
     std::shared_ptr<SharedGpuDevice> shared_gpu_device() const noexcept { return shared_device_; }
+    BackgroundExecutor& background_executor() {
+        if (!background_executor_) {
+            background_executor_ = std::make_shared<BackgroundExecutor>();
+        }
+        return *background_executor_;
+    }
+    std::shared_ptr<BackgroundExecutor> shared_background_executor() {
+        if (!background_executor_) {
+            background_executor_ = std::make_shared<BackgroundExecutor>();
+        }
+        return background_executor_;
+    }
 
     UiSurface* open_window(const WindowOptions& options, RenderRootFn render_root);
 
@@ -463,6 +589,7 @@ public:
 private:
     bool share_gpu_device_ = true;
     std::shared_ptr<SharedGpuDevice> shared_device_;
+    std::shared_ptr<BackgroundExecutor> background_executor_;
     std::vector<std::unique_ptr<UiSurface>> surfaces_;
 };
 

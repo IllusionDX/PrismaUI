@@ -47,6 +47,52 @@ public:
     uint64_t captured_hitbox() const override { return captured_; }
     void request_redraw() override {}
 
+    void post_to_ui(std::function<void()> task) override {
+        if (!task) return;
+        std::lock_guard<std::mutex> lock(ui_task_mtx_);
+        ui_tasks_.push_back(std::move(task));
+    }
+
+    size_t drain_ui_tasks() {
+        std::vector<std::function<void()>> batch;
+        {
+            std::lock_guard<std::mutex> lock(ui_task_mtx_);
+            batch.swap(ui_tasks_);
+        }
+        for (auto& fn : batch) {
+            if (fn) fn();
+        }
+        return batch.size();
+    }
+
+    TimerId set_timeout(uint32_t delay_ms, TimerCallback cb) override {
+        if (!cb) return 0;
+        TimerId id = next_timer_id_++;
+        timers_.push_back({id, std::chrono::steady_clock::now() + std::chrono::milliseconds(delay_ms), false, std::move(cb)});
+        return id;
+    }
+
+    void cancel_timer(TimerId id) override {
+        for (auto& t : timers_) {
+            if (t.id == id) t.cancelled = true;
+        }
+    }
+
+    size_t fire_due_timers() {
+        size_t fired = 0;
+        const auto now = std::chrono::steady_clock::now();
+        for (size_t i = 0; i < timers_.size(); ++i) {
+            if (timers_[i].cancelled || timers_[i].due > now) continue;
+            timers_[i].cancelled = true;
+            auto cb = timers_[i].cb;
+            if (cb) {
+                cb(*this);
+                ++fired;
+            }
+        }
+        return fired;
+    }
+
     void* sync_child_viewport_surface(uint64_t elem_id, Rect bounds_dip, bool visible) override {
         auto& slot = child_surfaces_[elem_id];
         if (!slot.handle) {
@@ -77,7 +123,17 @@ public:
     uint32_t external_drag_calls_ = 0;
     ExternalDragResult mock_external_drag_result_ = ExternalDragResult::Copied;
 private:
+    struct MockTimer {
+        TimerId id = 0;
+        std::chrono::steady_clock::time_point due{};
+        bool cancelled = false;
+        TimerCallback cb;
+    };
     GpuContext& gpu_;
+    std::mutex ui_task_mtx_;
+    std::vector<std::function<void()>> ui_tasks_;
+    TimerId next_timer_id_ = 1;
+    std::vector<MockTimer> timers_;
 };
 
 void test_frame_arena() {
@@ -1328,11 +1384,11 @@ void test_arena_destructors_state_entities_focus_and_capture_bubble() {
 
         int obs_calls = 0;
         int last_zoom = 0;
-        SubscriptionId sub = win.observe<DocModel>(doc, [&](const DocModel& m, Window&) {
+        Subscription sub = win.observe<DocModel>(doc, [&](const DocModel& m, Window&) {
             ++obs_calls;
             last_zoom = m.zoom_pct;
         });
-        CHECK(sub != 0);
+        CHECK(sub.valid());
 
         CHECK(win.update_entity<DocModel>(doc, [](DocModel& m) {
             m.zoom_pct = 250;
@@ -1341,7 +1397,8 @@ void test_arena_destructors_state_entities_focus_and_capture_bubble() {
         CHECK(obs_calls == 1 && last_zoom == 250);
         CHECK(win.read_entity(doc)->name == "MixBus");
 
-        CHECK(win.unobserve(sub));
+        sub.cancel();
+        CHECK(!sub.valid());
         win.update_entity<DocModel>(doc, [](DocModel& m) { m.zoom_pct = 300; });
         CHECK(obs_calls == 1); // observer detached cleanly
 
@@ -3311,6 +3368,262 @@ void test_multi_chord_keymap_context_predicates_tab_index_and_file_drag() {
     }
 }
 
+
+struct LayerThumbModel {
+    std::string name;
+    int version = 0;
+    bool thumb_ready = false;
+};
+
+struct LayerSavedEvent {
+    std::string path;
+    size_t bytes = 0;
+};
+
+struct LayerErrorEvent {
+    std::string reason;
+};
+
+void test_async_executors_tasks_weak_entity_subscriptions_and_events() {
+    SoftwareBackend backend;
+    backend.resize(240, 160);
+
+    // 1) WeakEntity<T>, RAII Subscription auto-unsubscribe, safe outliving, and typed EventEmitter<E>
+    {
+        Subscription outliving_sub;
+        {
+            HeadlessWindow win(backend.gpu());
+            auto ent = win.create_entity<LayerThumbModel>(LayerThumbModel{"Base", 1, false});
+            WeakEntity<LayerThumbModel> weak = win.downgrade_entity(ent);
+            CHECK(!weak.expired() && weak.upgrade().has_value() && *weak.upgrade() == ent);
+
+            int obs_count = 0;
+            {
+                Subscription scoped_sub = win.observe<LayerThumbModel>(ent, [&](const LayerThumbModel&, Window&) {
+                    ++obs_count;
+                });
+                CHECK(scoped_sub.valid());
+                CHECK(win.update_entity(ent, [](LayerThumbModel& m) { m.version = 2; }));
+                CHECK(obs_count == 1);
+            }
+            // `scoped_sub` dropped -> observer automatically unsubscribed!
+            CHECK(win.update_entity(ent, [](LayerThumbModel& m) { m.version = 3; }));
+            CHECK(obs_count == 1);
+
+            // Typed EventEmitter: distinct event types route independently
+            int saved_hits = 0;
+            size_t saved_bytes = 0;
+            int err_hits = 0;
+            Subscription saved_sub = win.subscribe_event<LayerThumbModel, LayerSavedEvent>(
+                ent, [&](const LayerThumbModel& m, const LayerSavedEvent& ev, Window&) {
+                    CHECK(m.name == "Base");
+                    ++saved_hits;
+                    saved_bytes = ev.bytes;
+                });
+            Subscription err_sub = win.subscribe_event<LayerThumbModel, LayerErrorEvent>(
+                ent, [&](const LayerThumbModel&, const LayerErrorEvent&, Window&) {
+                    ++err_hits;
+                });
+
+            CHECK(win.emit_event(ent, LayerSavedEvent{"/tmp/base.png", 4096}));
+            CHECK(saved_hits == 1 && saved_bytes == 4096 && err_hits == 0);
+            CHECK(win.emit_event(ent, LayerErrorEvent{"disk full"}));
+            CHECK(err_hits == 1 && saved_hits == 1);
+
+            // Store a subscription that intentionally outlives `win` to verify zero UAF on teardown
+            outliving_sub = win.observe<LayerThumbModel>(ent, [](const LayerThumbModel&, Window&) {});
+            CHECK(outliving_sub.valid());
+
+            // Destroying the entity expires `WeakEntity` immediately
+            CHECK(win.destroy_entity(ent));
+            CHECK(weak.expired() && !weak.upgrade().has_value());
+        }
+        // `win` is now destroyed; `outliving_sub` must be expired and cancel cleanly with zero UAF
+        CHECK(!outliving_sub.valid());
+        outliving_sub.cancel();
+    }
+
+    // 2) BackgroundExecutor priority scheduling, cooperative CancelToken, RAII Task drop, detach & FallibleTask
+    {
+        BackgroundExecutor pool(1); // 1 worker makes priority ordering 100% deterministic
+        CHECK(pool.active_worker_count() == 0); // Lazy spawn: 0 threads until first spawn
+
+        std::atomic<bool> gate_release{false};
+        std::atomic<bool> gate_entered{false};
+        std::vector<int> order;
+        std::mutex order_mtx;
+
+        // Hold the single worker on a gate while enqueueing Low, Normal, and High jobs
+        Task<void> blocker = pool.spawn([&]() {
+            gate_entered.store(true, std::memory_order_release);
+            while (!gate_release.load(std::memory_order_acquire)) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        }, TaskPriority::High);
+
+        while (!gate_entered.load(std::memory_order_acquire)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        CHECK(pool.active_worker_count() == 1);
+
+        Task<void> t_low = pool.spawn([&]() {
+            std::lock_guard<std::mutex> lk(order_mtx);
+            order.push_back(1);
+        }, TaskPriority::Low);
+        Task<void> t_norm = pool.spawn([&]() {
+            std::lock_guard<std::mutex> lk(order_mtx);
+            order.push_back(2);
+        }, TaskPriority::Normal);
+        Task<void> t_high = pool.spawn([&]() {
+            std::lock_guard<std::mutex> lk(order_mtx);
+            order.push_back(3);
+        }, TaskPriority::High);
+
+        gate_release.store(true, std::memory_order_release);
+        CHECK(blocker.wait());
+        CHECK(t_high.wait());
+        CHECK(t_norm.wait());
+        CHECK(t_low.wait());
+        CHECK(order.size() == 3 && order[0] == 3 && order[1] == 2 && order[2] == 1);
+
+        // Cooperative cancellation when RAII `Task` is dropped
+        std::atomic<bool> saw_cancel{false};
+        std::atomic<bool> started{false};
+        {
+            Task<int> cancellable = pool.spawn([&](CancelToken tok) -> int {
+                started.store(true, std::memory_order_release);
+                for (int i = 0; i < 200; ++i) {
+                    if (tok.is_cancelled()) {
+                        saw_cancel.store(true, std::memory_order_release);
+                        return -1;
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+                return 42;
+            });
+            while (!started.load(std::memory_order_acquire)) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            // Dropping `cancellable` here triggers `tok.cancel()` automatically
+        }
+        for (int i = 0; i < 100 && !saw_cancel.load(std::memory_order_acquire); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        CHECK(saw_cancel.load(std::memory_order_acquire));
+
+        // Detached task runs to completion even after handle is released
+        std::atomic<int> detached_done{0};
+        pool.spawn([&]() {
+            detached_done.store(77, std::memory_order_release);
+        }).detach();
+        for (int i = 0; i < 100 && detached_done.load(std::memory_order_acquire) == 0; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        CHECK(detached_done.load(std::memory_order_acquire) == 77);
+
+        // FallibleTask<int> (`Task<StatusOr<int>>`) success and error propagation
+        FallibleTask<int> ok_task = pool.spawn([]() -> StatusOr<int> { return 123; });
+        auto ok_res = ok_task.wait();
+        CHECK(ok_res.has_value() && ok_res->ok() && ok_res->value() == 123);
+
+        FallibleTask<int> err_task = pool.spawn([]() -> StatusOr<int> {
+            return Status::error(StatusCode::InvalidArgument, "bad brush preset");
+        });
+        auto err_res = err_task.wait();
+        CHECK(err_res.has_value() && !err_res->ok() && err_res->status().code == StatusCode::InvalidArgument);
+
+        // Timed background task (`spawn_after`)
+        Task<int> delayed = pool.spawn_after(std::chrono::milliseconds(10), []() { return 99; });
+        auto delayed_res = delayed.wait_for(std::chrono::milliseconds(500));
+        CHECK(delayed_res.has_value() && *delayed_res == 99);
+    }
+
+    // 3) DedicatedExecutor strict FIFO serialized execution on a single thread
+    {
+        DedicatedExecutor io_worker;
+        std::vector<int> seq;
+        std::vector<Task<void>> tasks;
+        for (int i = 0; i < 8; ++i) {
+            tasks.push_back(io_worker.spawn([&, i]() {
+                seq.push_back(i);
+            }));
+        }
+        for (auto& t : tasks) CHECK(t.wait());
+        CHECK(seq.size() == 8);
+        for (int i = 0; i < 8; ++i) CHECK(seq[static_cast<size_t>(i)] == i);
+    }
+
+    // 4) Background -> UI continuation (`then_on_window`), `AsyncWindowContext`, and safe window close
+    {
+        auto shared_pool = std::make_shared<BackgroundExecutor>(2);
+        AsyncWindowContext dangling_ctx;
+        std::atomic<int> ui_continuation_runs{0};
+
+        {
+            HeadlessWindow win(backend.gpu());
+            win.set_background_executor(shared_pool);
+            dangling_ctx = win.async_context();
+            CHECK(dangling_ctx.is_alive());
+
+            auto layer_ent = win.create_entity<LayerThumbModel>(LayerThumbModel{"Sketch", 1, false});
+            WeakEntity<LayerThumbModel> weak_layer = win.downgrade_entity(layer_ent);
+
+            int saved_events = 0;
+            Subscription ev_sub = win.subscribe_event<LayerThumbModel, LayerSavedEvent>(
+                layer_ent, [&](const LayerThumbModel&, const LayerSavedEvent&, Window&) {
+                    ++saved_events;
+                });
+
+            // Chain background computation directly onto UI thread via `.then_on_window(...)`
+            Task<int> pipeline = win.spawn_background([]() -> int {
+                return 256 * 256;
+            }).then_on_window(win.async_context(), [weak_layer, &ui_continuation_runs](int pixels, Window& w) -> int {
+                ++ui_continuation_runs;
+                if (auto live = weak_layer.upgrade()) {
+                    w.update_entity(*live, [](LayerThumbModel& m) { m.thumb_ready = true; });
+                }
+                return pixels;
+            });
+
+            // Wait for background step to post to UI queue, then drain UI tasks
+            for (int i = 0; i < 100 && !pipeline.is_ready(); ++i) {
+                win.drain_ui_tasks();
+                if (!pipeline.is_ready()) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+            auto piped = pipeline.wait_for(std::chrono::milliseconds(200));
+            CHECK(piped.has_value() && *piped == 65536);
+            CHECK(ui_continuation_runs.load() == 1);
+            CHECK(win.read_entity(layer_ent)->thumb_ready);
+
+            // Background worker mutating WeakEntity and emitting typed event via AsyncWindowContext
+            Task<void> bg_emit = win.spawn_background([ctx = win.async_context(), weak_layer]() {
+                ctx.update_entity(weak_layer, [](LayerThumbModel& m) { m.version = 9; });
+                ctx.emit_event(weak_layer, LayerSavedEvent{"/tmp/sketch.png", 1024});
+            });
+            CHECK(bg_emit.wait());
+            win.drain_ui_tasks();
+            CHECK(win.read_entity(layer_ent)->version == 9);
+            CHECK(saved_events == 1);
+
+            // ForegroundExecutor::spawn_after cancels its timer cleanly when dropped
+            int timer_fired = 0;
+            {
+                Task<void> ui_timer = win.spawn_after_ui(5, [&](Window&) { ++timer_fired; });
+                win.drain_ui_tasks(); // registers timer
+            }
+            win.drain_ui_tasks(); // processes cancel_timer posted by ~Task()
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            win.fire_due_timers();
+            CHECK(timer_fired == 0);
+        }
+
+        // Window is now destroyed: `dangling_ctx` must report dead and reject updates cleanly
+        CHECK(!dangling_ctx.is_alive());
+        CHECK(!dangling_ctx.update([&](Window&) { ++ui_continuation_runs; }));
+        CHECK(ui_continuation_runs.load() == 1);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -3347,9 +3660,10 @@ int main() {
     test_desktop_primitives_timers_close_veto_clipboard_image_and_menus();
     test_glyph_hit_testing_styled_text_and_text_input_handler();
     test_multi_chord_keymap_context_predicates_tab_index_and_file_drag();
+    test_async_executors_tasks_weak_entity_subscriptions_and_events();
 
     if (g_failed == 0) {
-        std::printf("PrismaUI tests: ALL PASSED (31/31)\n");
+        std::printf("PrismaUI tests: ALL PASSED (32/32)\n");
         return 0;
     }
     std::fprintf(stderr, "PrismaUI tests: %d FAILED\n", g_failed);
