@@ -19,6 +19,7 @@ public:
     ~GL3Backend() override;
 
     bool initialize(HWND hwnd, int phys_w, int phys_h);
+    bool is_initialized() const noexcept { return initialized_; }
 
     GpuContext& gpu() override { return *this; }
     void resize(int phys_w, int phys_h) override;
@@ -27,8 +28,8 @@ public:
 
     GpuBackendKind backend_kind() const override { return GpuBackendKind::OpenGL3; }
     const char* backend_name() const override { return backend_label_.c_str(); }
-    void* native_device() const override { return hglrc_; }
-    void* native_context() const override { return hdc_; }
+    void* native_device() const override { return initialized_ ? hglrc_ : nullptr; }
+    void* native_context() const override { return initialized_ ? hdc_ : nullptr; }
 
     TextureHandle create_rgba8_texture(int width, int height, const uint8_t* initial_rgba8) override;
     bool update_rgba8_texture(TextureHandle tex, int x, int y, int w, int h,
@@ -100,6 +101,7 @@ private:
         ClipStatePx parent_clip{};
     };
 
+    void shutdown();
     bool load_gl_procs();
     bool create_pipelines();
     void destroy_layer_pool();
@@ -119,6 +121,7 @@ private:
     HWND hwnd_ = nullptr;
     HDC hdc_ = nullptr;
     HGLRC hglrc_ = nullptr;
+    bool initialized_ = false;
     int width_ = 1;
     int height_ = 1;
     uint32_t last_draw_calls_ = 0;

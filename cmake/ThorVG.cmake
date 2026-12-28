@@ -32,9 +32,20 @@ if (thorvg_ADDED)
     file(GLOB TVG_SVG_SRCS        "${TVG_SRC}/modules/svg/*.cpp")
     file(GLOB TVG_LOTTIE_SRCS     "${TVG_SRC}/modules/lottie/*.cpp")
 
+    # ThorVG v1.1.4 defines unsized global `operator new` / `operator delete` at the bottom of
+    # `tvgInitializer.cpp` without C++14/C++20 sized `operator delete(void*, size_t)` or aligned overloads,
+    # which hijacks host-process allocations in embedded plugins and triggers ASan alloc-dealloc-mismatch.
+    # Strip those global operator overrides into a generated translation unit inside the build tree.
+    list(FILTER TVG_RENDERER_SRCS EXCLUDE REGEX "tvgInitializer\\.cpp$")
+    file(READ "${TVG_SRC}/renderer/tvgInitializer.cpp" TVG_INIT_CONTENT)
+    string(REGEX REPLACE "void\\* operator new\\(std::size_t.*" "" TVG_INIT_SANITIZED "${TVG_INIT_CONTENT}")
+    set(TVG_INIT_WRAPPED "${TVG_GEN_DIR}/tvgInitializer_sanitized.cpp")
+    file(WRITE "${TVG_INIT_WRAPPED}" "${TVG_INIT_SANITIZED}\n")
+
     add_library(thorvg_static STATIC
         ${TVG_COMMON_SRCS}
         ${TVG_RENDERER_SRCS}
+        "${TVG_INIT_WRAPPED}"
         ${TVG_CPU_ENGINE_SRCS}
         ${TVG_RAW_SRCS}
         ${TVG_SVG_SRCS}
@@ -42,8 +53,11 @@ if (thorvg_ADDED)
     )
 
     target_include_directories(thorvg_static
-        PUBLIC
+        SYSTEM PUBLIC
             "${thorvg_SOURCE_DIR}/inc"
+    )
+
+    target_include_directories(thorvg_static
         PRIVATE
             "${TVG_GEN_DIR}"
             "${TVG_SRC}/common"
