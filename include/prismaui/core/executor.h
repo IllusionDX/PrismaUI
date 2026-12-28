@@ -149,21 +149,53 @@ struct TaskState<void> {
     }
 };
 
-// Shared liveness box owned by a `Window` and referenced weakly by `AsyncWindowContext` and `ForegroundExecutor`.
+// Shared liveness and thread-safe UI task mailbox owned via `std::shared_ptr` by `Window` and referenced
+// weakly by `AsyncWindowContext` and `ForegroundExecutor`. Storing the pending UI task queue inside this
+// heap-allocated mailbox ensures background threads never invoke virtual methods on a `Window*` while a
+// derived `Window` subclass destructor is tearing down its members or vtable.
 struct WindowLiveness {
     std::mutex mtx;
     Window* window = nullptr;
+    std::function<void()> wake_fn;
+    std::vector<std::function<void()>> pending_tasks;
 
     explicit WindowLiveness(Window* w) noexcept : window(w) {}
 
-    void invalidate() noexcept {
+    void set_wake_callback(std::function<void()> fn) {
         std::lock_guard<std::mutex> lock(mtx);
-        window = nullptr;
+        wake_fn = std::move(fn);
+    }
+
+    void invalidate() noexcept {
+        std::vector<std::function<void()>> dropped_tasks;
+        std::function<void()> dropped_wake;
+        {
+            std::lock_guard<std::mutex> lock(mtx);
+            window = nullptr;
+            dropped_wake = std::move(wake_fn);
+            dropped_tasks.swap(pending_tasks);
+        }
     }
 
     bool is_alive() {
         std::lock_guard<std::mutex> lock(mtx);
         return window != nullptr;
+    }
+
+    bool enqueue(std::function<void()> task) {
+        if (!task) return false;
+        std::lock_guard<std::mutex> lock(mtx);
+        if (!window) return false;
+        pending_tasks.push_back(std::move(task));
+        if (wake_fn) wake_fn();
+        return true;
+    }
+
+    size_t drain(std::vector<std::function<void()>>& out) {
+        std::lock_guard<std::mutex> lock(mtx);
+        if (!window || pending_tasks.empty()) return 0;
+        out.swap(pending_tasks);
+        return out.size();
     }
 };
 

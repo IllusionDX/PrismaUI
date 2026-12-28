@@ -12,11 +12,8 @@ bool AsyncWindowContext::update(std::function<void(Window&)> fn) const {
     auto box = liveness_.lock();
     if (!box) return false;
 
-    std::lock_guard<std::mutex> lock(box->mtx);
-    if (!box->window) return false;
-
     std::weak_ptr<detail::WindowLiveness> weak_box = box;
-    box->window->post_to_ui([weak_box = std::move(weak_box), fn = std::move(fn)]() mutable {
+    return box->enqueue([weak_box = std::move(weak_box), fn = std::move(fn)]() mutable {
         auto live = weak_box.lock();
         if (!live) return;
         Window* target = nullptr;
@@ -28,7 +25,6 @@ bool AsyncWindowContext::update(std::function<void(Window&)> fn) const {
             fn(*target);
         }
     });
-    return true;
 }
 
 // ---- ForegroundExecutor ----

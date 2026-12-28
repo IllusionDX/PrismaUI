@@ -39,6 +39,7 @@ namespace prismaui::test_support {
 class HeadlessWindow : public Window {
 public:
     explicit HeadlessWindow(GpuContext& gpu) : gpu_(gpu) {}
+    ~HeadlessWindow() override { invalidate_async_context(); }
     Size viewport_size() const override { return {800, 600}; }
     float dpi_scale() const override { return 1.0f; }
     GpuContext& gpu() override { return gpu_; }
@@ -48,24 +49,6 @@ public:
     void release_mouse() override { captured_ = 0; }
     uint64_t captured_hitbox() const override { return captured_; }
     void request_redraw() override {}
-
-    void post_to_ui(std::function<void()> task) override {
-        if (!task) return;
-        std::lock_guard<std::mutex> lock(ui_task_mtx_);
-        ui_tasks_.push_back(std::move(task));
-    }
-
-    size_t drain_ui_tasks() {
-        std::vector<std::function<void()>> batch;
-        {
-            std::lock_guard<std::mutex> lock(ui_task_mtx_);
-            batch.swap(ui_tasks_);
-        }
-        for (auto& fn : batch) {
-            if (fn) fn();
-        }
-        return batch.size();
-    }
 
     TimerId set_timeout(uint32_t delay_ms, TimerCallback cb) override {
         if (!cb) return 0;

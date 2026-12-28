@@ -80,6 +80,35 @@ jobs:
           UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
         run: ctest --test-dir build-asan --output-on-failure --timeout 60
 
+  linux-arm64:
+    name: Linux ARM64 (NEON / Headless)
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache CPM dependencies
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.CPM_SOURCE_CACHE }}
+          key: cpm-linux-arm64-${{ hashFiles('cmake/*.cmake') }}
+
+      - name: Install Ninja
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ninja-build
+
+      - name: Configure CMake
+        run: |
+          cmake -S . -B build-arm64 -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DPRISMAUI_HEADLESS_ONLY=ON
+
+      - name: Build
+        run: cmake --build build-arm64 -j
+
+      - name: Run unit and integration tests (ARM NEON)
+        run: ctest --test-dir build-arm64 --output-on-failure --timeout 60
+
   windows-msvc:
     name: Windows x64 (MSVC / D3D11 / Vulkan)
     runs-on: windows-2022
