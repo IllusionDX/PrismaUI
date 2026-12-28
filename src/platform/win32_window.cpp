@@ -447,6 +447,13 @@ bool Win32Window::create_toplevel(const std::string& title, int dip_w, int dip_h
 
     BOOL dark = TRUE;
     DwmSetWindowAttribute(hwnd_, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &dark, sizeof(dark));
+    if (decorations_ == WindowDecorations::ClientSide && style != WS_POPUP) {
+        // Extend 1px into client area so DWM keeps native window drop shadow & Win11 rounded corners
+        const MARGINS margins{0, 0, 1, 0};
+        DwmExtendFrameIntoClientArea(hwnd_, &margins);
+        SetWindowPos(hwnd_, nullptr, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    }
     DragAcceptFiles(hwnd_, TRUE);
 
     RECT cr{};
@@ -1191,7 +1198,34 @@ LRESULT Win32Window::handle_msg(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 
         case WM_NCCALCSIZE:
             if (!is_child_ && decorations_ == WindowDecorations::ClientSide && wParam == TRUE) {
+                if (IsZoomed(hwnd)) {
+                    // When maximized, Win32 extends the frame off-screen by the sizing border;
+                    // inset rgrc[0] so custom titlebar buttons never clip off the monitor edges.
+                    auto* params = reinterpret_cast<NCCALCSIZE_PARAMS*>(lParam);
+                    const UINT dpi = GetDpiForWindow(hwnd);
+                    const int frame_x = GetSystemMetricsForDpi(SM_CXFRAME, dpi) +
+                                        GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+                    const int frame_y = GetSystemMetricsForDpi(SM_CYFRAME, dpi) +
+                                        GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+                    params->rgrc[0].left   += frame_x;
+                    params->rgrc[0].right  -= frame_x;
+                    params->rgrc[0].top    += frame_y;
+                    params->rgrc[0].bottom -= frame_y;
+                }
                 return 0; // Remove standard non-client frame while preserving native resize & Aero Snap
+            }
+            break;
+
+        case WM_NCLBUTTONDOWN:
+            if (!is_child_ && decorations_ == WindowDecorations::ClientSide && wParam == HTMAXBUTTON) {
+                return 0; // Prevent Win32 from painting a legacy caption button over custom UI
+            }
+            break;
+
+        case WM_NCLBUTTONUP:
+            if (!is_child_ && decorations_ == WindowDecorations::ClientSide && wParam == HTMAXBUTTON) {
+                toggle_maximize();
+                return 0;
             }
             break;
 
