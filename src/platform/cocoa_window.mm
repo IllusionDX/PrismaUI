@@ -34,6 +34,32 @@ uint32_t cocoa_key_to_keycode(unsigned short keyCode, NSString* chars) {
         case 124: return prismaui::key::Right;
         case 125: return prismaui::key::Down;
         case 126: return prismaui::key::Up;
+        case 116: return prismaui::key::PageUp;
+        case 121: return prismaui::key::PageDown;
+        case 114: return prismaui::key::Insert;
+        case 33:  return prismaui::key::BracketLeft;
+        case 30:  return prismaui::key::BracketRight;
+        case 42:  return prismaui::key::Backslash;
+        case 27:  return prismaui::key::Minus;
+        case 24:  return prismaui::key::Equal;
+        case 43:  return prismaui::key::Comma;
+        case 47:  return prismaui::key::Period;
+        case 44:  return prismaui::key::Slash;
+        case 41:  return prismaui::key::Semicolon;
+        case 39:  return prismaui::key::Quote;
+        case 50:  return prismaui::key::Backquote;
+        case 122: return prismaui::key::F1;
+        case 120: return prismaui::key::F2;
+        case 99:  return prismaui::key::F3;
+        case 118: return prismaui::key::F4;
+        case 96:  return prismaui::key::F5;
+        case 97:  return prismaui::key::F6;
+        case 98:  return prismaui::key::F7;
+        case 100: return prismaui::key::F8;
+        case 101: return prismaui::key::F9;
+        case 109: return prismaui::key::F10;
+        case 103: return prismaui::key::F11;
+        case 111: return prismaui::key::F12;
         default: break;
     }
     if (chars && chars.length > 0) {
@@ -104,11 +130,12 @@ uint32_t cocoa_pressed_buttons_mask() {
 }
 @end
 
-@interface PrismaNSView : NSView <NSTextInputClient>
+@interface PrismaNSView : NSView <NSTextInputClient, NSDraggingSource>
 @property (nonatomic, assign) prismaui::CocoaWindow* owner;
 @property (nonatomic, strong) CAMetalLayer* metalLayer;
 @property (nonatomic, strong) NSTrackingArea* trackingArea;
 @property (nonatomic, copy) NSString* fallbackMarkedText;
+@property (nonatomic, assign) BOOL allowExternalMove;
 @end
 
 @implementation PrismaNSView
@@ -456,6 +483,13 @@ uint32_t cocoa_pressed_buttons_mask() {
     if (!self.owner) return;
     uint32_t kc = cocoa_key_to_keycode(ev.keyCode, ev.charactersIgnoringModifiers);
     self.owner->dispatch_key(kc, false, cocoa_mods(ev.modifierFlags), {});
+}
+
+- (NSDragOperation)draggingSession:(NSDraggingSession*)session
+    sourceOperationMaskForDraggingContext:(NSDraggingContext)context {
+    (void)session;
+    (void)context;
+    return self.allowExternalMove ? (NSDragOperationCopy | NSDragOperationMove) : NSDragOperationCopy;
 }
 
 - (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)sender {
@@ -956,6 +990,49 @@ std::optional<std::string> CocoaWindow::save_file_dialog(const FileDialogOptions
             return std::string(panel.URL.path.UTF8String);
         }
         return std::nullopt;
+    }
+}
+
+ExternalDragResult CocoaWindow::start_external_file_drag(const FileDragOptions& drag) {
+    if (!objc_->view || !objc_->window || !drag.valid()) return ExternalDragResult::Cancelled;
+    @autoreleasepool {
+        NSMutableArray<NSDraggingItem*>* items = [NSMutableArray array];
+        const CGFloat ix = has_last_mouse_ ? static_cast<CGFloat>(last_mouse_.x) : 16.0;
+        const CGFloat iy = has_last_mouse_ ? static_cast<CGFloat>(last_mouse_.y) : 16.0;
+        NSUInteger idx = 0;
+        for (const auto& p : drag.paths) {
+            if (p.empty()) continue;
+            NSString* ns_path = [[NSString alloc] initWithBytes:p.data()
+                                                         length:p.size()
+                                                       encoding:NSUTF8StringEncoding];
+            if (!ns_path) continue;
+            NSURL* file_url = [NSURL fileURLWithPath:ns_path];
+            if (!file_url) continue;
+            NSDraggingItem* item = [[NSDraggingItem alloc] initWithPasteboardWriter:file_url];
+            NSImage* icon = [[NSWorkspace sharedWorkspace] iconForFile:ns_path];
+            if (!icon) {
+                icon = [[NSImage alloc] initWithSize:NSMakeSize(32.0, 32.0)];
+            }
+            NSRect frame = NSMakeRect(ix + static_cast<CGFloat>(idx * 6), iy + static_cast<CGFloat>(idx * 6), 32.0, 32.0);
+            [item setDraggingFrame:frame contents:icon];
+            [items addObject:item];
+            ++idx;
+        }
+        if (items.count == 0) return ExternalDragResult::Cancelled;
+
+        NSEvent* cur = [NSApp currentEvent];
+        const bool valid_mouse_ev = cur != nil &&
+            (cur.type == NSEventTypeLeftMouseDown ||
+             cur.type == NSEventTypeLeftMouseDragged ||
+             cur.type == NSEventTypeRightMouseDown ||
+             cur.type == NSEventTypeRightMouseDragged);
+        if (!valid_mouse_ev || !objc_->window.isVisible) {
+            return ExternalDragResult::Cancelled;
+        }
+
+        objc_->view.allowExternalMove = drag.allow_move ? YES : NO;
+        [objc_->view beginDraggingSessionWithItems:items event:cur source:objc_->view];
+        return drag.allow_move ? ExternalDragResult::Moved : ExternalDragResult::Copied;
     }
 }
 

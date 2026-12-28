@@ -64,6 +64,7 @@ public:
     std::vector<std::string> open_files_dialog(const FileDialogOptions& opts) const override;
     std::optional<std::string> open_folder_dialog(const FileDialogOptions& opts) const override;
     std::optional<std::string> save_file_dialog(const FileDialogOptions& opts) const override;
+    ExternalDragResult start_external_file_drag(const FileDragOptions& drag) override;
     void wake_event_loop() const override;
 
     void pump_events() override;

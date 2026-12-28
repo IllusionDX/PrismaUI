@@ -66,6 +66,7 @@ public:
     std::vector<std::string> open_files_dialog(const FileDialogOptions& opts) const override;
     std::optional<std::string> open_folder_dialog(const FileDialogOptions& opts) const override;
     std::optional<std::string> save_file_dialog(const FileDialogOptions& opts) const override;
+    ExternalDragResult start_external_file_drag(const FileDragOptions& drag) override;
     void set_system_menus(const std::vector<MenuSpec>& menus,
                           std::function<void(std::string_view action_name)> on_action) override;
 

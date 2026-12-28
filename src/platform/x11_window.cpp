@@ -60,6 +60,27 @@ uint32_t keysym_to_key_code(KeySym ks) {
         case XK_Up:        return key::Up;
         case XK_Right:     return key::Right;
         case XK_Down:      return key::Down;
+        case XK_Page_Up:   return key::PageUp;
+        case XK_Page_Down: return key::PageDown;
+        case XK_Insert:    return key::Insert;
+        case XK_Shift_L:
+        case XK_Shift_R:   return key::Shift;
+        case XK_Control_L:
+        case XK_Control_R: return key::Control;
+        case XK_Alt_L:
+        case XK_Alt_R:     return key::Alt;
+        case XK_bracketleft:  return key::BracketLeft;
+        case XK_bracketright: return key::BracketRight;
+        case XK_backslash:    return key::Backslash;
+        case XK_minus:        return key::Minus;
+        case XK_equal:
+        case XK_plus:         return key::Equal;
+        case XK_comma:        return key::Comma;
+        case XK_period:       return key::Period;
+        case XK_slash:        return key::Slash;
+        case XK_semicolon:    return key::Semicolon;
+        case XK_apostrophe:   return key::Quote;
+        case XK_grave:        return key::Backquote;
         default: break;
     }
     if (ks >= XK_a && ks <= XK_z) return static_cast<uint32_t>('A' + (ks - XK_a));
@@ -100,6 +121,31 @@ std::string decode_file_uri(std::string_view uri) {
             }
         }
         out.push_back(uri[i]);
+    }
+    return out;
+}
+
+
+std::string encode_file_uri_list(const std::vector<std::string>& paths) {
+    static constexpr char kHex[] = "0123456789ABCDEF";
+    std::string out;
+    for (const auto& raw : paths) {
+        if (raw.empty()) continue;
+        out += "file://";
+        if (raw.front() != '/') out.push_back('/');
+        for (unsigned char c : raw) {
+            const bool unreserved =
+                (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+                c == '-' || c == '_' || c == '.' || c == '~' || c == '/' || c == ':';
+            if (unreserved) {
+                out.push_back(static_cast<char>(c));
+            } else {
+                out.push_back('%');
+                out.push_back(kHex[(c >> 4) & 0x0F]);
+                out.push_back(kHex[c & 0x0F]);
+            }
+        }
+        out += "\r\n";
     }
     return out;
 }
@@ -250,6 +296,9 @@ bool X11Window::init_common(int dip_w, int dip_h, ::Window parent, bool embedded
     atom_xdnd_finished_    = XInternAtom(display_, "XdndFinished", False);
     atom_xdnd_selection_   = XInternAtom(display_, "XdndSelection", False);
     atom_xdnd_action_copy_ = XInternAtom(display_, "XdndActionCopy", False);
+    atom_xdnd_action_move_ = XInternAtom(display_, "XdndActionMove", False);
+    atom_xdnd_leave_       = XInternAtom(display_, "XdndLeave", False);
+    atom_xdnd_type_list_   = XInternAtom(display_, "XdndTypeList", False);
     atom_uri_list_         = XInternAtom(display_, "text/uri-list", False);
     atom_xdnd_prop_        = XInternAtom(display_, "PRISMAUI_XDND_DATA", False);
 
@@ -738,6 +787,157 @@ std::optional<std::string> X11Window::save_file_dialog(const FileDialogOptions& 
     return posix_detail::run_file_dialog_safe(true, opts);
 }
 
+ExternalDragResult X11Window::start_external_file_drag(const FileDragOptions& drag) {
+    if (!display_ || !window_ || !drag.valid()) return ExternalDragResult::Cancelled;
+    owned_xdnd_uri_list_ = encode_file_uri_list(drag.paths);
+    if (owned_xdnd_uri_list_.empty()) return ExternalDragResult::Cancelled;
+
+    XChangeProperty(display_, window_, atom_xdnd_type_list_, XA_ATOM, 32, PropModeReplace,
+                    reinterpret_cast<const unsigned char*>(&atom_uri_list_), 1);
+    XSetSelectionOwner(display_, atom_xdnd_selection_, window_, CurrentTime);
+    XFlush(display_);
+
+    ::Window root_ret = 0, child_ret = 0;
+    int rx = 0, ry = 0, wx = 0, wy = 0;
+    unsigned int mask = 0;
+    if (!XQueryPointer(display_, DefaultRootWindow(display_), &root_ret, &child_ret, &rx, &ry, &wx, &wy, &mask) ||
+        (mask & Button1Mask) == 0) {
+        return ExternalDragResult::Cancelled;
+    }
+
+    if (XGrabPointer(display_, window_, False,
+                     ButtonMotionMask | PointerMotionMask | ButtonReleaseMask,
+                     GrabModeAsync, GrabModeAsync, kX11None, kX11None, CurrentTime) != GrabSuccess) {
+        return ExternalDragResult::Cancelled;
+    }
+
+    auto find_xdnd_target = [&](int root_x, int root_y) -> ::Window {
+        ::Window cur = DefaultRootWindow(display_);
+        int cx = root_x, cy = root_y;
+        for (int depth = 0; depth < 16; ++depth) {
+            ::Window child = 0;
+            int dx = 0, dy = 0;
+            if (!XTranslateCoordinates(display_, cur, cur, cx, cy, &dx, &dy, &child) || child == 0) {
+                break;
+            }
+            if (child == window_) return 0;
+            Atom actual_type = 0;
+            int actual_fmt = 0;
+            unsigned long nitems = 0, bytes_after = 0;
+            unsigned char* prop = nullptr;
+            if (XGetWindowProperty(display_, child, atom_xdnd_aware_, 0, 1, False, AnyPropertyType,
+                                   &actual_type, &actual_fmt, &nitems, &bytes_after, &prop) == Success && prop) {
+                XFree(prop);
+                if (nitems >= 1) return child;
+            }
+            XTranslateCoordinates(display_, cur, child, cx, cy, &cx, &cy, &child_ret);
+            cur = child;
+        }
+        return 0;
+    };
+
+    const Atom desired_action = drag.allow_move ? atom_xdnd_action_move_ : atom_xdnd_action_copy_;
+    ::Window current_target = 0;
+    bool target_accepted = false;
+    Atom accepted_action = 0;
+    bool dropped = false;
+    bool running = true;
+
+    auto send_leave = [&](::Window tgt) {
+        if (!tgt) return;
+        XEvent lv{};
+        lv.xclient.type = ClientMessage;
+        lv.xclient.window = tgt;
+        lv.xclient.message_type = atom_xdnd_leave_;
+        lv.xclient.format = 32;
+        lv.xclient.data.l[0] = static_cast<long>(window_);
+        XSendEvent(display_, tgt, False, NoEventMask, &lv);
+    };
+
+    while (running) {
+        XEvent ev{};
+        XNextEvent(display_, &ev);
+        if (ev.type == SelectionRequest) {
+            handle_event(ev);
+            continue;
+        }
+        if (ev.type == ClientMessage && ev.xclient.message_type == atom_xdnd_status_) {
+            if (static_cast<::Window>(ev.xclient.data.l[0]) == current_target) {
+                target_accepted = (ev.xclient.data.l[1] & 1L) != 0;
+                accepted_action = static_cast<Atom>(ev.xclient.data.l[4]);
+            }
+            continue;
+        }
+        if (ev.type == KeyPress) {
+            KeySym ks = XLookupKeysym(&ev.xkey, 0);
+            if (ks == XK_Escape) {
+                send_leave(current_target);
+                running = false;
+            }
+            continue;
+        }
+        if (ev.type == MotionNotify) {
+            ::Window tgt = find_xdnd_target(ev.xmotion.x_root, ev.xmotion.y_root);
+            if (tgt != current_target) {
+                send_leave(current_target);
+                current_target = tgt;
+                target_accepted = false;
+                accepted_action = 0;
+                if (current_target) {
+                    XEvent ent{};
+                    ent.xclient.type = ClientMessage;
+                    ent.xclient.window = current_target;
+                    ent.xclient.message_type = atom_xdnd_enter_;
+                    ent.xclient.format = 32;
+                    ent.xclient.data.l[0] = static_cast<long>(window_);
+                    ent.xclient.data.l[1] = (5L << 24);
+                    ent.xclient.data.l[2] = static_cast<long>(atom_uri_list_);
+                    XSendEvent(display_, current_target, False, NoEventMask, &ent);
+                }
+            }
+            if (current_target) {
+                XEvent pos{};
+                pos.xclient.type = ClientMessage;
+                pos.xclient.window = current_target;
+                pos.xclient.message_type = atom_xdnd_position_;
+                pos.xclient.format = 32;
+                pos.xclient.data.l[0] = static_cast<long>(window_);
+                pos.xclient.data.l[2] = (static_cast<long>(ev.xmotion.x_root) << 16) |
+                                        (static_cast<long>(ev.xmotion.y_root) & 0xFFFFL);
+                pos.xclient.data.l[3] = static_cast<long>(ev.xmotion.time);
+                pos.xclient.data.l[4] = static_cast<long>(desired_action);
+                XSendEvent(display_, current_target, False, NoEventMask, &pos);
+            }
+            XFlush(display_);
+            continue;
+        }
+        if (ev.type == ButtonRelease && ev.xbutton.button == Button1) {
+            if (current_target && target_accepted) {
+                XEvent drp{};
+                drp.xclient.type = ClientMessage;
+                drp.xclient.window = current_target;
+                drp.xclient.message_type = atom_xdnd_drop_;
+                drp.xclient.format = 32;
+                drp.xclient.data.l[0] = static_cast<long>(window_);
+                drp.xclient.data.l[2] = static_cast<long>(ev.xbutton.time);
+                XSendEvent(display_, current_target, False, NoEventMask, &drp);
+                dropped = true;
+            } else {
+                send_leave(current_target);
+            }
+            running = false;
+        }
+    }
+
+    XUngrabPointer(display_, CurrentTime);
+    XFlush(display_);
+
+    if (dropped) {
+        return (accepted_action == atom_xdnd_action_move_) ? ExternalDragResult::Moved : ExternalDragResult::Copied;
+    }
+    return ExternalDragResult::Cancelled;
+}
+
 void X11Window::wake_event_loop() const {
     if (wake_pipe_[1] >= 0) {
         char b = 1;
@@ -1213,16 +1413,30 @@ void X11Window::handle_event(XEvent& ev) {
             reply.time = req->time;
             reply.property = kX11None;
             Atom prop = (req->property != kX11None) ? req->property : req->target;
-            if (req->target == atom_utf8_ || req->target == XA_STRING) {
-                XChangeProperty(display_, req->requestor, prop, req->target, 8, PropModeReplace,
-                                reinterpret_cast<const unsigned char*>(owned_clipboard_.data()),
-                                static_cast<int>(owned_clipboard_.size()));
-                reply.property = prop;
-            } else if (req->target == atom_targets_) {
-                Atom targets[3] = {atom_targets_, atom_utf8_, XA_STRING};
-                XChangeProperty(display_, req->requestor, prop, XA_ATOM, 32, PropModeReplace,
-                                reinterpret_cast<const unsigned char*>(targets), 3);
-                reply.property = prop;
+            if (req->selection == atom_xdnd_selection_) {
+                if (req->target == atom_uri_list_ || req->target == atom_utf8_ || req->target == XA_STRING) {
+                    XChangeProperty(display_, req->requestor, prop, req->target, 8, PropModeReplace,
+                                    reinterpret_cast<const unsigned char*>(owned_xdnd_uri_list_.data()),
+                                    static_cast<int>(owned_xdnd_uri_list_.size()));
+                    reply.property = prop;
+                } else if (req->target == atom_targets_) {
+                    Atom targets[4] = {atom_targets_, atom_uri_list_, atom_utf8_, XA_STRING};
+                    XChangeProperty(display_, req->requestor, prop, XA_ATOM, 32, PropModeReplace,
+                                    reinterpret_cast<const unsigned char*>(targets), 4);
+                    reply.property = prop;
+                }
+            } else {
+                if (req->target == atom_utf8_ || req->target == XA_STRING) {
+                    XChangeProperty(display_, req->requestor, prop, req->target, 8, PropModeReplace,
+                                    reinterpret_cast<const unsigned char*>(owned_clipboard_.data()),
+                                    static_cast<int>(owned_clipboard_.size()));
+                    reply.property = prop;
+                } else if (req->target == atom_targets_) {
+                    Atom targets[3] = {atom_targets_, atom_utf8_, XA_STRING};
+                    XChangeProperty(display_, req->requestor, prop, XA_ATOM, 32, PropModeReplace,
+                                    reinterpret_cast<const unsigned char*>(targets), 3);
+                    reply.property = prop;
+                }
             }
             XSendEvent(display_, req->requestor, False, 0, reinterpret_cast<XEvent*>(&reply));
             XFlush(display_);

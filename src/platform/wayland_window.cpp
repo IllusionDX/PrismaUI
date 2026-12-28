@@ -57,6 +57,26 @@ uint32_t evdev_to_keycode(uint32_t k) {
         case KEY_DOWN:      return key::Down;
         case KEY_HOME:      return key::Home;
         case KEY_END:       return key::End;
+        case KEY_PAGEUP:    return key::PageUp;
+        case KEY_PAGEDOWN:  return key::PageDown;
+        case KEY_INSERT:    return key::Insert;
+        case KEY_LEFTSHIFT:
+        case KEY_RIGHTSHIFT: return key::Shift;
+        case KEY_LEFTCTRL:
+        case KEY_RIGHTCTRL: return key::Control;
+        case KEY_LEFTALT:
+        case KEY_RIGHTALT:  return key::Alt;
+        case KEY_LEFTBRACE:  return key::BracketLeft;
+        case KEY_RIGHTBRACE: return key::BracketRight;
+        case KEY_BACKSLASH:  return key::Backslash;
+        case KEY_MINUS:      return key::Minus;
+        case KEY_EQUAL:      return key::Equal;
+        case KEY_COMMA:      return key::Comma;
+        case KEY_DOT:        return key::Period;
+        case KEY_SLASH:      return key::Slash;
+        case KEY_SEMICOLON:  return key::Semicolon;
+        case KEY_APOSTROPHE: return key::Quote;
+        case KEY_GRAVE:      return key::Backquote;
         case KEY_0: return '0'; case KEY_1: return '1';
         case KEY_2: return '2'; case KEY_3: return '3';
         case KEY_4: return '4'; case KEY_5: return '5';
