@@ -269,6 +269,31 @@ bool X11Window::init_common(int dip_w, int dip_h, ::Window parent, bool embedded
         XChangeProperty(display_, window_, net_wm_name, atom_utf8_, 8, PropModeReplace,
                         reinterpret_cast<const unsigned char*>(title.c_str()),
                         static_cast<int>(title.size()));
+
+        if (decorations_ == WindowDecorations::ClientSide || kind_ == WindowKind::PopUp) {
+            struct MotifHints {
+                unsigned long flags;
+                unsigned long functions;
+                unsigned long decorations;
+                long input_mode;
+                unsigned long status;
+            } hints{2UL, 0UL, 0UL, 0L, 0UL};
+            Atom motif = XInternAtom(display_, "_MOTIF_WM_HINTS", False);
+            XChangeProperty(display_, window_, motif, motif, 32, PropModeReplace,
+                            reinterpret_cast<const unsigned char*>(&hints), 5);
+        }
+        if (kind_ == WindowKind::FloatingUtility) {
+            Atom wm_type = XInternAtom(display_, "_NET_WM_WINDOW_TYPE", False);
+            Atom util_type = XInternAtom(display_, "_NET_WM_WINDOW_TYPE_UTILITY", False);
+            XChangeProperty(display_, window_, wm_type, XA_ATOM, 32, PropModeReplace,
+                            reinterpret_cast<const unsigned char*>(&util_type), 1);
+        }
+        if (always_on_top_) {
+            Atom wm_state = XInternAtom(display_, "_NET_WM_STATE", False);
+            Atom above = XInternAtom(display_, "_NET_WM_STATE_ABOVE", False);
+            XChangeProperty(display_, window_, wm_state, XA_ATOM, 32, PropModeReplace,
+                            reinterpret_cast<const unsigned char*>(&above), 1);
+        }
     }
 
     // Advertise XDND v5 support
@@ -286,6 +311,12 @@ bool X11Window::init_common(int dip_w, int dip_h, ::Window parent, bool embedded
 
     open_ = true;
     return true;
+}
+
+void X11Window::configure_window_style(WindowDecorations decorations, WindowKind kind, bool always_on_top) {
+    decorations_ = decorations;
+    kind_ = kind;
+    always_on_top_ = always_on_top;
 }
 
 bool X11Window::create_toplevel(const std::string& title, int dip_w, int dip_h, PlatformWindowCallbacks cbs) {
@@ -318,6 +349,90 @@ void X11Window::show() {
 void X11Window::close() {
     open_ = false;
     wake_event_loop();
+}
+
+void X11Window::minimize() {
+    if (display_ && window_ && !is_child_) {
+        XIconifyWindow(display_, window_, DefaultScreen(display_));
+        XFlush(display_);
+    }
+}
+
+void X11Window::toggle_maximize() {
+    if (!display_ || !window_ || is_child_) return;
+    XEvent xev{};
+    xev.xclient.type = ClientMessage;
+    xev.xclient.serial = 0;
+    xev.xclient.send_event = True;
+    xev.xclient.display = display_;
+    xev.xclient.window = window_;
+    xev.xclient.message_type = XInternAtom(display_, "_NET_WM_STATE", False);
+    xev.xclient.format = 32;
+    xev.xclient.data.l[0] = 2; // _NET_WM_STATE_TOGGLE
+    xev.xclient.data.l[1] = static_cast<long>(XInternAtom(display_, "_NET_WM_STATE_MAXIMIZED_HORZ", False));
+    xev.xclient.data.l[2] = static_cast<long>(XInternAtom(display_, "_NET_WM_STATE_MAXIMIZED_VERT", False));
+    xev.xclient.data.l[3] = 1;
+    XSendEvent(display_, DefaultRootWindow(display_), False,
+               SubstructureRedirectMask | SubstructureNotifyMask, &xev);
+    XFlush(display_);
+}
+
+void X11Window::start_system_move() {
+    if (!display_ || !window_ || is_child_) return;
+    ::Window root_ret = 0, child_ret = 0;
+    int rx = 0, ry = 0, wx = 0, wy = 0;
+    unsigned int mask = 0;
+    XQueryPointer(display_, window_, &root_ret, &child_ret, &rx, &ry, &wx, &wy, &mask);
+    XUngrabPointer(display_, CurrentTime);
+
+    XEvent xev{};
+    xev.xclient.type = ClientMessage;
+    xev.xclient.display = display_;
+    xev.xclient.window = window_;
+    xev.xclient.message_type = XInternAtom(display_, "_NET_WM_MOVERESIZE", False);
+    xev.xclient.format = 32;
+    xev.xclient.data.l[0] = rx;
+    xev.xclient.data.l[1] = ry;
+    xev.xclient.data.l[2] = 8; // _NET_WM_MOVERESIZE_MOVE
+    xev.xclient.data.l[3] = Button1;
+    xev.xclient.data.l[4] = 1;
+    XSendEvent(display_, DefaultRootWindow(display_), False,
+               SubstructureRedirectMask | SubstructureNotifyMask, &xev);
+    XFlush(display_);
+}
+
+void X11Window::set_pointer_lock(bool locked) {
+    if (pointer_locked_ == locked) return;
+    pointer_locked_ = locked;
+    if (!display_ || !window_) return;
+    if (locked) {
+        pointer_lock_anchor_x_ = static_cast<int>(std::lround(last_mouse_.x * dpi_scale_));
+        pointer_lock_anchor_y_ = static_cast<int>(std::lround(last_mouse_.y * dpi_scale_));
+        if (hidden_xcursor_) XDefineCursor(display_, window_, hidden_xcursor_);
+        XGrabPointer(display_, window_, False,
+                     ButtonPressMask | ButtonReleaseMask | PointerMotionMask,
+                     GrabModeAsync, GrabModeAsync, window_, hidden_xcursor_, CurrentTime);
+    } else {
+        XUngrabPointer(display_, CurrentTime);
+        CursorKind restore = cursor_;
+        cursor_ = static_cast<CursorKind>(255);
+        set_cursor(restore);
+    }
+    XFlush(display_);
+}
+
+std::vector<MonitorInfo> X11Window::monitors() const {
+    if (!display_) return PlatformWindow::monitors();
+    int scr = DefaultScreen(display_);
+    MonitorInfo m{};
+    m.name = "X11 Screen " + std::to_string(scr);
+    m.bounds_px = {0.0f, 0.0f,
+                   static_cast<float>(DisplayWidth(display_, scr)),
+                   static_cast<float>(DisplayHeight(display_, scr))};
+    m.work_area_px = m.bounds_px;
+    m.dpi_scale = dpi_scale_;
+    m.is_primary = true;
+    return {m};
 }
 
 void X11Window::set_cursor(CursorKind kind) {
@@ -747,9 +862,27 @@ void X11Window::handle_xi2_event(const void* cookie_data, int evtype) {
             cbs_.on_mouse_up(mue);
         }
     } else if (evtype == XI_Motion) {
-        Vec2 delta = has_last_mouse_ ? (pos - last_mouse_) : Vec2{};
-        last_mouse_ = pos;
-        has_last_mouse_ = true;
+        Vec2 delta{};
+        if (pointer_locked_) {
+            int ix = static_cast<int>(std::lround(xie->event_x));
+            int iy = static_cast<int>(std::lround(xie->event_y));
+            if (ignore_next_warp_ && ix == pointer_lock_anchor_x_ && iy == pointer_lock_anchor_y_) {
+                ignore_next_warp_ = false;
+                return;
+            }
+            delta = {
+                static_cast<float>(ix - pointer_lock_anchor_x_) / dpi_scale_,
+                static_cast<float>(iy - pointer_lock_anchor_y_) / dpi_scale_
+            };
+            ignore_next_warp_ = true;
+            XWarpPointer(display_, kX11None, window_, 0, 0, 0, 0, pointer_lock_anchor_x_, pointer_lock_anchor_y_);
+            XFlush(display_);
+            pos = last_mouse_;
+        } else {
+            delta = has_last_mouse_ ? (pos - last_mouse_) : Vec2{};
+            last_mouse_ = pos;
+            has_last_mouse_ = true;
+        }
         if (cbs_.on_mouse_move) {
             MouseMoveEvent mme{};
             mme.position = pos;
@@ -831,9 +964,25 @@ void X11Window::handle_event(XEvent& ev) {
         }
         case MotionNotify: {
             Vec2 pos{ev.xmotion.x / dpi_scale_, ev.xmotion.y / dpi_scale_};
-            Vec2 delta = has_last_mouse_ ? (pos - last_mouse_) : Vec2{};
-            last_mouse_ = pos;
-            has_last_mouse_ = true;
+            Vec2 delta{};
+            if (pointer_locked_) {
+                if (ignore_next_warp_ && ev.xmotion.x == pointer_lock_anchor_x_ && ev.xmotion.y == pointer_lock_anchor_y_) {
+                    ignore_next_warp_ = false;
+                    break;
+                }
+                delta = {
+                    static_cast<float>(ev.xmotion.x - pointer_lock_anchor_x_) / dpi_scale_,
+                    static_cast<float>(ev.xmotion.y - pointer_lock_anchor_y_) / dpi_scale_
+                };
+                ignore_next_warp_ = true;
+                XWarpPointer(display_, kX11None, window_, 0, 0, 0, 0, pointer_lock_anchor_x_, pointer_lock_anchor_y_);
+                XFlush(display_);
+                pos = last_mouse_;
+            } else {
+                delta = has_last_mouse_ ? (pos - last_mouse_) : Vec2{};
+                last_mouse_ = pos;
+                has_last_mouse_ = true;
+            }
             MouseMoveEvent mme{};
             mme.position = pos;
             mme.delta = delta;

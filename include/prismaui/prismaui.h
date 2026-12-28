@@ -8,6 +8,7 @@
 #include "prismaui/core/types.h"
 #include "prismaui/gfx/gpu_context.h"
 #include "prismaui/gfx/msdf_atlas.h"
+#include "prismaui/gfx/path.h"
 #include "prismaui/gfx/scene.h"
 #include "prismaui/input/actions.h"
 #include "prismaui/input/dnd.h"

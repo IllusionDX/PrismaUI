@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <unordered_map>
 #include <vector>
 #include "renderer.h"
@@ -58,6 +59,17 @@ private:
         Rect phys_bounds{};
     };
 
+    struct LayerFrame {
+        uint32_t* saved_pixels = nullptr;
+        bool saved_in_layer = false;
+        int x0 = 0;
+        int y0 = 0;
+        int x1 = 0;
+        int y1 = 0;
+        float opacity = 1.0f;
+        std::vector<uint32_t> buffer;
+    };
+
     struct ClipMaskPx {
         Rect scissor{};
         Rect r0_rect{};
@@ -72,13 +84,15 @@ private:
     };
 
     void release_dib();
-    CmdSnapshot snapshot_command(const SceneCommand& cmd, float dpi_scale) const;
+    CmdSnapshot snapshot_command(const SceneCommand& cmd, const Scene& scene, float dpi_scale) const;
     void draw_quad(const QuadPrimitive& q, const ClipMaskPx& cm, float scale);
     void draw_shadow(const ShadowPrimitive& s, const ClipMaskPx& cm, float scale);
     void draw_texture(const TextureQuadPrimitive& tq, const ClipMaskPx& cm, float scale);
     void draw_msdf_icon(const MsdfIconPrimitive& icon, const ClipMaskPx& cm, float scale);
     void draw_cpu_fb(const CpuFramebufferPrimitive& fb, const ClipMaskPx& cm, float scale);
     void draw_line(const LinePrimitive& ln, const ClipMaskPx& cm, float scale);
+    void draw_triangle_mesh(const TriangleMeshPrimitive& mesh, const std::vector<PathVertex>& verts,
+                            const ClipMaskPx& cm, float scale);
 
     void* hwnd_ = nullptr;
     void* native_display_ = nullptr;
@@ -87,7 +101,9 @@ private:
     void* dib_bitmap_ = nullptr;
     void* old_bitmap_ = nullptr;
     uint32_t* pixels_ = nullptr;
+    bool in_transparent_layer_ = false;
     std::vector<uint32_t> fallback_fb_;
+    std::vector<LayerFrame> layer_stack_;
 
     int width_ = 0;
     int height_ = 0;

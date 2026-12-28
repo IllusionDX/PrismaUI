@@ -44,7 +44,8 @@ inline uint8_t mul_u8(uint8_t a, uint8_t b) {
     return static_cast<uint8_t>((t + (t >> 8)) >> 8);
 }
 
-// Straight-alpha source blend over opaque destination
+// Porter-Duff SrcOver: straight-alpha source over premultiplied-BGRA8 destination.
+// When dst alpha == 255 (main backbuffer), out_a == 255 identically!
 inline void blend_u8(uint32_t& dst_px, uint8_t sr, uint8_t sg, uint8_t sb, uint8_t sa) {
     if (sa == 0) return;
     if (sa == 255) {
@@ -59,10 +60,12 @@ inline void blend_u8(uint32_t& dst_px, uint8_t sr, uint8_t sg, uint8_t sb, uint8
     uint32_t ob = (tb + (tb >> 8)) >> 8;
     uint32_t og = (tg + (tg >> 8)) >> 8;
     uint32_t or_ = (tr + (tr >> 8)) >> 8;
-    dst_px = ob | (og << 8) | (or_ << 16) | 0xFF000000u;
+    uint32_t da = (dst >> 24) & 0xFFu;
+    uint32_t oa = (da == 255u) ? 255u : (sa + (((da * inv + 128u) + ((da * inv + 128u) >> 8)) >> 8));
+    dst_px = ob | (og << 8) | (or_ << 16) | (std::min<uint32_t>(255u, oa) << 24);
 }
 
-// Premultiplied-alpha source blend (avoids double-multiplying RGB * A!)
+// Porter-Duff SrcOver: premultiplied-alpha source over premultiplied-BGRA8 destination.
 inline void blend_premul_u8(uint32_t& dst_px, uint8_t pr, uint8_t pg, uint8_t pb, uint8_t sa) {
     if (sa == 0 && pr == 0 && pg == 0 && pb == 0) return;
     if (sa == 255) {
@@ -77,10 +80,13 @@ inline void blend_premul_u8(uint32_t& dst_px, uint8_t pr, uint8_t pg, uint8_t pb
     uint32_t ob = std::min<uint32_t>(255u, pb + ((tb + (tb >> 8)) >> 8));
     uint32_t og = std::min<uint32_t>(255u, pg + ((tg + (tg >> 8)) >> 8));
     uint32_t or_ = std::min<uint32_t>(255u, pr + ((tr + (tr >> 8)) >> 8));
-    dst_px = ob | (og << 8) | (or_ << 16) | 0xFF000000u;
+    uint32_t da = (dst >> 24) & 0xFFu;
+    uint32_t oa = (da == 255u) ? 255u : (sa + (((da * inv + 128u) + ((da * inv + 128u) >> 8)) >> 8));
+    dst_px = ob | (og << 8) | (or_ << 16) | (std::min<uint32_t>(255u, oa) << 24);
 }
 
-inline void fill_span_u8(uint32_t* row, int x0, int x1, uint8_t sr, uint8_t sg, uint8_t sb, uint8_t sa) {
+inline void fill_span_u8(uint32_t* row, int x0, int x1, uint8_t sr, uint8_t sg, uint8_t sb, uint8_t sa,
+                         bool in_transparent_layer = false) {
     if (x1 <= x0 || sa == 0) return;
     int x = x0;
     if (sa == 255) {
@@ -99,32 +105,34 @@ inline void fill_span_u8(uint32_t* row, int x0, int x1, uint8_t sr, uint8_t sg, 
         return;
     }
 
+    if (!in_transparent_layer) {
 #ifdef PUI_HAS_SSE2
-    const uint16_t inv16 = static_cast<uint16_t>(255u - sa);
-    const __m128i v_zero = _mm_setzero_si128();
-    const __m128i v_inv = _mm_set1_epi16(static_cast<short>(inv16));
-    const __m128i v_src_add = _mm_setr_epi16(
-        static_cast<short>(sb * sa + 128u), static_cast<short>(sg * sa + 128u),
-        static_cast<short>(sr * sa + 128u), static_cast<short>(255u * 255u),
-        static_cast<short>(sb * sa + 128u), static_cast<short>(sg * sa + 128u),
-        static_cast<short>(sr * sa + 128u), static_cast<short>(255u * 255u));
-    const __m128i v_alpha_mask = _mm_set1_epi32(static_cast<int>(0xFF000000u));
+        const uint16_t inv16 = static_cast<uint16_t>(255u - sa);
+        const __m128i v_zero = _mm_setzero_si128();
+        const __m128i v_inv = _mm_set1_epi16(static_cast<short>(inv16));
+        const __m128i v_src_add = _mm_setr_epi16(
+            static_cast<short>(sb * sa + 128u), static_cast<short>(sg * sa + 128u),
+            static_cast<short>(sr * sa + 128u), static_cast<short>(255u * 255u),
+            static_cast<short>(sb * sa + 128u), static_cast<short>(sg * sa + 128u),
+            static_cast<short>(sr * sa + 128u), static_cast<short>(255u * 255u));
+        const __m128i v_alpha_mask = _mm_set1_epi32(static_cast<int>(0xFF000000u));
 
-    for (; x + 4 <= x1; x += 4) {
-        __m128i dst = _mm_loadu_si128(reinterpret_cast<const __m128i*>(row + x));
-        __m128i lo = _mm_unpacklo_epi8(dst, v_zero);
-        __m128i hi = _mm_unpackhi_epi8(dst, v_zero);
+        for (; x + 4 <= x1; x += 4) {
+            __m128i dst = _mm_loadu_si128(reinterpret_cast<const __m128i*>(row + x));
+            __m128i lo = _mm_unpacklo_epi8(dst, v_zero);
+            __m128i hi = _mm_unpackhi_epi8(dst, v_zero);
 
-        __m128i tlo = _mm_add_epi16(_mm_mullo_epi16(lo, v_inv), v_src_add);
-        __m128i thi = _mm_add_epi16(_mm_mullo_epi16(hi, v_inv), v_src_add);
+            __m128i tlo = _mm_add_epi16(_mm_mullo_epi16(lo, v_inv), v_src_add);
+            __m128i thi = _mm_add_epi16(_mm_mullo_epi16(hi, v_inv), v_src_add);
 
-        tlo = _mm_srli_epi16(_mm_add_epi16(tlo, _mm_srli_epi16(tlo, 8)), 8);
-        thi = _mm_srli_epi16(_mm_add_epi16(thi, _mm_srli_epi16(thi, 8)), 8);
+            tlo = _mm_srli_epi16(_mm_add_epi16(tlo, _mm_srli_epi16(tlo, 8)), 8);
+            thi = _mm_srli_epi16(_mm_add_epi16(thi, _mm_srli_epi16(thi, 8)), 8);
 
-        __m128i packed = _mm_or_si128(_mm_packus_epi16(tlo, thi), v_alpha_mask);
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(row + x), packed);
-    }
+            __m128i packed = _mm_or_si128(_mm_packus_epi16(tlo, thi), v_alpha_mask);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(row + x), packed);
+        }
 #endif
+    }
     for (; x < x1; ++x) {
         blend_u8(row[x], sr, sg, sb, sa);
     }
@@ -289,7 +297,7 @@ uint32_t SoftwareBackend::pixel_bgra(int x, int y) const {
     return pixels_[static_cast<size_t>(y) * width_ + x];
 }
 
-SoftwareBackend::CmdSnapshot SoftwareBackend::snapshot_command(const SceneCommand& cmd, float dpi_scale) const {
+SoftwareBackend::CmdSnapshot SoftwareBackend::snapshot_command(const SceneCommand& cmd, const Scene& scene, float dpi_scale) const {
     CmdSnapshot snap{};
     uint64_t h = 14695981039346656037ull;
     h = hash_bytes(h, &cmd.kind, sizeof(cmd.kind));
@@ -331,15 +339,24 @@ SoftwareBackend::CmdSnapshot SoftwareBackend::snapshot_command(const SceneComman
             h = hash_bytes(h, &s.shadow.blur, sizeof(s.shadow.blur));
             h = hash_bytes(h, &s.shadow.spread, sizeof(s.shadow.spread));
             h = hash_bytes(h, &s.shadow.color, sizeof(s.shadow.color));
-            float blur_px = std::max(0.0f, s.shadow.blur * dpi_scale);
-            float spread_px = s.shadow.spread * dpi_scale;
-            float pad = std::max(0.5f, blur_px * 0.5f) * 3.5f + 2.0f;
-            float bx = (s.bounds.x + s.shadow.offset.x) * dpi_scale - spread_px;
-            float by = (s.bounds.y + s.shadow.offset.y) * dpi_scale - spread_px;
-            float bw = std::max(1.0f, s.bounds.w * dpi_scale + spread_px * 2.0f);
-            float bh = std::max(1.0f, s.bounds.h * dpi_scale + spread_px * 2.0f);
-            Rect b{std::floor(bx - pad), std::floor(by - pad), std::ceil(bw + pad * 2.0f), std::ceil(bh + pad * 2.0f)};
-            snap.phys_bounds = b.intersect(clip_px);
+            h = hash_bytes(h, &s.shadow.inset, sizeof(s.shadow.inset));
+            if (s.shadow.inset) {
+                Rect b{std::floor(s.bounds.x * dpi_scale) - 1.0f,
+                       std::floor(s.bounds.y * dpi_scale) - 1.0f,
+                       std::ceil(s.bounds.w * dpi_scale) + 2.0f,
+                       std::ceil(s.bounds.h * dpi_scale) + 2.0f};
+                snap.phys_bounds = b.intersect(clip_px);
+            } else {
+                float blur_px = std::max(0.0f, s.shadow.blur * dpi_scale);
+                float spread_px = s.shadow.spread * dpi_scale;
+                float pad = std::max(0.5f, blur_px * 0.5f) * 3.5f + 2.0f;
+                float bx = (s.bounds.x + s.shadow.offset.x) * dpi_scale - spread_px;
+                float by = (s.bounds.y + s.shadow.offset.y) * dpi_scale - spread_px;
+                float bw = std::max(1.0f, s.bounds.w * dpi_scale + spread_px * 2.0f);
+                float bh = std::max(1.0f, s.bounds.h * dpi_scale + spread_px * 2.0f);
+                Rect b{std::floor(bx - pad), std::floor(by - pad), std::ceil(bw + pad * 2.0f), std::ceil(bh + pad * 2.0f)};
+                snap.phys_bounds = b.intersect(clip_px);
+            }
             break;
         }
         case PrimitiveKind::TextureQuad: {
@@ -397,6 +414,38 @@ SoftwareBackend::CmdSnapshot SoftwareBackend::snapshot_command(const SceneComman
             snap.phys_bounds = Rect{x0, y0, x1 - x0, y1 - y0}.intersect(clip_px);
             break;
         }
+        case PrimitiveKind::TriangleMesh: {
+            const auto& m = cmd.mesh;
+            h = hash_bytes(h, &m.vertex_count, sizeof(m.vertex_count));
+            const auto& verts = scene.mesh_vertices();
+            if (m.first_vertex + m.vertex_count <= verts.size() && m.vertex_count > 0) {
+                h = hash_bytes(h, verts.data() + m.first_vertex, m.vertex_count * sizeof(PathVertex));
+            }
+            Rect b{
+                std::floor(m.bounds.x * dpi_scale) - 1.0f,
+                std::floor(m.bounds.y * dpi_scale) - 1.0f,
+                std::ceil(m.bounds.w * dpi_scale) + 2.0f,
+                std::ceil(m.bounds.h * dpi_scale) + 2.0f
+            };
+            snap.phys_bounds = b.intersect(clip_px);
+            break;
+        }
+        case PrimitiveKind::PushLayer: {
+            h = hash_bytes(h, &cmd.layer.opacity, sizeof(cmd.layer.opacity));
+            h = hash_bytes(h, &cmd.layer.bounds, sizeof(cmd.layer.bounds));
+            Rect b{
+                std::floor(cmd.layer.bounds.x * dpi_scale),
+                std::floor(cmd.layer.bounds.y * dpi_scale),
+                std::ceil(cmd.layer.bounds.w * dpi_scale),
+                std::ceil(cmd.layer.bounds.h * dpi_scale)
+            };
+            snap.phys_bounds = b.intersect(clip_px);
+            break;
+        }
+        case PrimitiveKind::PopLayer: {
+            snap.phys_bounds = clip_px;
+            break;
+        }
         case PrimitiveKind::CustomGpuDraw: {
             h = 0;
             Rect b{cmd.custom_bounds.x * dpi_scale, cmd.custom_bounds.y * dpi_scale,
@@ -420,10 +469,11 @@ void SoftwareBackend::render(const Scene& scene, Color clear_color, float dpi_sc
     const Rect full_rect{0.0f, 0.0f, static_cast<float>(width_), static_cast<float>(height_)};
 
     const auto& cmds = scene.commands();
+    const auto& mesh_verts = scene.mesh_vertices();
     curr_snapshots_.clear();
     curr_snapshots_.reserve(cmds.size());
     for (const auto& cmd : cmds) {
-        curr_snapshots_.push_back(snapshot_command(cmd, dpi_scale));
+        curr_snapshots_.push_back(snapshot_command(cmd, scene, dpi_scale));
     }
 
     Rect dirty{};
@@ -462,7 +512,63 @@ void SoftwareBackend::render(const Scene& scene, Color clear_color, float dpi_sc
         std::fill(row + dx0, row + dx1, clear_px);
     }
 
+    uint32_t* root_pixels = pixels_;
+    in_transparent_layer_ = false;
+    layer_stack_.clear();
+
+    auto pop_one_layer = [&]() {
+        if (layer_stack_.empty()) return;
+        LayerFrame lf = std::move(layer_stack_.back());
+        layer_stack_.pop_back();
+        pixels_ = lf.saved_pixels;
+        in_transparent_layer_ = lf.saved_in_layer;
+
+        const uint8_t op_u8 = to_u8(lf.opacity);
+        if (op_u8 == 0 || lf.x1 <= lf.x0 || lf.y1 <= lf.y0) return;
+
+        for (int y = lf.y0; y < lf.y1; ++y) {
+            const uint32_t* src_row = lf.buffer.data() + static_cast<size_t>(y) * width_;
+            uint32_t* dst_row = pixels_ + static_cast<size_t>(y) * width_;
+            for (int x = lf.x0; x < lf.x1; ++x) {
+                const uint32_t spx = src_row[x];
+                if (spx == 0) continue;
+                const uint8_t pb = mul_u8(static_cast<uint8_t>(spx & 0xFFu), op_u8);
+                const uint8_t pg = mul_u8(static_cast<uint8_t>((spx >> 8) & 0xFFu), op_u8);
+                const uint8_t pr = mul_u8(static_cast<uint8_t>((spx >> 16) & 0xFFu), op_u8);
+                const uint8_t pa = mul_u8(static_cast<uint8_t>((spx >> 24) & 0xFFu), op_u8);
+                blend_premul_u8(dst_row[x], pr, pg, pb, pa);
+            }
+        }
+    };
+
     for (const auto& cmd : cmds) {
+        if (cmd.kind == PrimitiveKind::PushLayer) {
+            Rect lb_px{
+                cmd.layer.bounds.x * dpi_scale, cmd.layer.bounds.y * dpi_scale,
+                cmd.layer.bounds.w * dpi_scale, cmd.layer.bounds.h * dpi_scale
+            };
+            Rect eff_px = lb_px.intersect(dirty);
+            LayerFrame lf{};
+            lf.saved_pixels = pixels_;
+            lf.saved_in_layer = in_transparent_layer_;
+            lf.opacity = cmd.layer.opacity;
+            if (!eff_px.empty()) {
+                lf.x0 = std::max(0, static_cast<int>(std::floor(eff_px.x)));
+                lf.y0 = std::max(0, static_cast<int>(std::floor(eff_px.y)));
+                lf.x1 = std::min(width_, static_cast<int>(std::ceil(eff_px.right())));
+                lf.y1 = std::min(height_, static_cast<int>(std::ceil(eff_px.bottom())));
+            }
+            lf.buffer.resize(static_cast<size_t>(width_) * static_cast<size_t>(height_), 0u);
+            layer_stack_.push_back(std::move(lf));
+            pixels_ = layer_stack_.back().buffer.data();
+            in_transparent_layer_ = true;
+            continue;
+        }
+        if (cmd.kind == PrimitiveKind::PopLayer) {
+            pop_one_layer();
+            continue;
+        }
+
         Rect orig_clip_px{
             cmd.clip.x * dpi_scale, cmd.clip.y * dpi_scale,
             cmd.clip.w * dpi_scale, cmd.clip.h * dpi_scale
@@ -503,6 +609,9 @@ void SoftwareBackend::render(const Scene& scene, Color clear_color, float dpi_sc
             case PrimitiveKind::Line:
                 draw_line(cmd.line, cm, dpi_scale);
                 break;
+            case PrimitiveKind::TriangleMesh:
+                draw_triangle_mesh(cmd.mesh, mesh_verts, cm, dpi_scale);
+                break;
             case PrimitiveKind::CustomGpuDraw:
                 if (cmd.custom_draw) {
                     Rect b_px = {
@@ -512,8 +621,17 @@ void SoftwareBackend::render(const Scene& scene, Color clear_color, float dpi_sc
                     cmd.custom_draw(*this, b_px, clip_px);
                 }
                 break;
+            case PrimitiveKind::PushLayer:
+            case PrimitiveKind::PopLayer:
+                break;
         }
     }
+
+    while (!layer_stack_.empty()) {
+        pop_one_layer();
+    }
+    pixels_ = root_pixels;
+    in_transparent_layer_ = false;
 }
 
 void SoftwareBackend::draw_quad(const QuadPrimitive& q, const ClipMaskPx& cm, float scale) {
@@ -559,7 +677,8 @@ void SoftwareBackend::draw_quad(const QuadPrimitive& q, const ClipMaskPx& cm, fl
     if (max_r <= 0.25f && !has_border && !has_rounded_clip && q.gradient != GradientDirection::Horizontal) {
         if (q.gradient == GradientDirection::None) {
             for (int y = iy0; y < iy1; ++y) {
-                fill_span_u8(pixels_ + static_cast<size_t>(y) * width_, ix0, ix1, sr_u8, sg_u8, sb_u8, sa_u8);
+                fill_span_u8(pixels_ + static_cast<size_t>(y) * width_, ix0, ix1,
+                             sr_u8, sg_u8, sb_u8, sa_u8, in_transparent_layer_);
             }
             return;
         }
@@ -570,7 +689,7 @@ void SoftwareBackend::draw_quad(const QuadPrimitive& q, const ClipMaskPx& cm, fl
             uint8_t g = to_u8(q.background.g + (q.background_end.g - q.background.g) * gt);
             uint8_t b = to_u8(q.background.b + (q.background_end.b - q.background.b) * gt);
             uint8_t a = to_u8(q.background.a + (q.background_end.a - q.background.a) * gt);
-            fill_span_u8(pixels_ + static_cast<size_t>(y) * width_, ix0, ix1, r, g, b, a);
+            fill_span_u8(pixels_ + static_cast<size_t>(y) * width_, ix0, ix1, r, g, b, a, in_transparent_layer_);
         }
         return;
     }
@@ -643,7 +762,7 @@ void SoftwareBackend::draw_quad(const QuadPrimitive& q, const ClipMaskPx& cm, fl
 
         if (y >= safe_y0 && y < safe_y1 && safe_x1 > safe_x0 && q.gradient != GradientDirection::Horizontal) {
             draw_sdf_span(row, ix0, safe_x0, y, py, row_r, row_g, row_b, row_a);
-            fill_span_u8(row, safe_x0, safe_x1, row_r, row_g, row_b, row_a);
+            fill_span_u8(row, safe_x0, safe_x1, row_r, row_g, row_b, row_a, in_transparent_layer_);
             draw_sdf_span(row, safe_x1, ix1, y, py, row_r, row_g, row_b, row_a);
         } else {
             draw_sdf_span(row, ix0, ix1, y, py, row_r, row_g, row_b, row_a);
@@ -652,12 +771,80 @@ void SoftwareBackend::draw_quad(const QuadPrimitive& q, const ClipMaskPx& cm, fl
 }
 
 void SoftwareBackend::draw_shadow(const ShadowPrimitive& sp, const ClipMaskPx& cm, float scale) {
+    const uint8_t sr = to_u8(sp.shadow.color.r);
+    const uint8_t sg = to_u8(sp.shadow.color.g);
+    const uint8_t sb = to_u8(sp.shadow.color.b);
+    const uint8_t sa = to_u8(sp.shadow.color.a);
+    if (sa == 0) return;
+
     float blur_px = std::max(0.0f, sp.shadow.blur * scale);
     float spread_px = sp.shadow.spread * scale;
     float sigma = std::max(0.5f, blur_px * 0.5f);
     float inv_sigma = 1.0f / (sigma * 1.15f);
-    float pad = sigma * 3.5f + 2.0f;
+    const ShadowLut& lut = shadow_lut();
+    const bool has_rclip = cm.has_any_rounded();
 
+    if (sp.shadow.inset) {
+        // Inner sunken shadow clipped strictly to `sp.bounds` (with `sp.corner_radii`)
+        const float ox = sp.bounds.x * scale;
+        const float oy = sp.bounds.y * scale;
+        const float ow = sp.bounds.w * scale;
+        const float oh = sp.bounds.h * scale;
+        int ix0 = std::max(0, static_cast<int>(std::floor(std::max(ox, cm.scissor.x))));
+        int iy0 = std::max(0, static_cast<int>(std::floor(std::max(oy, cm.scissor.y))));
+        int ix1 = std::min(width_, static_cast<int>(std::ceil(std::min(ox + ow, cm.scissor.right()))));
+        int iy1 = std::min(height_, static_cast<int>(std::ceil(std::min(oy + oh, cm.scissor.bottom()))));
+        if (ix1 <= ix0 || iy1 <= iy0) return;
+
+        const float or_tr = sp.corner_radii.tr * scale;
+        const float or_br = sp.corner_radii.br * scale;
+        const float or_tl = sp.corner_radii.tl * scale;
+        const float or_bl = sp.corner_radii.bl * scale;
+        const float ocx = ox + ow * 0.5f;
+        const float ocy = oy + oh * 0.5f;
+        const float ohx = ow * 0.5f;
+        const float ohy = oh * 0.5f;
+
+        // Cavity box shifted by `offset` and shrunk by `spread`
+        const float cx0 = ox + sp.shadow.offset.x * scale + spread_px;
+        const float cy0 = oy + sp.shadow.offset.y * scale + spread_px;
+        const float cw  = std::max(0.0f, ow - spread_px * 2.0f);
+        const float ch  = std::max(0.0f, oh - spread_px * 2.0f);
+        const float ccx = cx0 + cw * 0.5f;
+        const float ccy = cy0 + ch * 0.5f;
+        const float chx = cw * 0.5f;
+        const float chy = ch * 0.5f;
+        const float cr_tr = std::max(0.0f, or_tr - spread_px);
+        const float cr_br = std::max(0.0f, or_br - spread_px);
+        const float cr_tl = std::max(0.0f, or_tl - spread_px);
+        const float cr_bl = std::max(0.0f, or_bl - spread_px);
+
+        for (int y = iy0; y < iy1; ++y) {
+            uint32_t* row = pixels_ + static_cast<size_t>(y) * width_;
+            const float fy = static_cast<float>(y) + 0.5f;
+            for (int x = ix0; x < ix1; ++x) {
+                const float fx = static_cast<float>(x) + 0.5f;
+                uint8_t clip_cov = has_rclip ? cm.coverage(fx, fy) : 255u;
+                if (clip_cov == 0u) continue;
+
+                const float d_outer = sd_rounded_box4(fx - ocx, fy - ocy, ohx, ohy, or_tr, or_br, or_tl, or_bl);
+                if (d_outer >= 0.5f) continue;
+                const uint8_t outer_cov = (d_outer <= -0.5f)
+                    ? 255u
+                    : static_cast<uint8_t>((0.5f - d_outer) * 255.0f + 0.5f);
+
+                const float d_cav = sd_rounded_box4(fx - ccx, fy - ccy, chx, chy, cr_tr, cr_br, cr_tl, cr_bl);
+                // lut(-u) evaluates 0.5 + 0.5*tanh(u): 255 outside/near cavity edge, fading to 0 deep inside!
+                const uint8_t t = lut.lookup(-d_cav * inv_sigma);
+                if (t == 0u) continue;
+                const uint8_t eff_a = mul_u8(mul_u8(sa, t), mul_u8(outer_cov, clip_cov));
+                blend_u8(row[x], sr, sg, sb, eff_a);
+            }
+        }
+        return;
+    }
+
+    float pad = sigma * 3.5f + 2.0f;
     float bx = (sp.bounds.x + sp.shadow.offset.x) * scale - spread_px;
     float by = (sp.bounds.y + sp.shadow.offset.y) * scale - spread_px;
     float bw = std::max(1.0f, sp.bounds.w * scale + spread_px * 2.0f);
@@ -680,21 +867,12 @@ void SoftwareBackend::draw_shadow(const ShadowPrimitive& sp, const ClipMaskPx& c
     float hx = bw * 0.5f;
     float hy = bh * 0.5f;
 
-    const uint8_t sr = to_u8(sp.shadow.color.r);
-    const uint8_t sg = to_u8(sp.shadow.color.g);
-    const uint8_t sb = to_u8(sp.shadow.color.b);
-    const uint8_t sa = to_u8(sp.shadow.color.a);
-    if (sa == 0) return;
-
-    const bool has_rclip = cm.has_any_rounded();
     float core_inset = max_r + sigma * 3.5f;
     int core_x0 = std::clamp(static_cast<int>(std::ceil(bx + core_inset)), ix0, ix1);
     int core_x1 = std::clamp(static_cast<int>(std::floor(bx + bw - core_inset)), core_x0, ix1);
     int core_y0 = std::clamp(static_cast<int>(std::ceil(by + core_inset)), iy0, iy1);
     int core_y1 = std::clamp(static_cast<int>(std::floor(by + bh - core_inset)), core_y0, iy1);
     if (has_rclip) { core_x1 = core_x0; }
-
-    const ShadowLut& lut = shadow_lut();
 
     auto shadow_span = [&](uint32_t* row, int sx0, int sx1, int y, float py) {
         float fy = static_cast<float>(y) + 0.5f;
@@ -714,7 +892,7 @@ void SoftwareBackend::draw_shadow(const ShadowPrimitive& sp, const ClipMaskPx& c
         float py = (static_cast<float>(y) + 0.5f) - cy;
         if (y >= core_y0 && y < core_y1 && core_x1 > core_x0) {
             shadow_span(row, ix0, core_x0, y, py);
-            fill_span_u8(row, core_x0, core_x1, sr, sg, sb, sa);
+            fill_span_u8(row, core_x0, core_x1, sr, sg, sb, sa, in_transparent_layer_);
             shadow_span(row, core_x1, ix1, y, py);
         } else {
             shadow_span(row, ix0, ix1, y, py);
@@ -956,6 +1134,91 @@ void SoftwareBackend::draw_line(const LinePrimitive& ln, const ClipMaskPx& cm, f
             float cov = std::clamp(half_t + 0.5f - dist, 0.0f, 1.0f);
             if (cov > 0.001f) {
                 blend_u8(dst_row[x], lr, lg, lb, mul_u8(mul_u8(la, to_u8(cov)), clip_cov));
+            }
+        }
+    }
+}
+
+void SoftwareBackend::draw_triangle_mesh(const TriangleMeshPrimitive& mesh,
+                                         const std::vector<PathVertex>& verts,
+                                         const ClipMaskPx& cm, float scale) {
+    if (mesh.vertex_count < 3 || mesh.first_vertex + mesh.vertex_count > verts.size()) return;
+    const bool has_rclip = cm.has_any_rounded();
+
+    for (uint32_t i = mesh.first_vertex; i + 2 < mesh.first_vertex + mesh.vertex_count; i += 3) {
+        PathVertex v0 = verts[i];
+        PathVertex v1 = verts[i + 1];
+        PathVertex v2 = verts[i + 2];
+        v0.pos = {v0.pos.x * scale, v0.pos.y * scale};
+        v1.pos = {v1.pos.x * scale, v1.pos.y * scale};
+        v2.pos = {v2.pos.x * scale, v2.pos.y * scale};
+
+        float area = (v1.pos.x - v0.pos.x) * (v2.pos.y - v0.pos.y) -
+                     (v1.pos.y - v0.pos.y) * (v2.pos.x - v0.pos.x);
+        if (std::fabs(area) <= 1e-5f) continue;
+        if (area < 0.0f) {
+            std::swap(v1, v2);
+            area = -area;
+        }
+        const float inv_area = 1.0f / area;
+
+        const float min_fx = std::min({v0.pos.x, v1.pos.x, v2.pos.x});
+        const float min_fy = std::min({v0.pos.y, v1.pos.y, v2.pos.y});
+        const float max_fx = std::max({v0.pos.x, v1.pos.x, v2.pos.x});
+        const float max_fy = std::max({v0.pos.y, v1.pos.y, v2.pos.y});
+
+        const int ix0 = std::max(0, static_cast<int>(std::floor(std::max(min_fx, cm.scissor.x))));
+        const int iy0 = std::max(0, static_cast<int>(std::floor(std::max(min_fy, cm.scissor.y))));
+        const int ix1 = std::min(width_, static_cast<int>(std::ceil(std::min(max_fx, cm.scissor.right()))));
+        const int iy1 = std::min(height_, static_cast<int>(std::ceil(std::min(max_fy, cm.scissor.bottom()))));
+        if (ix1 <= ix0 || iy1 <= iy0) continue;
+
+        const bool same_color =
+            (v0.color.r == v1.color.r && v1.color.r == v2.color.r &&
+             v0.color.g == v1.color.g && v1.color.g == v2.color.g &&
+             v0.color.b == v1.color.b && v1.color.b == v2.color.b &&
+             v0.color.a == v1.color.a && v1.color.a == v2.color.a);
+        const uint8_t cr = to_u8(v0.color.r);
+        const uint8_t cg = to_u8(v0.color.g);
+        const uint8_t cb = to_u8(v0.color.b);
+        const uint8_t ca = to_u8(v0.color.a);
+
+        // Top-left fill rule prevents double-blending along shared internal mesh edges!
+        auto is_top_left = [](Vec2 a, Vec2 b) -> bool {
+            const float dy = b.y - a.y;
+            const float dx = b.x - a.x;
+            return (dy < 0.0f) || (std::fabs(dy) <= 1e-6f && dx > 0.0f);
+        };
+        const float bias0 = is_top_left(v1.pos, v2.pos) ? 0.0f : -1e-5f;
+        const float bias1 = is_top_left(v2.pos, v0.pos) ? 0.0f : -1e-5f;
+        const float bias2 = is_top_left(v0.pos, v1.pos) ? 0.0f : -1e-5f;
+
+        for (int y = iy0; y < iy1; ++y) {
+            uint32_t* dst_row = pixels_ + static_cast<size_t>(y) * width_;
+            const float py = static_cast<float>(y) + 0.5f;
+            for (int x = ix0; x < ix1; ++x) {
+                const float px = static_cast<float>(x) + 0.5f;
+                const float w0 = (v2.pos.x - v1.pos.x) * (py - v1.pos.y) - (v2.pos.y - v1.pos.y) * (px - v1.pos.x);
+                const float w1 = (v0.pos.x - v2.pos.x) * (py - v2.pos.y) - (v0.pos.y - v2.pos.y) * (px - v2.pos.x);
+                const float w2 = (v1.pos.x - v0.pos.x) * (py - v0.pos.y) - (v1.pos.y - v0.pos.y) * (px - v0.pos.x);
+                if (w0 < bias0 || w1 < bias1 || w2 < bias2) continue;
+
+                const uint8_t clip_cov = has_rclip ? cm.coverage(px, py) : 255u;
+                if (clip_cov == 0u) continue;
+
+                if (same_color) {
+                    blend_u8(dst_row[x], cr, cg, cb, mul_u8(ca, clip_cov));
+                } else {
+                    const float b0 = w0 * inv_area;
+                    const float b1 = w1 * inv_area;
+                    const float b2 = std::max(0.0f, 1.0f - b0 - b1);
+                    const float a = v0.color.a * b0 + v1.color.a * b1 + v2.color.a * b2;
+                    if (a <= 0.001f) continue;
+                    const float r = v0.color.r * b0 + v1.color.r * b1 + v2.color.r * b2;
+                    const float g = v0.color.g * b0 + v1.color.g * b1 + v2.color.g * b2;
+                    const float b = v0.color.b * b0 + v1.color.b * b1 + v2.color.b * b2;
+                    blend_u8(dst_row[x], to_u8(r), to_u8(g), to_u8(b), mul_u8(to_u8(a), clip_cov));
+                }
             }
         }
     }

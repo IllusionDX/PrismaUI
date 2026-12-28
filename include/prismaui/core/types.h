@@ -55,6 +55,99 @@ struct Rect {
     }
 };
 
+/// 2x3 affine 2D transform matrix:
+///   x' = m00 * x + m01 * y + tx
+///   y' = m10 * x + m11 * y + ty
+struct Affine2D {
+    float m00 = 1.0f;
+    float m01 = 0.0f;
+    float tx  = 0.0f;
+    float m10 = 0.0f;
+    float m11 = 1.0f;
+    float ty  = 0.0f;
+
+    static constexpr Affine2D identity() noexcept { return {}; }
+
+    static constexpr Affine2D translation(float dx, float dy) noexcept {
+        return {1.0f, 0.0f, dx, 0.0f, 1.0f, dy};
+    }
+
+    static constexpr Affine2D scale(float sx, float sy) noexcept {
+        return {sx, 0.0f, 0.0f, 0.0f, sy, 0.0f};
+    }
+
+    static Affine2D rotation(float radians) noexcept {
+        const float c = std::cos(radians);
+        const float s = std::sin(radians);
+        return {c, -s, 0.0f, s, c, 0.0f};
+    }
+
+    static Affine2D rotation_around(float radians, Vec2 pivot) noexcept {
+        const float c = std::cos(radians);
+        const float s = std::sin(radians);
+        return {
+            c, -s, pivot.x - c * pivot.x + s * pivot.y,
+            s,  c, pivot.y - s * pivot.x - c * pivot.y
+        };
+    }
+
+    constexpr Vec2 apply(Vec2 p) const noexcept {
+        return {m00 * p.x + m01 * p.y + tx, m10 * p.x + m11 * p.y + ty};
+    }
+
+    /// Composes `this * child` (applies `child` first, then `this`).
+    constexpr Affine2D then(const Affine2D& child) const noexcept {
+        return {
+            m00 * child.m00 + m01 * child.m10,
+            m00 * child.m01 + m01 * child.m11,
+            m00 * child.tx  + m01 * child.ty + tx,
+            m10 * child.m00 + m11 * child.m10,
+            m10 * child.m01 + m11 * child.m11,
+            m10 * child.tx  + m11 * child.ty + ty
+        };
+    }
+
+    constexpr Affine2D inverse() const noexcept {
+        const float det = m00 * m11 - m01 * m10;
+        if (det > -1e-8f && det < 1e-8f) return identity();
+        const float inv_det = 1.0f / det;
+        const float i00 =  m11 * inv_det;
+        const float i01 = -m01 * inv_det;
+        const float i10 = -m10 * inv_det;
+        const float i11 =  m00 * inv_det;
+        return {
+            i00, i01, -(i00 * tx + i01 * ty),
+            i10, i11, -(i10 * tx + i11 * ty)
+        };
+    }
+
+    bool is_identity() const noexcept {
+        return std::fabs(m00 - 1.0f) <= 1e-5f && std::fabs(m01) <= 1e-5f && std::fabs(tx) <= 1e-5f &&
+               std::fabs(m10) <= 1e-5f && std::fabs(m11 - 1.0f) <= 1e-5f && std::fabs(ty) <= 1e-5f;
+    }
+
+    bool is_axis_aligned() const noexcept {
+        return std::fabs(m01) <= 1e-5f && std::fabs(m10) <= 1e-5f && m00 > 0.0f && m11 > 0.0f;
+    }
+
+    float uniform_scale() const noexcept {
+        return std::sqrt(0.5f * (m00 * m00 + m01 * m01 + m10 * m10 + m11 * m11));
+    }
+
+    Rect apply_aabb(Rect r) const noexcept {
+        if (r.empty()) return {};
+        const Vec2 p0 = apply({r.x, r.y});
+        const Vec2 p1 = apply({r.right(), r.y});
+        const Vec2 p2 = apply({r.right(), r.bottom()});
+        const Vec2 p3 = apply({r.x, r.bottom()});
+        const float min_x = std::min({p0.x, p1.x, p2.x, p3.x});
+        const float min_y = std::min({p0.y, p1.y, p2.y, p3.y});
+        const float max_x = std::max({p0.x, p1.x, p2.x, p3.x});
+        const float max_y = std::max({p0.y, p1.y, p2.y, p3.y});
+        return {min_x, min_y, max_x - min_x, max_y - min_y};
+    }
+};
+
 struct Edges {
     float left = 0.0f;
     float top = 0.0f;
@@ -65,6 +158,10 @@ struct Edges {
     static constexpr Edges xy(float h, float v) { return {h, v, h, v}; }
     constexpr float horizontal() const { return left + right; }
     constexpr float vertical() const { return top + bottom; }
+    constexpr bool any_positive() const { return left > 0.0f || top > 0.0f || right > 0.0f || bottom > 0.0f; }
+    constexpr bool is_uniform() const {
+        return left == top && top == right && right == bottom;
+    }
 };
 
 struct Corners {
@@ -97,7 +194,6 @@ struct Color {
     static constexpr Color transparent() { return {0, 0, 0, 0}; }
 };
 
-// Color helpers: rgb(0x1E1E1E), rgba(0x5B8DD6FF)
 constexpr Color rgb(uint32_t hex) {
     return {
         static_cast<float>((hex >> 16) & 0xFF) / 255.0f,

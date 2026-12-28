@@ -92,6 +92,23 @@ fn fs_main(i: VSOut) -> @location(0) vec4<f32> {
                 singleClipAlpha(i.screen_px, u.outer_clip_rect, u.outer_clip_radii);
     if (clipA <= 0.001) { discard; }
 
+    if (i.params.z > 1.5) {
+        let ohs = i.rect.zw * 0.5;
+        let dOuter = sdRoundedBox4(i.screen_px - (i.rect.xy + ohs), ohs, i.radii);
+        let outerMask = clamp(0.5 - dOuter / 0.75, 0.0, 1.0);
+        if (outerMask <= 0.001) { discard; }
+        var t = 1.0;
+        if (i.inner_rect.z > 0.0 && i.inner_rect.w > 0.0) {
+            let chs = i.inner_rect.zw * 0.5;
+            let cRad = max(i.radii - vec4<f32>(i.params.x), vec4<f32>(0.0));
+            let dCav = sdRoundedBox4(i.screen_px - (i.inner_rect.xy + chs), chs, cRad);
+            let sigma = max(0.5, i.params.y * 0.5);
+            t = clamp(0.5 + 0.5 * tanh(dCav / (sigma * 1.15)), 0.0, 1.0);
+        }
+        let alpha = i.bg_start.a * t * outerMask * clipA;
+        if (alpha <= 0.001) { discard; }
+        return vec4<f32>(i.bg_start.rgb * alpha, alpha);
+    }
     if (i.params.z > 0.5) {
         let hs = i.inner_rect.zw * 0.5;
         let d = sdRoundedBox4(i.screen_px - (i.inner_rect.xy + hs), hs, i.radii);
@@ -674,19 +691,33 @@ void WebGPUBackend::render(const Scene& scene, Color clear_color, float dpi_scal
                 const auto& s = cmd.shadow;
                 float blur = std::max(0.0f, s.shadow.blur * dpi_scale);
                 float spread = s.shadow.spread * dpi_scale;
-                float pad = blur * 2.0f + 2.0f;
-                inner[0] = (s.bounds.x + s.shadow.offset.x) * dpi_scale - spread;
-                inner[1] = (s.bounds.y + s.shadow.offset.y) * dpi_scale - spread;
-                inner[2] = std::max(1.0f, s.bounds.w * dpi_scale + spread * 2.0f);
-                inner[3] = std::max(1.0f, s.bounds.h * dpi_scale + spread * 2.0f);
-                rect[0] = inner[0] - pad; rect[1] = inner[1] - pad;
-                rect[2] = inner[2] + pad * 2.0f; rect[3] = inner[3] + pad * 2.0f;
                 bg0[0] = s.shadow.color.r; bg0[1] = s.shadow.color.g; bg0[2] = s.shadow.color.b; bg0[3] = s.shadow.color.a;
-                rad[0] = std::max(0.0f, s.corner_radii.tr * dpi_scale + spread);
-                rad[1] = std::max(0.0f, s.corner_radii.br * dpi_scale + spread);
-                rad[2] = std::max(0.0f, s.corner_radii.tl * dpi_scale + spread);
-                rad[3] = std::max(0.0f, s.corner_radii.bl * dpi_scale + spread);
-                prm[1] = blur; prm[2] = 1.0f;
+                if (s.shadow.inset) {
+                    rect[0] = s.bounds.x * dpi_scale; rect[1] = s.bounds.y * dpi_scale;
+                    rect[2] = s.bounds.w * dpi_scale; rect[3] = s.bounds.h * dpi_scale;
+                    inner[0] = (s.bounds.x + s.shadow.offset.x) * dpi_scale + spread;
+                    inner[1] = (s.bounds.y + s.shadow.offset.y) * dpi_scale + spread;
+                    inner[2] = std::max(0.0f, s.bounds.w * dpi_scale - spread * 2.0f);
+                    inner[3] = std::max(0.0f, s.bounds.h * dpi_scale - spread * 2.0f);
+                    rad[0] = std::max(0.0f, s.corner_radii.tr * dpi_scale);
+                    rad[1] = std::max(0.0f, s.corner_radii.br * dpi_scale);
+                    rad[2] = std::max(0.0f, s.corner_radii.tl * dpi_scale);
+                    rad[3] = std::max(0.0f, s.corner_radii.bl * dpi_scale);
+                    prm[0] = spread; prm[1] = blur; prm[2] = 2.0f;
+                } else {
+                    float pad = blur * 2.0f + 2.0f;
+                    inner[0] = (s.bounds.x + s.shadow.offset.x) * dpi_scale - spread;
+                    inner[1] = (s.bounds.y + s.shadow.offset.y) * dpi_scale - spread;
+                    inner[2] = std::max(1.0f, s.bounds.w * dpi_scale + spread * 2.0f);
+                    inner[3] = std::max(1.0f, s.bounds.h * dpi_scale + spread * 2.0f);
+                    rect[0] = inner[0] - pad; rect[1] = inner[1] - pad;
+                    rect[2] = inner[2] + pad * 2.0f; rect[3] = inner[3] + pad * 2.0f;
+                    rad[0] = std::max(0.0f, s.corner_radii.tr * dpi_scale + spread);
+                    rad[1] = std::max(0.0f, s.corner_radii.br * dpi_scale + spread);
+                    rad[2] = std::max(0.0f, s.corner_radii.tl * dpi_scale + spread);
+                    rad[3] = std::max(0.0f, s.corner_radii.bl * dpi_scale + spread);
+                    prm[1] = blur; prm[2] = 1.0f;
+                }
             }
             const float x0 = rect[0], y0 = rect[1], x1 = rect[0] + rect[2], y1 = rect[1] + rect[3];
             const float xy[6][2] = {{x0, y0}, {x1, y0}, {x0, y1}, {x1, y0}, {x1, y1}, {x0, y1}};

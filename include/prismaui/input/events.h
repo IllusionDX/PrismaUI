@@ -44,7 +44,17 @@ enum class Role : uint8_t {
     Window,
     Toolbar,
     Dialog,
-    ListItem
+    ListItem,
+    TitleBar
+};
+
+/// Semantic client-side decoration (CSD) hit-test area for custom titlebars and frameless windows.
+enum class WindowControlArea : uint8_t {
+    None = 0,
+    Drag = 1,
+    Minimize = 2,
+    Maximize = 3,
+    Close = 4
 };
 
 enum class MouseButton : uint8_t {
@@ -222,6 +232,7 @@ struct Hitbox {
     bool opaque = true;
 
     Role role = Role::None;
+    WindowControlArea window_control = WindowControlArea::None;
     std::string aria_label;
     std::string key_context;
     std::vector<std::string> key_context_chain; // Outermost -> innermost inherited key contexts
@@ -284,6 +295,18 @@ public:
             }
             hitboxes_.push_back(std::move(hb));
         }
+    }
+
+    WindowControlArea hit_test_window_control(Vec2 pos) const {
+        for (int i = static_cast<int>(hitboxes_.size()) - 1; i >= 0; --i) {
+            const auto& hb = hitboxes_[i];
+            if (!hb.bounds.contains(pos)) continue;
+            if (hb.window_control != WindowControlArea::None) return hb.window_control;
+            if (hb.behavior == HitboxBehavior::BlockMouse || hb.has_pointer_handlers()) {
+                return WindowControlArea::None;
+            }
+        }
+        return WindowControlArea::None;
     }
 
     const Hitbox* top_hit(Vec2 pos) const {

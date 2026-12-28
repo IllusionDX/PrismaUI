@@ -44,7 +44,7 @@ public:
     Div&  name params &  { __VA_ARGS__ return *this; } \
     Div&& name params && { __VA_ARGS__ return std::move(*this); }
 
-    // ---- Identification, FocusHandle, Accessibility, Hitbox Behavior & Interaction ----
+    // ---- Identification, FocusHandle, Accessibility, Window Controls & Hitbox Behavior ----
     PUI_DIV_METHOD(id, (uint64_t stable_id), { id_ = stable_id; })
     PUI_DIV_METHOD(id, (std::string_view stable_name), { id_ = element_id(stable_name); })
     PUI_DIV_METHOD(track_focus, (FocusHandle handle, bool tab_stop = true), {
@@ -54,6 +54,7 @@ public:
         }
     })
     PUI_DIV_METHOD(role, (Role r), { role_ = r; })
+    PUI_DIV_METHOD(window_control, (WindowControlArea area), { window_control_ = area; })
     PUI_DIV_METHOD(aria_label, (std::string label), { aria_label_ = std::move(label); })
     PUI_DIV_METHOD(key_context, (std::string ctx), { key_context_ = std::move(ctx); })
     PUI_DIV_METHOD(tab_stop, (bool focusable = true), { tab_stop_ = focusable; })
@@ -237,10 +238,15 @@ public:
     PUI_DIV_METHOD(letter_spacing, (float dip), { text_letter_spacing_ = dip; })
     PUI_DIV_METHOD(tabular_nums, (bool enabled = true), { text_tabular_nums_ = enabled; })
 
-    // ---- Borders & independent corner radii ----
+    // ---- Borders (uniform & per-side) + independent corner radii ----
     PUI_DIV_METHOD(border, (float width, Color c), { border_width_ = width; border_color_ = c; })
     PUI_DIV_METHOD(border_1, (Color c), { border_width_ = 1.0f; border_color_ = c; })
     PUI_DIV_METHOD(border_2, (Color c), { border_width_ = 2.0f; border_color_ = c; })
+    PUI_DIV_METHOD(border_widths, (Edges widths, Color c), { border_widths_ = widths; border_color_ = c; })
+    PUI_DIV_METHOD(border_t, (float width, Color c), { border_widths_.top = width; border_color_ = c; })
+    PUI_DIV_METHOD(border_r, (float width, Color c), { border_widths_.right = width; border_color_ = c; })
+    PUI_DIV_METHOD(border_b, (float width, Color c), { border_widths_.bottom = width; border_color_ = c; })
+    PUI_DIV_METHOD(border_l, (float width, Color c), { border_widths_.left = width; border_color_ = c; })
 
     PUI_DIV_METHOD(rounded, (float radius), { corners_ = Corners::all(radius); })
     PUI_DIV_METHOD(rounded_none, (), { corners_ = Corners::all(0.0f); })
@@ -255,15 +261,21 @@ public:
     PUI_DIV_METHOD(rounded_r, (float r), { corners_.tr = r; corners_.br = r; })
     PUI_DIV_METHOD(rounded_corners, (float tl, float tr, float br, float bl), { corners_ = {tl, tr, br, bl}; })
 
-    // ---- Analytical SDF drop shadows ----
+    // ---- Analytical SDF outer & inset shadows ----
     PUI_DIV_METHOD(shadow, (ShadowSpec s), { shadow_ = s; })
-    PUI_DIV_METHOD(shadow_sm, (), { shadow_ = {{0.0f, 1.0f}, 3.0f, 0.0f, {0, 0, 0, 0.35f}}; })
-    PUI_DIV_METHOD(shadow_md, (), { shadow_ = {{0.0f, 4.0f}, 10.0f, -1.0f, {0, 0, 0, 0.42f}}; })
-    PUI_DIV_METHOD(shadow_lg, (), { shadow_ = {{0.0f, 8.0f}, 20.0f, -2.0f, {0, 0, 0, 0.48f}}; })
-    PUI_DIV_METHOD(shadow_xl, (), { shadow_ = {{0.0f, 14.0f}, 32.0f, -4.0f, {0, 0, 0, 0.55f}}; })
+    PUI_DIV_METHOD(shadow_sm, (), { shadow_ = {{0.0f, 1.0f}, 3.0f, 0.0f, {0, 0, 0, 0.35f}, false}; })
+    PUI_DIV_METHOD(shadow_md, (), { shadow_ = {{0.0f, 4.0f}, 10.0f, -1.0f, {0, 0, 0, 0.42f}, false}; })
+    PUI_DIV_METHOD(shadow_lg, (), { shadow_ = {{0.0f, 8.0f}, 20.0f, -2.0f, {0, 0, 0, 0.48f}, false}; })
+    PUI_DIV_METHOD(shadow_xl, (), { shadow_ = {{0.0f, 14.0f}, 32.0f, -4.0f, {0, 0, 0, 0.55f}, false}; })
+    PUI_DIV_METHOD(shadow_inset, (Vec2 offset, float blur, float spread, Color color), {
+        inset_shadow_ = {offset, blur, spread, color, true};
+    })
 
-    // ---- Opacity, clipping, low-level 2D scroll offset, pixel-snapping & damping transitions ----
+    // ---- Opacity, isolated group-opacity compositing layers, 2D affine transforms, clipping & transitions ----
     PUI_DIV_METHOD(opacity, (float a), { opacity_ = a; })
+    PUI_DIV_METHOD(layer_opacity, (float a), { layer_opacity_ = a; use_compositing_layer_ = true; })
+    PUI_DIV_METHOD(transform, (Affine2D xf), { local_transform_ = xf; has_transform_ = !xf.is_identity(); })
+    PUI_DIV_METHOD(rotate, (float radians), { rotation_rad_ = radians; has_rotation_ = (radians != 0.0f); })
     PUI_DIV_METHOD(clip, (), { clip_children_ = true; })
     PUI_DIV_METHOD(overflow_hidden, (), { clip_children_ = true; })
     PUI_DIV_METHOD(overflow_x_scroll, (), { style_.overflow_x_scroll = true; clip_children_ = true; })
@@ -391,6 +403,7 @@ private:
     uint64_t id_ = 0;
     uint64_t effective_id_ = 0;
     Role role_ = Role::None;
+    WindowControlArea window_control_ = WindowControlArea::None;
     std::string aria_label_;
     std::string key_context_;
     bool tab_stop_ = false;
@@ -418,9 +431,17 @@ private:
 
     Color border_color_ = Color::transparent();
     float border_width_ = 0.0f;
+    Edges border_widths_{};
     Corners corners_{};
     ShadowSpec shadow_{};
+    ShadowSpec inset_shadow_{};
     float opacity_ = 1.0f;
+    float layer_opacity_ = 1.0f;
+    bool use_compositing_layer_ = false;
+    Affine2D local_transform_ = Affine2D::identity();
+    bool has_transform_ = false;
+    float rotation_rad_ = 0.0f;
+    bool has_rotation_ = false;
     float transition_speed_ = 0.0f;
     bool clip_children_ = false;
     Vec2 scroll_offset_{};

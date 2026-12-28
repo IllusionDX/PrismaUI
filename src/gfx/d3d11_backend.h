@@ -69,13 +69,35 @@ private:
         float params[4]; // x=px_range, y=atlas_w, z=atlas_h, w=mode (0=straight, 1=msdf, 2=premul)
     };
 
+    struct MeshVertex {
+        float pos[2];
+        float color[4];
+    };
+
+    struct LayerTarget {
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> tex;
+        Microsoft::WRL::ComPtr<ID3D11RenderTargetView> rtv;
+        Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> srv;
+        int width = 0;
+        int height = 0;
+    };
+
+    struct ActiveLayer {
+        size_t pool_index = 0;
+        float opacity = 1.0f;
+        ClipStatePx parent_clip{};
+    };
+
     bool create_render_target();
     bool create_pipelines();
     bool ensure_instance_capacity(size_t count);
     bool ensure_tex_instance_capacity(size_t count);
+    bool ensure_mesh_vertex_capacity(size_t count);
+    bool ensure_layer_target(size_t idx);
     void flush_quad_batch(const ClipStatePx& cs);
     void flush_tex_batch(const ClipStatePx& cs, ID3D11ShaderResourceView* srv, bool nearest, bool is_msdf);
-    void bind_ui_state();
+    void flush_mesh_batch(const ClipStatePx& cs);
+    void bind_ui_state(ID3D11RenderTargetView* active_rtv);
 
     HWND hwnd_ = nullptr;
     int width_ = 1;
@@ -94,6 +116,9 @@ private:
     Microsoft::WRL::ComPtr<ID3D11PixelShader> tex_inst_ps_;
     Microsoft::WRL::ComPtr<ID3D11PixelShader> msdf_inst_ps_;
     Microsoft::WRL::ComPtr<ID3D11InputLayout> tex_inst_layout_;
+    Microsoft::WRL::ComPtr<ID3D11VertexShader> mesh_vs_;
+    Microsoft::WRL::ComPtr<ID3D11PixelShader> mesh_ps_;
+    Microsoft::WRL::ComPtr<ID3D11InputLayout> mesh_layout_;
     Microsoft::WRL::ComPtr<ID3D11VertexShader> quad_vs_;
     Microsoft::WRL::ComPtr<ID3D11PixelShader> tex_ps_;
     Microsoft::WRL::ComPtr<ID3D11PixelShader> line_ps_;
@@ -105,6 +130,10 @@ private:
     Microsoft::WRL::ComPtr<ID3D11Buffer> tex_instance_vb_;
     size_t tex_instance_capacity_ = 0;
     std::vector<TexInstance> tex_batch_;
+    Microsoft::WRL::ComPtr<ID3D11Buffer> mesh_vb_;
+    size_t mesh_vertex_capacity_ = 0;
+    std::vector<MeshVertex> mesh_batch_;
+    std::vector<LayerTarget> layer_pool_;
     std::vector<uint8_t> upload_repack_;
 
     Microsoft::WRL::ComPtr<ID3D11BlendState> blend_state_;

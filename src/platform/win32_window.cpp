@@ -293,6 +293,12 @@ void Win32Window::set_wintab_enabled(bool enabled) {
     }
 }
 
+void Win32Window::configure_window_style(WindowDecorations decorations, WindowKind kind, bool always_on_top) {
+    decorations_ = decorations;
+    kind_ = kind;
+    always_on_top_ = always_on_top;
+}
+
 bool Win32Window::create_toplevel(const std::string& title, int dip_w, int dip_h, PlatformWindowCallbacks cbs) {
     cbs_ = std::move(cbs);
     is_child_ = false;
@@ -301,15 +307,26 @@ bool Win32Window::create_toplevel(const std::string& title, int dip_w, int dip_h
     HINSTANCE hinst = GetModuleHandleW(nullptr);
     if (!ensure_window_class(hinst, &Win32Window::static_wnd_proc)) return false;
 
+    DWORD style = WS_OVERLAPPEDWINDOW;
+    DWORD ex_style = always_on_top_ ? WS_EX_TOPMOST : 0;
+    if (kind_ == WindowKind::FloatingUtility) {
+        ex_style |= WS_EX_TOOLWINDOW;
+    } else if (kind_ == WindowKind::PopUp) {
+        style = WS_POPUP;
+        ex_style |= WS_EX_TOOLWINDOW;
+    }
+
     UINT dpi = GetDpiForSystem();
     dpi_scale_ = std::max(1.0f, static_cast<float>(dpi) / 96.0f);
     RECT wr{0, 0, static_cast<LONG>(dip_w * dpi_scale_), static_cast<LONG>(dip_h * dpi_scale_)};
-    AdjustWindowRectExForDpi(&wr, WS_OVERLAPPEDWINDOW, FALSE, 0, dpi);
+    if (decorations_ == WindowDecorations::ServerSide && style != WS_POPUP) {
+        AdjustWindowRectExForDpi(&wr, style, FALSE, ex_style, dpi);
+    }
 
     std::wstring wtitle = utf8_to_wide(title);
     hwnd_ = CreateWindowExW(
-        0, kWinClassName, wtitle.c_str(),
-        WS_OVERLAPPEDWINDOW,
+        ex_style, kWinClassName, wtitle.c_str(),
+        style,
         CW_USEDEFAULT, CW_USEDEFAULT,
         wr.right - wr.left, wr.bottom - wr.top,
         nullptr, nullptr, hinst, this);
@@ -383,6 +400,80 @@ void Win32Window::close() {
     if (hwnd_) {
         PostMessageW(hwnd_, WM_CLOSE, 0, 0);
     }
+}
+
+void Win32Window::minimize() {
+    if (hwnd_ && !is_child_) ShowWindow(hwnd_, SW_MINIMIZE);
+}
+
+void Win32Window::toggle_maximize() {
+    if (hwnd_ && !is_child_) {
+        ShowWindow(hwnd_, IsZoomed(hwnd_) ? SW_RESTORE : SW_MAXIMIZE);
+    }
+}
+
+void Win32Window::start_system_move() {
+    if (hwnd_ && !is_child_) {
+        ReleaseCapture();
+        SendMessageW(hwnd_, WM_NCLBUTTONDOWN, HTCAPTION, 0);
+    }
+}
+
+void Win32Window::set_pointer_lock(bool locked) {
+    if (pointer_locked_ == locked) return;
+    pointer_locked_ = locked;
+    if (!hwnd_) return;
+    if (locked) {
+        GetCursorPos(&pointer_lock_anchor_screen_);
+        RECT cr{};
+        GetClientRect(hwnd_, &cr);
+        POINT tl{cr.left, cr.top}, br{cr.right, cr.bottom};
+        ClientToScreen(hwnd_, &tl);
+        ClientToScreen(hwnd_, &br);
+        RECT clip_rc{tl.x, tl.y, br.x, br.y};
+        ClipCursor(&clip_rc);
+        SetCapture(hwnd_);
+        ShowCursor(FALSE);
+    } else {
+        ClipCursor(nullptr);
+        ReleaseCapture();
+        SetCursorPos(pointer_lock_anchor_screen_.x, pointer_lock_anchor_screen_.y);
+        ShowCursor(TRUE);
+    }
+}
+
+std::vector<MonitorInfo> Win32Window::monitors() const {
+    struct Ctx { std::vector<MonitorInfo> list; } ctx;
+    EnumDisplayMonitors(
+        nullptr, nullptr,
+        [](HMONITOR hmon, HDC, LPRECT, LPARAM lparam) -> BOOL {
+            auto* c = reinterpret_cast<Ctx*>(lparam);
+            MONITORINFOEXW mi{};
+            mi.cbSize = sizeof(mi);
+            if (GetMonitorInfoW(hmon, &mi)) {
+                MonitorInfo info{};
+                info.name = wide_to_utf8(mi.szDevice);
+                info.bounds_px = {
+                    static_cast<float>(mi.rcMonitor.left),
+                    static_cast<float>(mi.rcMonitor.top),
+                    static_cast<float>(mi.rcMonitor.right - mi.rcMonitor.left),
+                    static_cast<float>(mi.rcMonitor.bottom - mi.rcMonitor.top)
+                };
+                info.work_area_px = {
+                    static_cast<float>(mi.rcWork.left),
+                    static_cast<float>(mi.rcWork.top),
+                    static_cast<float>(mi.rcWork.right - mi.rcWork.left),
+                    static_cast<float>(mi.rcWork.bottom - mi.rcWork.top)
+                };
+                info.dpi_scale = 1.0f;
+                info.is_primary = (mi.dwFlags & MONITORINFOF_PRIMARY) != 0;
+                c->list.push_back(std::move(info));
+            }
+            return TRUE;
+        },
+        reinterpret_cast<LPARAM>(&ctx));
+    if (ctx.list.empty()) return PlatformWindow::monitors();
+    return ctx.list;
 }
 
 WindowAppearance Win32Window::appearance() const {
@@ -718,6 +809,43 @@ LRESULT Win32Window::handle_msg(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             if (handle_wm_pointer(hwnd, msg, wParam)) return 0;
             break;
 
+        case WM_NCCALCSIZE:
+            if (!is_child_ && decorations_ == WindowDecorations::ClientSide && wParam == TRUE) {
+                return 0; // Remove standard non-client frame while preserving native resize & Aero Snap
+            }
+            break;
+
+        case WM_NCHITTEST:
+            if (!is_child_ && decorations_ == WindowDecorations::ClientSide) {
+                POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+                ScreenToClient(hwnd, &pt);
+                const float border_px = std::round(5.0f * dpi_scale_);
+                if (!IsZoomed(hwnd)) {
+                    const bool left = pt.x >= 0 && pt.x < border_px;
+                    const bool right = pt.x < phys_w_ && pt.x >= phys_w_ - border_px;
+                    const bool top = pt.y >= 0 && pt.y < border_px;
+                    const bool bottom = pt.y < phys_h_ && pt.y >= phys_h_ - border_px;
+                    if (top && left) return HTTOPLEFT;
+                    if (top && right) return HTTOPRIGHT;
+                    if (bottom && left) return HTBOTTOMLEFT;
+                    if (bottom && right) return HTBOTTOMRIGHT;
+                    if (left) return HTLEFT;
+                    if (right) return HTRIGHT;
+                    if (top) return HTTOP;
+                    if (bottom) return HTBOTTOM;
+                }
+                if (cbs_.on_window_control_test) {
+                    Vec2 dip{pt.x / dpi_scale_, pt.y / dpi_scale_};
+                    switch (cbs_.on_window_control_test(dip)) {
+                        case WindowControlArea::Drag:     return HTCAPTION;
+                        case WindowControlArea::Maximize: return HTMAXBUTTON;
+                        default: break;
+                    }
+                }
+                return HTCLIENT;
+            }
+            break;
+
         case WM_ERASEBKGND:
             return 1;
 
@@ -780,9 +908,25 @@ LRESULT Win32Window::handle_msg(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 return 0;
             }
             Vec2 pos{GET_X_LPARAM(lParam) / dpi_scale_, GET_Y_LPARAM(lParam) / dpi_scale_};
-            Vec2 delta = has_last_mouse_ ? (pos - last_mouse_) : Vec2{};
-            last_mouse_ = pos;
-            has_last_mouse_ = true;
+            Vec2 delta{};
+            if (pointer_locked_) {
+                POINT cur_screen{};
+                GetCursorPos(&cur_screen);
+                delta = {
+                    (cur_screen.x - pointer_lock_anchor_screen_.x) / dpi_scale_,
+                    (cur_screen.y - pointer_lock_anchor_screen_.y) / dpi_scale_
+                };
+                if (cur_screen.x == pointer_lock_anchor_screen_.x &&
+                    cur_screen.y == pointer_lock_anchor_screen_.y) {
+                    return 0;
+                }
+                SetCursorPos(pointer_lock_anchor_screen_.x, pointer_lock_anchor_screen_.y);
+                pos = last_mouse_;
+            } else {
+                delta = has_last_mouse_ ? (pos - last_mouse_) : Vec2{};
+                last_mouse_ = pos;
+                has_last_mouse_ = true;
+            }
             MouseMoveEvent ev{};
             ev.position = pos;
             ev.delta = delta;

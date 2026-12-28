@@ -28,14 +28,17 @@ namespace pui {
 
 namespace {
 
-constexpr GLenum kGL_ARRAY_BUFFER    = 0x8892;
-constexpr GLenum kGL_STREAM_DRAW     = 0x88E0;
-constexpr GLenum kGL_FRAGMENT_SHADER = 0x8B30;
-constexpr GLenum kGL_VERTEX_SHADER   = 0x8B31;
-constexpr GLenum kGL_COMPILE_STATUS  = 0x8B81;
-constexpr GLenum kGL_LINK_STATUS     = 0x8B82;
-constexpr GLenum kGL_TEXTURE0        = 0x84C0;
-constexpr GLenum kGL_CLAMP_TO_EDGE   = 0x812F;
+constexpr GLenum kGL_ARRAY_BUFFER       = 0x8892;
+constexpr GLenum kGL_STREAM_DRAW        = 0x88E0;
+constexpr GLenum kGL_FRAGMENT_SHADER    = 0x8B30;
+constexpr GLenum kGL_VERTEX_SHADER      = 0x8B31;
+constexpr GLenum kGL_COMPILE_STATUS     = 0x8B81;
+constexpr GLenum kGL_LINK_STATUS        = 0x8B82;
+constexpr GLenum kGL_TEXTURE0           = 0x84C0;
+constexpr GLenum kGL_CLAMP_TO_EDGE      = 0x812F;
+constexpr GLenum kGL_FRAMEBUFFER        = 0x8D40;
+constexpr GLenum kGL_COLOR_ATTACHMENT0  = 0x8CE0;
+constexpr GLenum kGL_FRAMEBUFFER_COMPLETE = 0x8CD5;
 
 using GLchar = char;
 using GLsizeiptr = ptrdiff_t;
@@ -69,6 +72,11 @@ using PFN_glUniform1f = void(*)(GLint, GLfloat);
 using PFN_glUniform2f = void(*)(GLint, GLfloat, GLfloat);
 using PFN_glUniform4f = void(*)(GLint, GLfloat, GLfloat, GLfloat, GLfloat);
 using PFN_glActiveTexture = void(*)(GLenum);
+using PFN_glGenFramebuffers = void(*)(GLsizei, GLuint*);
+using PFN_glDeleteFramebuffers = void(*)(GLsizei, const GLuint*);
+using PFN_glBindFramebuffer = void(*)(GLenum, GLuint);
+using PFN_glFramebufferTexture2D = void(*)(GLenum, GLenum, GLenum, GLuint, GLint);
+using PFN_glCheckFramebufferStatus = GLenum(*)(GLenum);
 
 #ifdef PRISMAUI_HAS_GLX
 using PFN_glXCreateContextAttribsARB = GLXContext(*)(Display*, GLXFBConfig, GLXContext, Bool, const int*);
@@ -151,6 +159,16 @@ struct GL3LinuxBackend::GLProcs {
     PFN_glUniform2f glUniform2f = nullptr;
     PFN_glUniform4f glUniform4f = nullptr;
     PFN_glActiveTexture glActiveTexture = nullptr;
+    PFN_glGenFramebuffers glGenFramebuffers = nullptr;
+    PFN_glDeleteFramebuffers glDeleteFramebuffers = nullptr;
+    PFN_glBindFramebuffer glBindFramebuffer = nullptr;
+    PFN_glFramebufferTexture2D glFramebufferTexture2D = nullptr;
+    PFN_glCheckFramebufferStatus glCheckFramebufferStatus = nullptr;
+
+    bool has_fbo() const {
+        return glGenFramebuffers && glDeleteFramebuffers &&
+               glBindFramebuffer && glFramebufferTexture2D && glCheckFramebufferStatus;
+    }
 };
 
 GL3LinuxBackend::GL3LinuxBackend()
@@ -159,6 +177,7 @@ GL3LinuxBackend::GL3LinuxBackend()
 
 GL3LinuxBackend::~GL3LinuxBackend() {
     make_current();
+    destroy_layer_pool();
     destroy_texture(cpu_upload_tex_);
     for (auto& kv : textures_) {
         if (kv.second.gl_id) glDeleteTextures(1, &kv.second.gl_id);
@@ -169,13 +188,16 @@ GL3LinuxBackend::~GL3LinuxBackend() {
         if (quad_vbo_ && gl_->glDeleteBuffers) gl_->glDeleteBuffers(1, &quad_vbo_);
         if (tex_vbo_ && gl_->glDeleteBuffers) gl_->glDeleteBuffers(1, &tex_vbo_);
         if (line_vbo_ && gl_->glDeleteBuffers) gl_->glDeleteBuffers(1, &line_vbo_);
+        if (mesh_vbo_ && gl_->glDeleteBuffers) gl_->glDeleteBuffers(1, &mesh_vbo_);
         if (quad_vao_ && gl_->glDeleteVertexArrays) gl_->glDeleteVertexArrays(1, &quad_vao_);
         if (tex_vao_ && gl_->glDeleteVertexArrays) gl_->glDeleteVertexArrays(1, &tex_vao_);
         if (line_vao_ && gl_->glDeleteVertexArrays) gl_->glDeleteVertexArrays(1, &line_vao_);
+        if (mesh_vao_ && gl_->glDeleteVertexArrays) gl_->glDeleteVertexArrays(1, &mesh_vao_);
         if (quad_prog_ && gl_->glDeleteProgram) gl_->glDeleteProgram(quad_prog_);
         if (tex_prog_ && gl_->glDeleteProgram) gl_->glDeleteProgram(tex_prog_);
         if (msdf_prog_ && gl_->glDeleteProgram) gl_->glDeleteProgram(msdf_prog_);
         if (line_prog_ && gl_->glDeleteProgram) gl_->glDeleteProgram(line_prog_);
+        if (mesh_prog_ && gl_->glDeleteProgram) gl_->glDeleteProgram(mesh_prog_);
     }
 
 #ifdef PRISMAUI_HAS_GLX
@@ -194,6 +216,52 @@ GL3LinuxBackend::~GL3LinuxBackend() {
         plat_->egl_display = EGL_NO_DISPLAY;
     }
 #endif
+}
+
+void GL3LinuxBackend::destroy_layer_pool() {
+    for (auto& lf : layer_pool_) {
+        if (lf.fbo && gl_ && gl_->glDeleteFramebuffers) gl_->glDeleteFramebuffers(1, &lf.fbo);
+        if (lf.tex) glDeleteTextures(1, &lf.tex);
+    }
+    layer_pool_.clear();
+}
+
+bool GL3LinuxBackend::ensure_layer_fbo(size_t idx) {
+    if (!gl_ || !gl_->has_fbo()) return false;
+    while (layer_pool_.size() <= idx) {
+        layer_pool_.push_back({});
+    }
+    LayerFbo& lf = layer_pool_[idx];
+    if (lf.fbo && lf.tex && lf.width == width_ && lf.height == height_) {
+        return true;
+    }
+    if (lf.fbo) { gl_->glDeleteFramebuffers(1, &lf.fbo); lf.fbo = 0; }
+    if (lf.tex) { glDeleteTextures(1, &lf.tex); lf.tex = 0; }
+
+    glGenTextures(1, &lf.tex);
+    if (!lf.tex) return false;
+    glBindTexture(GL_TEXTURE_2D, lf.tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, kGL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, kGL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width_, height_, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    glBindTexture(GL_TEXTURE_2D, 0);
+
+    gl_->glGenFramebuffers(1, &lf.fbo);
+    gl_->glBindFramebuffer(kGL_FRAMEBUFFER, lf.fbo);
+    gl_->glFramebufferTexture2D(kGL_FRAMEBUFFER, kGL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, lf.tex, 0);
+    const bool complete = (gl_->glCheckFramebufferStatus(kGL_FRAMEBUFFER) == kGL_FRAMEBUFFER_COMPLETE);
+    if (!complete) {
+        gl_->glBindFramebuffer(kGL_FRAMEBUFFER, 0);
+        gl_->glDeleteFramebuffers(1, &lf.fbo);
+        glDeleteTextures(1, &lf.tex);
+        lf = {};
+        return false;
+    }
+    lf.width = width_;
+    lf.height = height_;
+    return true;
 }
 
 void* GL3LinuxBackend::native_device() const {
@@ -258,8 +326,8 @@ bool GL3LinuxBackend::initialize_x11(void* x11_display, unsigned long x11_window
     GLXFBConfig chosen = fbc[0];
     XFree(fbc);
 
-    auto create_attribs = reinterpret_cast<PFN_glXCreateContextAttribsARB>(
-        glXGetProcAddressARB(reinterpret_cast<const GLubyte*>("glXCreateContextAttribsARB")));
+    auto create_attribs = reinterpret_cast<PFN_glXCreateContextAttribsARB>(reinterpret_cast<void*>(
+        glXGetProcAddressARB(reinterpret_cast<const GLubyte*>("glXCreateContextAttribsARB"))));
 
     GLXContext ctx = nullptr;
     if (create_attribs) {
@@ -292,8 +360,8 @@ bool GL3LinuxBackend::initialize_x11(void* x11_display, unsigned long x11_window
     plat_->x_display = dpy;
     plat_->x_window = static_cast<::Window>(x11_window);
     plat_->glx_ctx = ctx;
-    plat_->glx_swap_interval = reinterpret_cast<PFN_glXSwapIntervalEXT>(
-        glXGetProcAddressARB(reinterpret_cast<const GLubyte*>("glXSwapIntervalEXT")));
+    plat_->glx_swap_interval = reinterpret_cast<PFN_glXSwapIntervalEXT>(reinterpret_cast<void*>(
+        glXGetProcAddressARB(reinterpret_cast<const GLubyte*>("glXSwapIntervalEXT"))));
 
     width_ = std::max(1, phys_w);
     height_ = std::max(1, phys_h);
@@ -422,6 +490,13 @@ bool GL3LinuxBackend::load_gl_procs() {
     ok &= load(gl_->glUniform2f, "glUniform2f");
     ok &= load(gl_->glUniform4f, "glUniform4f");
     ok &= load(gl_->glActiveTexture, "glActiveTexture");
+
+    // Framebuffer objects (core OpenGL 3.0)
+    load(gl_->glGenFramebuffers, "glGenFramebuffers");
+    load(gl_->glDeleteFramebuffers, "glDeleteFramebuffers");
+    load(gl_->glBindFramebuffer, "glBindFramebuffer");
+    load(gl_->glFramebufferTexture2D, "glFramebufferTexture2D");
+    load(gl_->glCheckFramebufferStatus, "glCheckFramebufferStatus");
     return ok;
 }
 
@@ -481,7 +556,8 @@ bool GL3LinuxBackend::create_pipelines() {
         {0, "aPos"}, {1, "aUv"}, {2, "aTint"}, {3, "aParams"}
     });
     line_prog_ = link_prog(gl3_shaders::kLineVS, gl3_shaders::kLineFS, {{0, "aPos"}});
-    if (!quad_prog_ || !tex_prog_ || !msdf_prog_ || !line_prog_) return false;
+    mesh_prog_ = link_prog(gl3_shaders::kMeshVS, gl3_shaders::kMeshFS, {{0, "aPos"}, {1, "aColor"}});
+    if (!quad_prog_ || !tex_prog_ || !msdf_prog_ || !line_prog_ || !mesh_prog_) return false;
 
     u_quad_viewport_    = gl_->glGetUniformLocation(quad_prog_, "uViewport");
     u_quad_clip_rect_   = gl_->glGetUniformLocation(quad_prog_, "uClipRect");
@@ -511,6 +587,12 @@ bool GL3LinuxBackend::create_pipelines() {
     u_line_seg_         = gl_->glGetUniformLocation(line_prog_, "uSeg");
     u_line_color_       = gl_->glGetUniformLocation(line_prog_, "uColor");
     u_line_thickness_   = gl_->glGetUniformLocation(line_prog_, "uThickness");
+
+    u_mesh_viewport_    = gl_->glGetUniformLocation(mesh_prog_, "uViewport");
+    u_mesh_clip_rect_   = gl_->glGetUniformLocation(mesh_prog_, "uClipRect");
+    u_mesh_clip_radii_  = gl_->glGetUniformLocation(mesh_prog_, "uClipRadii");
+    u_mesh_outer_rect_  = gl_->glGetUniformLocation(mesh_prog_, "uOuterClipRect");
+    u_mesh_outer_radii_ = gl_->glGetUniformLocation(mesh_prog_, "uOuterClipRadii");
 
     gl_->glGenVertexArrays(1, &quad_vao_);
     gl_->glGenBuffers(1, &quad_vbo_);
@@ -549,6 +631,15 @@ bool GL3LinuxBackend::create_pipelines() {
     gl_->glBindBuffer(kGL_ARRAY_BUFFER, line_vbo_);
     gl_->glEnableVertexAttribArray(0);
     gl_->glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(float) * 2, nullptr);
+
+    gl_->glGenVertexArrays(1, &mesh_vao_);
+    gl_->glGenBuffers(1, &mesh_vbo_);
+    gl_->glBindVertexArray(mesh_vao_);
+    gl_->glBindBuffer(kGL_ARRAY_BUFFER, mesh_vbo_);
+    gl_->glEnableVertexAttribArray(0);
+    gl_->glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(MeshVertex), reinterpret_cast<const void*>(offsetof(MeshVertex, pos)));
+    gl_->glEnableVertexAttribArray(1);
+    gl_->glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, sizeof(MeshVertex), reinterpret_cast<const void*>(offsetof(MeshVertex, color)));
 
     gl_->glBindVertexArray(0);
     return true;
@@ -681,11 +772,44 @@ void GL3LinuxBackend::flush_tex_batch(const ClipStatePx& cs, GLuint tex_id, bool
     tex_verts_.clear();
 }
 
+void GL3LinuxBackend::flush_mesh_batch(const ClipStatePx& cs) {
+    if (mesh_verts_.empty()) return;
+    int sx = std::max(0, static_cast<int>(std::floor(cs.scissor.x)));
+    int sy = std::max(0, static_cast<int>(std::floor(cs.scissor.y)));
+    int sx2 = std::min(width_, static_cast<int>(std::ceil(cs.scissor.right())));
+    int sy2 = std::min(height_, static_cast<int>(std::ceil(cs.scissor.bottom())));
+    if (sx2 <= sx || sy2 <= sy) {
+        mesh_verts_.clear();
+        return;
+    }
+    glScissor(sx, height_ - sy2, sx2 - sx, sy2 - sy);
+    gl_->glUseProgram(mesh_prog_);
+    gl_->glUniform2f(u_mesh_viewport_, static_cast<float>(width_), static_cast<float>(height_));
+    gl_->glUniform4f(u_mesh_clip_rect_, cs.r0_rect.x, cs.r0_rect.y, cs.r0_rect.w, cs.r0_rect.h);
+    gl_->glUniform4f(u_mesh_clip_radii_, cs.r0_radii.tr, cs.r0_radii.br, cs.r0_radii.tl, cs.r0_radii.bl);
+    gl_->glUniform4f(u_mesh_outer_rect_, cs.r1_rect.x, cs.r1_rect.y, cs.r1_rect.w, cs.r1_rect.h);
+    gl_->glUniform4f(u_mesh_outer_radii_, cs.r1_radii.tr, cs.r1_radii.br, cs.r1_radii.tl, cs.r1_radii.bl);
+
+    gl_->glBindVertexArray(mesh_vao_);
+    gl_->glBindBuffer(kGL_ARRAY_BUFFER, mesh_vbo_);
+    gl_->glBufferData(kGL_ARRAY_BUFFER,
+                      static_cast<GLsizeiptr>(mesh_verts_.size() * sizeof(MeshVertex)),
+                      mesh_verts_.data(), kGL_STREAM_DRAW);
+    glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(mesh_verts_.size()));
+    ++last_draw_calls_;
+    mesh_verts_.clear();
+}
+
 void GL3LinuxBackend::render(const Scene& scene, Color clear_color, float dpi_scale) {
     make_current();
     last_draw_calls_ = 0;
     quad_verts_.clear();
     tex_verts_.clear();
+    mesh_verts_.clear();
+
+    if (gl_->has_fbo()) {
+        gl_->glBindFramebuffer(kGL_FRAMEBUFFER, 0);
+    }
 
     float ca = clear_color.a > 0.0f ? clear_color.a : 1.0f;
     glDisable(GL_SCISSOR_TEST);
@@ -702,26 +826,67 @@ void GL3LinuxBackend::render(const Scene& scene, Color clear_color, float dpi_sc
 
     ClipStatePx q_cs{};
     ClipStatePx t_cs{};
+    ClipStatePx m_cs{};
     GLuint active_tex_id = 0;
     bool active_tex_nearest = false;
     bool active_tex_msdf = false;
+    std::vector<ActiveLayer> active_layers;
 
     auto flush_all = [&]() {
         flush_quad_batch(q_cs);
         flush_tex_batch(t_cs, active_tex_id, active_tex_nearest, active_tex_msdf);
+        flush_mesh_batch(m_cs);
     };
+
+    const auto& scene_mesh = scene.mesh_vertices();
 
     for (const auto& cmd : scene.commands()) {
         ClipStatePx cs{};
         cs.scissor = {cmd.clip.x * dpi_scale, cmd.clip.y * dpi_scale, cmd.clip.w * dpi_scale, cmd.clip.h * dpi_scale};
-        if (cs.scissor.empty()) continue;
         cs.r0_rect = {cmd.clip_rect.x * dpi_scale, cmd.clip_rect.y * dpi_scale, cmd.clip_rect.w * dpi_scale, cmd.clip_rect.h * dpi_scale};
         cs.r0_radii = {cmd.clip_radii.tl * dpi_scale, cmd.clip_radii.tr * dpi_scale, cmd.clip_radii.br * dpi_scale, cmd.clip_radii.bl * dpi_scale};
         cs.r1_rect = {cmd.outer_clip_rect.x * dpi_scale, cmd.outer_clip_rect.y * dpi_scale, cmd.outer_clip_rect.w * dpi_scale, cmd.outer_clip_rect.h * dpi_scale};
         cs.r1_radii = {cmd.outer_clip_radii.tl * dpi_scale, cmd.outer_clip_radii.tr * dpi_scale, cmd.outer_clip_radii.br * dpi_scale, cmd.outer_clip_radii.bl * dpi_scale};
 
+        if (cmd.kind == PrimitiveKind::PushLayer) {
+            flush_all();
+            const size_t slot = active_layers.size();
+            if (ensure_layer_fbo(slot)) {
+                gl_->glBindFramebuffer(kGL_FRAMEBUFFER, layer_pool_[slot].fbo);
+                glDisable(GL_SCISSOR_TEST);
+                glViewport(0, 0, width_, height_);
+                glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+                glClear(GL_COLOR_BUFFER_BIT);
+                bind_ui_state();
+                active_layers.push_back({slot, std::clamp(cmd.layer.opacity, 0.0f, 1.0f), cs});
+            }
+            continue;
+        }
+        if (cmd.kind == PrimitiveKind::PopLayer) {
+            flush_all();
+            if (!active_layers.empty()) {
+                ActiveLayer popped = active_layers.back();
+                active_layers.pop_back();
+                GLuint parent_fbo = active_layers.empty() ? 0 : layer_pool_[active_layers.back().pool_index].fbo;
+                gl_->glBindFramebuffer(kGL_FRAMEBUFFER, parent_fbo);
+                bind_ui_state();
+                if (popped.opacity > 0.0f && !popped.parent_clip.scissor.empty()) {
+                    float tint[4] = {1.0f, 1.0f, 1.0f, popped.opacity};
+                    float params[4] = {0.0f, 0.0f, 0.0f, 2.0f}; // Premultiplied FBO texture
+                    // OpenGL FBO top-of-screen (NDC y=+1) corresponds to V=1.0, bottom to V=0.0
+                    emit_tex_verts(0.0f, 0.0f, static_cast<float>(width_), static_cast<float>(height_),
+                                   0.0f, 1.0f, 1.0f, 0.0f, tint, params);
+                    flush_tex_batch(popped.parent_clip, layer_pool_[popped.pool_index].tex, true, false);
+                }
+            }
+            continue;
+        }
+
+        if (cs.scissor.empty()) continue;
+
         if (cmd.kind == PrimitiveKind::Quad || cmd.kind == PrimitiveKind::Shadow) {
             if (!tex_verts_.empty()) flush_tex_batch(t_cs, active_tex_id, active_tex_nearest, active_tex_msdf);
+            if (!mesh_verts_.empty()) flush_mesh_batch(m_cs);
             if (!quad_verts_.empty() && !clip_equal(q_cs, cs)) {
                 flush_quad_batch(q_cs);
             }
@@ -762,26 +927,46 @@ void GL3LinuxBackend::render(const Scene& scene, Color clear_color, float dpi_sc
                 const auto& s = cmd.shadow;
                 float blur = std::max(0.0f, s.shadow.blur * dpi_scale);
                 float spread = s.shadow.spread * dpi_scale;
-                float pad = blur * 2.0f + 2.0f;
-                float ix = (s.bounds.x + s.shadow.offset.x) * dpi_scale - spread;
-                float iy = (s.bounds.y + s.shadow.offset.y) * dpi_scale - spread;
-                float iw = std::max(1.0f, s.bounds.w * dpi_scale + spread * 2.0f);
-                float ih = std::max(1.0f, s.bounds.h * dpi_scale + spread * 2.0f);
-                float rect[4] = {ix - pad, iy - pad, iw + pad * 2.0f, ih + pad * 2.0f};
-                float inner[4] = {ix, iy, iw, ih};
                 float bg0[4] = {s.shadow.color.r, s.shadow.color.g, s.shadow.color.b, s.shadow.color.a};
                 float zero4[4] = {0, 0, 0, 0};
-                float radii[4] = {
-                    std::max(0.0f, s.corner_radii.tr * dpi_scale + spread),
-                    std::max(0.0f, s.corner_radii.br * dpi_scale + spread),
-                    std::max(0.0f, s.corner_radii.tl * dpi_scale + spread),
-                    std::max(0.0f, s.corner_radii.bl * dpi_scale + spread)
-                };
-                float params[4] = {0.0f, blur, 1.0f, 0.0f};
-                emit_quad_verts(rect, inner, bg0, zero4, zero4, radii, params);
+                if (s.shadow.inset) {
+                    float rect[4] = {s.bounds.x * dpi_scale, s.bounds.y * dpi_scale,
+                                     s.bounds.w * dpi_scale, s.bounds.h * dpi_scale};
+                    float inner[4] = {
+                        (s.bounds.x + s.shadow.offset.x) * dpi_scale + spread,
+                        (s.bounds.y + s.shadow.offset.y) * dpi_scale + spread,
+                        std::max(0.0f, s.bounds.w * dpi_scale - spread * 2.0f),
+                        std::max(0.0f, s.bounds.h * dpi_scale - spread * 2.0f)
+                    };
+                    float radii[4] = {
+                        std::max(0.0f, s.corner_radii.tr * dpi_scale),
+                        std::max(0.0f, s.corner_radii.br * dpi_scale),
+                        std::max(0.0f, s.corner_radii.tl * dpi_scale),
+                        std::max(0.0f, s.corner_radii.bl * dpi_scale)
+                    };
+                    float params[4] = {spread, blur, 2.0f, 0.0f};
+                    emit_quad_verts(rect, inner, bg0, zero4, zero4, radii, params);
+                } else {
+                    float pad = blur * 2.0f + 2.0f;
+                    float ix = (s.bounds.x + s.shadow.offset.x) * dpi_scale - spread;
+                    float iy = (s.bounds.y + s.shadow.offset.y) * dpi_scale - spread;
+                    float iw = std::max(1.0f, s.bounds.w * dpi_scale + spread * 2.0f);
+                    float ih = std::max(1.0f, s.bounds.h * dpi_scale + spread * 2.0f);
+                    float rect[4] = {ix - pad, iy - pad, iw + pad * 2.0f, ih + pad * 2.0f};
+                    float inner[4] = {ix, iy, iw, ih};
+                    float radii[4] = {
+                        std::max(0.0f, s.corner_radii.tr * dpi_scale + spread),
+                        std::max(0.0f, s.corner_radii.br * dpi_scale + spread),
+                        std::max(0.0f, s.corner_radii.tl * dpi_scale + spread),
+                        std::max(0.0f, s.corner_radii.bl * dpi_scale + spread)
+                    };
+                    float params[4] = {0.0f, blur, 1.0f, 0.0f};
+                    emit_quad_verts(rect, inner, bg0, zero4, zero4, radii, params);
+                }
             }
         } else if (cmd.kind == PrimitiveKind::TextureQuad || cmd.kind == PrimitiveKind::MsdfIcon) {
             if (!quad_verts_.empty()) flush_quad_batch(q_cs);
+            if (!mesh_verts_.empty()) flush_mesh_batch(m_cs);
             const bool is_msdf = (cmd.kind == PrimitiveKind::MsdfIcon);
             const TextureHandle& th = is_msdf ? cmd.msdf_icon.texture : cmd.tex_quad.texture;
             if (!owns_texture(th)) continue;
@@ -814,6 +999,22 @@ void GL3LinuxBackend::render(const Scene& scene, Color clear_color, float dpi_sc
                 emit_tex_verts(tq.bounds.x * dpi_scale, tq.bounds.y * dpi_scale,
                                tq.bounds.w * dpi_scale, tq.bounds.h * dpi_scale,
                                tq.uv_rect.x, tq.uv_rect.y, tq.uv_rect.right(), tq.uv_rect.bottom(), tint, params);
+            }
+        } else if (cmd.kind == PrimitiveKind::TriangleMesh) {
+            if (!quad_verts_.empty()) flush_quad_batch(q_cs);
+            if (!tex_verts_.empty()) flush_tex_batch(t_cs, active_tex_id, active_tex_nearest, active_tex_msdf);
+            if (!mesh_verts_.empty() && !clip_equal(m_cs, cs)) {
+                flush_mesh_batch(m_cs);
+            }
+            m_cs = cs;
+            const uint32_t first = cmd.mesh.first_vertex;
+            const uint32_t cnt = cmd.mesh.vertex_count;
+            if (static_cast<size_t>(first) + static_cast<size_t>(cnt) <= scene_mesh.size()) {
+                for (uint32_t i = 0; i < cnt; ++i) {
+                    const PathVertex& pv = scene_mesh[first + i];
+                    mesh_verts_.push_back({{pv.pos.x * dpi_scale, pv.pos.y * dpi_scale},
+                                           {pv.color.r, pv.color.g, pv.color.b, pv.color.a}});
+                }
             }
         } else if (cmd.kind == PrimitiveKind::CpuFramebuffer) {
             flush_all();
@@ -878,6 +1079,20 @@ void GL3LinuxBackend::render(const Scene& scene, Color clear_color, float dpi_sc
     }
 
     flush_all();
+    while (!active_layers.empty()) {
+        ActiveLayer popped = active_layers.back();
+        active_layers.pop_back();
+        GLuint parent_fbo = active_layers.empty() ? 0 : layer_pool_[active_layers.back().pool_index].fbo;
+        gl_->glBindFramebuffer(kGL_FRAMEBUFFER, parent_fbo);
+        bind_ui_state();
+        if (popped.opacity > 0.0f && !popped.parent_clip.scissor.empty()) {
+            float tint[4] = {1.0f, 1.0f, 1.0f, popped.opacity};
+            float params[4] = {0.0f, 0.0f, 0.0f, 2.0f};
+            emit_tex_verts(0.0f, 0.0f, static_cast<float>(width_), static_cast<float>(height_),
+                           0.0f, 1.0f, 1.0f, 0.0f, tint, params);
+            flush_tex_batch(popped.parent_clip, layer_pool_[popped.pool_index].tex, true, false);
+        }
+    }
     gl_->glBindVertexArray(0);
     glDisable(GL_SCISSOR_TEST);
 }

@@ -103,6 +103,23 @@ fragment float4 quad_fs(QuadOut i [[stage_in]], constant Uniforms& u [[buffer(1)
     float clipA = dualRoundedClipAlpha(i.screen_px, u);
     if (clipA <= 0.001) discard_fragment();
 
+    if (i.params.z > 1.5) {
+        float2 ohs = i.rect.zw * 0.5;
+        float dOuter = sdRoundedBox4(i.screen_px - (i.rect.xy + ohs), ohs, i.radii);
+        float outerMask = clamp(0.5 - dOuter / 0.75, 0.0, 1.0);
+        if (outerMask <= 0.001) discard_fragment();
+        float t = 1.0;
+        if (i.inner_rect.z > 0.0 && i.inner_rect.w > 0.0) {
+            float2 chs = i.inner_rect.zw * 0.5;
+            float4 cRad = max(i.radii - float4(i.params.x), float4(0.0));
+            float dCav = sdRoundedBox4(i.screen_px - (i.inner_rect.xy + chs), chs, cRad);
+            float sigma = max(0.5, i.params.y * 0.5);
+            t = clamp(0.5 + 0.5 * tanh(dCav / (sigma * 1.15)), 0.0, 1.0);
+        }
+        float alpha = i.bg_start.a * t * outerMask * clipA;
+        if (alpha <= 0.001) discard_fragment();
+        return float4(i.bg_start.rgb * alpha, alpha);
+    }
     if (i.params.z > 0.5) {
         float2 hs = i.inner_rect.zw * 0.5;
         float d = sdRoundedBox4(i.screen_px - (i.inner_rect.xy + hs), hs, i.radii);

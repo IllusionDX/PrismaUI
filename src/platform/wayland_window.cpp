@@ -624,6 +624,35 @@ void WaylandWindow::set_bounds(int dip_w, int dip_h) {
     update_surface_size(dip_w, dip_h);
 }
 
+void WaylandWindow::minimize() {
+#ifdef PRISMAUI_HAS_WAYLAND_XDG
+    if (xdg_toplevel_ && display_) {
+        xdg_toplevel_set_minimized(xdg_toplevel_);
+        wl_display_flush(display_);
+    }
+#endif
+}
+
+void WaylandWindow::toggle_maximize() {
+#ifdef PRISMAUI_HAS_WAYLAND_XDG
+    if (xdg_toplevel_ && display_) {
+        maximized_ = !maximized_;
+        if (maximized_) xdg_toplevel_set_maximized(xdg_toplevel_);
+        else xdg_toplevel_unset_maximized(xdg_toplevel_);
+        wl_display_flush(display_);
+    }
+#endif
+}
+
+void WaylandWindow::start_system_move() {
+#ifdef PRISMAUI_HAS_WAYLAND_XDG
+    if (xdg_toplevel_ && seat_ && display_) {
+        xdg_toplevel_move(xdg_toplevel_, seat_, last_button_serial_);
+        wl_display_flush(display_);
+    }
+#endif
+}
+
 void WaylandWindow::show() {
     if (display_ && surface_) {
         wl_surface_commit(surface_);

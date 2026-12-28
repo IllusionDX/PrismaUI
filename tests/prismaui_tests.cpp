@@ -9,6 +9,9 @@
 #include "prismaui/prismaui.h"
 #include "../src/gfx/software_backend.h"
 #include "../src/platform/platform_factory.h"
+#if defined(_WIN32) || defined(__linux__)
+#include "../src/gfx/vulkan_backend.h"
+#endif
 #ifdef _WIN32
 #include "../src/gfx/d3d11_backend.h"
 #include "../src/gfx/gl3_backend.h"
@@ -1907,6 +1910,282 @@ void test_wave4_shaping_memory_fonts_lru_subpixel_color_and_ime() {
     }
 }
 
+void test_wave5_compositing_paths_vulkan_and_desktop_apis() {
+    SoftwareBackend soft;
+    soft.resize(160, 120);
+    HeadlessWindow win(soft.gpu());
+
+    // 1) True offscreen group-opacity compositing (`layer_opacity` / `push_layer` + `pop_layer`)
+    // Two overlapping opaque red quads inside a 0.5 group-opacity layer over black MUST yield
+    // uniform 50% red (~127..128) in BOTH non-overlapping and overlapping regions (no 75% alpha double-bleed).
+    {
+        auto root = div().w(160).h(120).bg(rgb(0x000000))
+            .child(
+                div().absolute().left(10).top(10).w(100).h(60).layer_opacity(0.5f)
+                    .child(div().absolute().left(0).top(0).w(60).h(40).bg(rgb(0xFF0000)))
+                    .child(div().absolute().left(30).top(10).w(60).h(40).bg(rgb(0xFF0000)))
+            );
+
+        LayoutTree layout;
+        LayoutContext lcx{layout};
+        auto rid = root.request_layout(kInvalidLayoutNode, lcx);
+        layout.compute(rid, {160, 120});
+        HitboxRegistry hb;
+        PrepaintContext pcx{layout, hb, {}, 0, 0, false, {0, 0, 160, 120}};
+        root.prepaint(layout.bounds(rid), win, pcx);
+        Scene scene;
+        scene.clear({0, 0, 160, 120});
+        PaintContext paint_cx{layout, soft.gpu()};
+        paint_cx.hitboxes = &hb;
+        root.paint(layout.bounds(rid), scene, paint_cx);
+        paint_cx.flush_deferred(scene);
+
+        soft.render(scene, rgb(0x000000), 1.0f);
+
+        auto red_ch = [&](int x, int y) -> int {
+            return static_cast<int>((soft.pixel_bgra(x, y) >> 16) & 0xFFu);
+        };
+        const int r_non_overlap = red_ch(20, 25); // Inside first quad only (x=10..70, y=10..50)
+        const int r_overlap     = red_ch(50, 30); // Inside overlap of both quads (x=40..70, y=20..50)
+        CHECK(std::abs(r_non_overlap - 128) <= 3);
+        CHECK(std::abs(r_overlap - 128) <= 3);
+        CHECK(std::abs(r_overlap - r_non_overlap) <= 2);
+    }
+
+    // 2) Affine2D math + rotated Div + per-side borders (`border_t`/`border_l`) + `shadow_inset`
+    {
+        Affine2D xf = Affine2D::translation(10.0f, 20.0f).then(Affine2D::scale(2.0f, 3.0f));
+        Vec2 p = xf.apply({5.0f, 4.0f});
+        CHECK_NEAR(p.x, 20.0f, 1e-4f);
+        CHECK_NEAR(p.y, 32.0f, 1e-4f);
+        Affine2D inv = xf.inverse();
+        Vec2 back = inv.apply(p);
+        CHECK_NEAR(back.x, 5.0f, 1e-4f);
+        CHECK_NEAR(back.y, 4.0f, 1e-4f);
+
+        auto root = div().w(160).h(120).bg(rgb(0x101010))
+            .child(
+                div().absolute().left(10).top(10).w(70).h(50)
+                    .bg(rgb(0xDCDCDC))
+                    .border_t(4.0f, rgb(0x00FF00))
+                    .border_l(4.0f, rgb(0x00FF00))
+                    .shadow_inset({0.0f, 6.0f}, 8.0f, 0.0f, {0.0f, 0.0f, 0.0f, 0.85f})
+            )
+            .child(
+                div().absolute().left(105).top(30).w(30).h(30)
+                    .bg(rgb(0x3B82F6))
+                    .rotate(0.78539816f) // 45 deg
+            );
+
+        LayoutTree layout;
+        LayoutContext lcx{layout};
+        auto rid = root.request_layout(kInvalidLayoutNode, lcx);
+        layout.compute(rid, {160, 120});
+        HitboxRegistry hb;
+        PrepaintContext pcx{layout, hb, {}, 0, 0, false, {0, 0, 160, 120}};
+        root.prepaint(layout.bounds(rid), win, pcx);
+        Scene scene;
+        scene.clear({0, 0, 160, 120});
+        PaintContext paint_cx{layout, soft.gpu()};
+        paint_cx.hitboxes = &hb;
+        root.paint(layout.bounds(rid), scene, paint_cx);
+
+        soft.render(scene, rgb(0x101010), 1.0f);
+
+        // Top border pixel (x=40, y=11) is bright green; right edge (x=78, y=35) has NO green border
+        uint32_t top_px = soft.pixel_bgra(40, 11);
+        CHECK(((top_px >> 8) & 0xFFu) > 200);
+        uint32_t right_px = soft.pixel_bgra(78, 35);
+        CHECK(((right_px >> 8) & 0xFFu) == ((right_px >> 16) & 0xFFu)); // neutral gray, not green
+
+        // Inset shadow darkens upper interior (y=16) relative to bottom interior (y=54)
+        int upper_luma = static_cast<int>((soft.pixel_bgra(45, 16) >> 16) & 0xFFu);
+        int lower_luma = static_cast<int>((soft.pixel_bgra(45, 54) >> 16) & 0xFFu);
+        CHECK(upper_luma < lower_luma - 25);
+
+        // Rotated blue diamond center (x=120, y=45) rendered via tessellated TriangleMesh
+        uint32_t rot_px = soft.pixel_bgra(120, 45);
+        CHECK((rot_px & 0xFFu) > 180); // blue channel
+    }
+
+    // 3) Vector `PathBuilder` (`EvenOdd` ring fill with hole + Bezier/arc anti-aliased stroke)
+    {
+        Scene scene;
+        scene.clear({0, 0, 160, 120});
+
+        PathBuilder ring;
+        ring.rect({10.0f, 10.0f, 60.0f, 60.0f});
+        ring.rect({26.0f, 26.0f, 28.0f, 28.0f}); // inner hole
+        scene.fill_path(ring, rgb(0xFF8800), FillRule::EvenOdd, true);
+
+        PathBuilder curve;
+        curve.move_to({90.0f, 95.0f})
+             .cubic_to({100.0f, 20.0f}, {140.0f, 20.0f}, {150.0f, 95.0f});
+        StrokeStyle ss{};
+        ss.width = 5.0f;
+        ss.cap = LineCap::Round;
+        ss.join = LineJoin::Round;
+        scene.stroke_path(curve, rgb(0x00E5FF), ss);
+
+        soft.render(scene, rgb(0x000000), 1.0f);
+
+        // Ring body at (18, 18) is orange; hole center at (40, 40) remains black!
+        uint32_t ring_px = soft.pixel_bgra(18, 18);
+        uint32_t hole_px = soft.pixel_bgra(40, 40);
+        CHECK(((ring_px >> 16) & 0xFFu) > 220);
+        CHECK(((hole_px >> 16) & 0xFFu) == 0 && ((hole_px >> 8) & 0xFFu) == 0 && (hole_px & 0xFFu) == 0);
+
+        // Cubic Bezier apex around x=120, y=38..40 is cyan
+        bool hit_curve = false;
+        for (int y = 32; y <= 46; ++y) {
+            uint32_t cpx = soft.pixel_bgra(120, y);
+            if (((cpx >> 8) & 0xFFu) > 150 && (cpx & 0xFFu) > 180) {
+                hit_curve = true;
+                break;
+            }
+        }
+        CHECK(hit_curve);
+    }
+
+    // 4) Desktop/Plugin APIs: CSD `WindowControlArea`, semantic `build_accessibility_tree`, `monitors`, `pointer_lock`
+    {
+        FocusHandle knob_fh = win.create_focus_handle();
+        knob_fh.focus(win);
+
+        win.set_pointer_lock(true);
+        CHECK(win.is_pointer_locked());
+        win.set_pointer_lock(false);
+        CHECK(!win.is_pointer_locked());
+
+        auto mons = win.monitors();
+        CHECK(!mons.empty() && mons[0].bounds_px.w > 0.0f);
+
+        auto root = div().w(160).h(120).flex_col()
+            .child(
+                div().id("titlebar").w_full().h(28).role(Role::TitleBar).aria_label("Studio Header")
+                    .window_control(WindowControlArea::Drag)
+                    .child(
+                        div().id("close_btn").absolute().right(4).top(4).w(20).h(20)
+                            .role(Role::Button).aria_label("Close Window")
+                            .window_control(WindowControlArea::Close)
+                    )
+            )
+            .child(
+                div().id("panel").flex_1().role(Role::Panel).aria_label("Mixer")
+                    .child(
+                        div().track_focus(knob_fh).w(48).h(48)
+                            .role(Role::Slider).aria_label("Master Gain")
+                    )
+            );
+
+        LayoutTree layout;
+        LayoutContext lcx{layout};
+        auto rid = root.request_layout(kInvalidLayoutNode, lcx);
+        layout.compute(rid, {160, 120});
+        HitboxRegistry hb;
+        PrepaintContext pcx{layout, hb, {}, 0, win.focused_id(), true, {0, 0, 160, 120}};
+        root.prepaint(layout.bounds(rid), win, pcx);
+
+        CHECK(hb.hit_test_window_control({30.0f, 12.0f}) == WindowControlArea::Drag);
+        CHECK(hb.hit_test_window_control({146.0f, 12.0f}) == WindowControlArea::Close);
+        CHECK(hb.hit_test_window_control({30.0f, 60.0f}) == WindowControlArea::None);
+
+        auto a11y = build_accessibility_tree(hb, win.focused_id());
+        CHECK(a11y.size() == 2);
+        CHECK(a11y[0].role == Role::TitleBar && a11y[0].children.size() == 1);
+        CHECK(a11y[0].children[0].role == Role::Button && a11y[0].children[0].label == "Close Window");
+        CHECK(a11y[1].role == Role::Panel && a11y[1].children.size() == 1);
+        CHECK(a11y[1].children[0].role == Role::Slider &&
+              a11y[1].children[0].label == "Master Gain" &&
+              a11y[1].children[0].focused);
+    }
+
+    // 5) Headless Khronos Vulkan 1.1 SPIR-V execution & RGBA8 pixel readback (when a Vulkan ICD is present)
+#if (defined(_WIN32) || defined(__linux__)) && !defined(__SANITIZE_ADDRESS__)
+    {
+        VulkanBackend vk;
+        if (vk.initialize_headless(128, 96)) {
+            CHECK(vk.backend_kind() == GpuBackendKind::Vulkan);
+            const uint8_t tex_px[16] = {
+                0, 255, 128, 255,  0, 255, 128, 255,
+                0, 255, 128, 255,  0, 255, 128, 255
+            };
+            TextureHandle tex = vk.create_rgba8_texture(2, 2, tex_px);
+            CHECK(tex.valid());
+
+            Scene scene;
+            scene.clear({0, 0, 128, 96});
+
+            // Rounded quad + inset shadow on left
+            QuadPrimitive q{};
+            q.bounds = {8.0f, 8.0f, 40.0f, 40.0f};
+            q.background = rgb(0x2563EB);
+            q.background_end = rgb(0x2563EB);
+            q.corner_radii = Corners::all(6.0f);
+            scene.paint_quad(q);
+
+            // Vector filled circle in middle
+            PathBuilder circle;
+            circle.circle({68.0f, 28.0f}, 14.0f);
+            scene.fill_path(circle, rgb(0xF59E0B));
+
+            // Textured quad on right
+            scene.paint_texture({92.0f, 12.0f, 24.0f, 24.0f}, tex, {0, 0, 1, 1}, true);
+
+            // Group-opacity layer (0.5) at bottom with two overlapping white quads
+            scene.push_layer(0.5f, {8.0f, 56.0f, 100.0f, 32.0f});
+            QuadPrimitive w1{};
+            w1.bounds = {10.0f, 58.0f, 50.0f, 24.0f};
+            w1.background = rgb(0xFFFFFF);
+            w1.background_end = rgb(0xFFFFFF);
+            QuadPrimitive w2 = w1;
+            w2.bounds = {35.0f, 58.0f, 50.0f, 24.0f};
+            scene.paint_quad(w1);
+            scene.paint_quad(w2);
+            scene.pop_layer();
+
+            vk.render(scene, rgb(0x000000), 1.0f);
+            CHECK(vk.present(false).ok());
+
+            std::vector<uint8_t> rgba;
+            CHECK(vk.readback_rgba8(rgba));
+            CHECK(rgba.size() == 128u * 96u * 4u);
+
+            auto px_at = [&](int x, int y, uint8_t& r, uint8_t& g, uint8_t& b) {
+                const size_t off = (static_cast<size_t>(y) * 128u + static_cast<size_t>(x)) * 4u;
+                r = rgba[off + 0];
+                g = rgba[off + 1];
+                b = rgba[off + 2];
+            };
+
+            uint8_t r = 0, g = 0, b = 0;
+            // Blue SDF quad interior
+            px_at(28, 28, r, g, b);
+            CHECK(b > 200 && r < 80);
+
+            // Orange vector circle interior
+            px_at(68, 28, r, g, b);
+            CHECK(r > 220 && g > 130 && b < 40);
+
+            // Green-mint textured quad interior
+            px_at(104, 24, r, g, b);
+            CHECK(g > 230 && r < 20);
+
+            // Isolated 0.5 group-opacity white quads: single vs overlap must match (~127..128)
+            uint8_t r_single = 0, g_single = 0, b_single = 0;
+            uint8_t r_ov = 0, g_ov = 0, b_ov = 0;
+            px_at(20, 70, r_single, g_single, b_single);
+            px_at(48, 70, r_ov, g_ov, b_ov);
+            CHECK(std::abs(static_cast<int>(r_single) - 128) <= 4);
+            CHECK(std::abs(static_cast<int>(r_ov) - 128) <= 4);
+            CHECK(std::abs(static_cast<int>(r_ov) - static_cast<int>(r_single)) <= 2);
+
+            vk.destroy_texture(tex);
+        }
+    }
+#endif
+}
+
 } // namespace
 
 int main() {
@@ -1937,9 +2216,10 @@ int main() {
     test_wave2_arena_destructors_state_entities_focus_and_capture_bubble();
     test_wave3_flexbox_wrap_virtual_list_portals_and_dnd();
     test_wave4_shaping_memory_fonts_lru_subpixel_color_and_ime();
+    test_wave5_compositing_paths_vulkan_and_desktop_apis();
 
     if (g_failed == 0) {
-        std::printf("PrismaUI tests: ALL PASSED (25/25)\n");
+        std::printf("PrismaUI tests: ALL PASSED (26/26)\n");
         return 0;
     }
     std::fprintf(stderr, "PrismaUI tests: %d FAILED\n", g_failed);
