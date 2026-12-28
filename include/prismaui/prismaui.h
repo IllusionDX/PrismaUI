@@ -15,6 +15,7 @@
 #include "prismaui/input/actions.h"
 #include "prismaui/input/dnd.h"
 #include "prismaui/input/events.h"
+#include "prismaui/input/tablet.h"
 #include "prismaui/input/text_input.h"
 #include "prismaui/layout/flexbox.h"
 #include "prismaui/platform/platform_window.h"

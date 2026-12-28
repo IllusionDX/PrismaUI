@@ -9,6 +9,7 @@
 #include <vector>
 #include "prismaui/core/types.h"
 #include "prismaui/input/events.h"
+#include "prismaui/input/tablet.h"
 #include "prismaui/input/text_input.h"
 
 namespace prismaui {
@@ -197,7 +198,14 @@ public:
     virtual void set_capture(bool capture) = 0;
     virtual void set_pointer_lock(bool locked) { pointer_locked_ = locked; }
     virtual bool is_pointer_locked() const { return pointer_locked_; }
-    virtual void set_wintab_enabled(bool /*enabled*/) {}
+    virtual void set_tablet_backend(TabletBackendMode mode) {
+        tablet_backend_ = mode;
+        set_wintab_enabled(mode != TabletBackendMode::WindowsInk);
+    }
+    virtual TabletBackendMode tablet_backend() const { return tablet_backend_; }
+    virtual void set_wintab_enabled(bool enabled) {
+        tablet_backend_ = enabled ? TabletBackendMode::WinTab : TabletBackendMode::WindowsInk;
+    }
     virtual void set_text_input_rect(Rect /*cursor_dip*/) {}
     virtual void invalidate() = 0;
     virtual void set_animation_timer(bool active) = 0;
@@ -262,6 +270,7 @@ public:
 
 protected:
     bool pointer_locked_ = false;
+    TabletBackendMode tablet_backend_ = TabletBackendMode::WindowsInk;
 };
 
 } // namespace prismaui

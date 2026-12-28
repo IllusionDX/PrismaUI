@@ -96,6 +96,9 @@ private:
         int pressure_axis = -1;
         double pressure_min = 0.0;
         double pressure_max = 1.0;
+        int tangential_axis = -1;
+        double tangential_min = -1.0;
+        double tangential_max = 1.0;
         int tilt_x_axis = -1;
         double tilt_x_min = -60.0;
         double tilt_x_max = 60.0;
@@ -105,6 +108,12 @@ private:
         int twist_axis = -1;
         double twist_min = 0.0;
         double twist_max = 360.0;
+        float last_pressure = 0.0f;
+        float last_tangential = 0.0f;
+        float last_tilt_x = 0.0f;
+        float last_tilt_y = 0.0f;
+        float last_twist = 0.0f;
+        bool has_seen_pressure = false;
     };
 
     Display* display_ = nullptr;

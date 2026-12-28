@@ -1079,19 +1079,29 @@ void X11Window::scan_xi2_devices() {
                     info.pressure_axis = v->number;
                     info.pressure_min = v->min;
                     info.pressure_max = (v->max > v->min) ? v->max : (v->min + 1.0);
+                    info.last_pressure = static_cast<float>(std::clamp(
+                        (v->value - info.pressure_min) / (info.pressure_max - info.pressure_min), 0.0, 1.0));
                     if (info.type == PointerType::Mouse) info.type = PointerType::Pen;
+                } else if (la.find("wheel") != std::string::npos || la.find("slider") != std::string::npos) {
+                    info.tangential_axis = v->number;
+                    info.tangential_min = v->min;
+                    info.tangential_max = (v->max > v->min) ? v->max : 1.0;
                 } else if (la.find("tilt x") != std::string::npos) {
                     info.tilt_x_axis = v->number;
                     info.tilt_x_min = v->min;
                     info.tilt_x_max = (v->max > v->min) ? v->max : 60.0;
+                    info.last_tilt_x = normalize_symmetric_tilt_deg(v->value, info.tilt_x_min, info.tilt_x_max);
                 } else if (la.find("tilt y") != std::string::npos) {
                     info.tilt_y_axis = v->number;
                     info.tilt_y_min = v->min;
                     info.tilt_y_max = (v->max > v->min) ? v->max : 60.0;
+                    info.last_tilt_y = normalize_symmetric_tilt_deg(v->value, info.tilt_y_min, info.tilt_y_max);
                 } else if (la.find("rotation") != std::string::npos || la.find("twist") != std::string::npos) {
                     info.twist_axis = v->number;
                     info.twist_min = v->min;
                     info.twist_max = (v->max > v->min) ? v->max : 360.0;
+                    double norm = (v->value - info.twist_min) / (info.twist_max - info.twist_min);
+                    info.last_twist = static_cast<float>(std::clamp(norm * 360.0, 0.0, 360.0));
                 }
             }
         }
@@ -1142,7 +1152,13 @@ void X11Window::handle_xi2_event(const void* cookie_data, int evtype) {
                             (dev_it->second.type == PointerType::Pen || dev_it->second.type == PointerType::Eraser));
 
     if (is_stylus && cbs_.on_pointer) {
-        const XiDeviceInfo& dev = dev_it->second;
+        XiDeviceInfo& dev = dev_it->second;
+        // Ignore legacy X11 wheel pseudo-buttons (4..7) on stylus devices so they don't emit false Down/Up strokes.
+        if ((evtype == XI_ButtonPress || evtype == XI_ButtonRelease) &&
+            xie->detail >= 4 && xie->detail <= 7) {
+            return;
+        }
+
         PointerEvent pe{};
         pe.pointer_id = static_cast<uint32_t>(xie->sourceid);
         pe.pointer_type = dev.type;
@@ -1153,40 +1169,68 @@ void X11Window::handle_xi2_event(const void* cookie_data, int evtype) {
         pe.button = (xie->detail == 3) ? MouseButton::Right
                   : (xie->detail == 2) ? MouseButton::Middle : MouseButton::Left;
 
+        // X11 XI2 `buttons.mask` reflects state PRIOR to the current press/release event.
         if (xie->buttons.mask_len > 0) {
             if (XIMaskIsSet(xie->buttons.mask, 1)) pe.buttons_mask |= pointer_buttons::Left;
-            if (XIMaskIsSet(xie->buttons.mask, 2)) pe.buttons_mask |= pointer_buttons::Middle;
+            if (XIMaskIsSet(xie->buttons.mask, 2)) pe.buttons_mask |= pointer_buttons::Barrel;
             if (XIMaskIsSet(xie->buttons.mask, 3)) pe.buttons_mask |= pointer_buttons::Right;
             if (XIMaskIsSet(xie->buttons.mask, 8) || XIMaskIsSet(xie->buttons.mask, 9)) {
                 pe.buttons_mask |= pointer_buttons::Barrel;
             }
         }
-        if (evtype == XI_ButtonPress && xie->detail == 1) pe.buttons_mask |= pointer_buttons::Left;
+        if (evtype == XI_ButtonPress) {
+            if (xie->detail == 1) pe.buttons_mask |= pointer_buttons::Left;
+            else if (xie->detail == 2 || xie->detail == 8 || xie->detail == 9) pe.buttons_mask |= pointer_buttons::Barrel;
+            else if (xie->detail == 3) pe.buttons_mask |= pointer_buttons::Right;
+        } else if (evtype == XI_ButtonRelease) {
+            if (xie->detail == 1) pe.buttons_mask &= ~pointer_buttons::Left;
+            else if (xie->detail == 2) pe.buttons_mask &= ~pointer_buttons::Barrel;
+            else if (xie->detail == 3) pe.buttons_mask &= ~pointer_buttons::Right;
+        }
         if (dev.type == PointerType::Eraser) pe.buttons_mask |= pointer_buttons::Eraser;
 
-        PointerSample s{};
-        s.position = pos;
-        s.pressure = (pe.buttons_mask & pointer_buttons::Left) ? 1.0f : 0.0f;
-        s.timestamp_us = static_cast<uint64_t>(xie->time) * 1000ull;
-
+        // Xorg XI2 omits unchanged valuators from `xie->valuators.mask`; update per-device cached state
+        // so steady-pressure strokes never jump to 1.0f or zero out tilt on sparse motion events.
         const double* val = xie->valuators.values;
         for (int axis = 0; axis < xie->valuators.mask_len * 8; ++axis) {
             if (!XIMaskIsSet(xie->valuators.mask, axis)) continue;
-            double v = *val++;
+            const double v = *val++;
             if (axis == dev.pressure_axis) {
-                s.pressure = static_cast<float>(std::clamp(
+                dev.last_pressure = static_cast<float>(std::clamp(
                     (v - dev.pressure_min) / (dev.pressure_max - dev.pressure_min), 0.0, 1.0));
+                dev.has_seen_pressure = true;
+            } else if (axis == dev.tangential_axis) {
+                dev.last_tangential = static_cast<float>(std::clamp(
+                    (v - dev.tangential_min) / (dev.tangential_max - dev.tangential_min), -1.0, 1.0));
             } else if (axis == dev.tilt_x_axis) {
-                double norm = (v - dev.tilt_x_min) / (dev.tilt_x_max - dev.tilt_x_min);
-                s.tilt_x = static_cast<float>(norm * 120.0 - 60.0);
+                dev.last_tilt_x = normalize_symmetric_tilt_deg(v, dev.tilt_x_min, dev.tilt_x_max);
             } else if (axis == dev.tilt_y_axis) {
-                double norm = (v - dev.tilt_y_min) / (dev.tilt_y_max - dev.tilt_y_min);
-                s.tilt_y = static_cast<float>(norm * 120.0 - 60.0);
+                dev.last_tilt_y = normalize_symmetric_tilt_deg(v, dev.tilt_y_min, dev.tilt_y_max);
             } else if (axis == dev.twist_axis) {
-                double norm = (v - dev.twist_min) / (dev.twist_max - dev.twist_min);
-                s.twist = static_cast<float>(std::clamp(norm * 360.0, 0.0, 360.0));
+                const double norm = (v - dev.twist_min) / (dev.twist_max - dev.twist_min);
+                dev.last_twist = static_cast<float>(std::clamp(norm * 360.0, 0.0, 360.0));
             }
         }
+
+        const bool tip_down = (pe.buttons_mask & pointer_buttons::Left) != 0;
+        if (!tip_down) {
+            dev.last_pressure = 0.0f;
+        }
+
+        PointerSample s{};
+        s.position = pos;
+        if (!tip_down) {
+            s.pressure = 0.0f;
+        } else if (dev.pressure_axis >= 0 && dev.has_seen_pressure) {
+            s.pressure = dev.last_pressure;
+        } else {
+            s.pressure = 1.0f;
+        }
+        s.tangential_pressure = dev.last_tangential;
+        s.tilt_x = dev.last_tilt_x;
+        s.tilt_y = dev.last_tilt_y;
+        s.twist = dev.last_twist;
+        s.timestamp_us = static_cast<uint64_t>(xie->time) * 1000ull;
 
         pe.sample = s;
         pe.coalesced.push_back(s);

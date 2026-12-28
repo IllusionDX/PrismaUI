@@ -41,6 +41,7 @@ public:
     void set_cursor(CursorKind kind) override;
     void set_capture(bool capture) override;
     void set_pointer_lock(bool locked) override;
+    void set_tablet_backend(TabletBackendMode mode) override;
     void set_wintab_enabled(bool enabled) override;
     void set_text_input_rect(Rect cursor_dip) override;
     void invalidate() override;
@@ -76,7 +77,8 @@ private:
     static LRESULT CALLBACK static_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
     LRESULT handle_msg(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
     bool handle_wm_pointer(HWND hwnd, UINT msg, WPARAM wParam);
-    bool handle_wintab_packet(HWND hwnd, WPARAM wParam, LPARAM lParam);
+    bool drain_wintab_packets(HWND hwnd);
+    bool is_wintab_context_active() const noexcept;
     void apply_cursor();
     void apply_ime_rect();
 
@@ -94,6 +96,7 @@ private:
     bool timer_active_ = false;
     bool wintab_enabled_ = false;
     bool wintab_in_proximity_ = false;
+    TabletPacketCoalescer wintab_coalescer_{};
     std::unique_ptr<WinTabState> wintab_;
     CursorKind cursor_ = CursorKind::Default;
     uint16_t pending_high_surrogate_ = 0;

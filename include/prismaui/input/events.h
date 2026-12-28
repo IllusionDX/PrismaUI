@@ -96,6 +96,7 @@ constexpr uint32_t Eraser = 1u << 4;
 struct PointerSample {
     Vec2 position{};
     float pressure = 1.0f;
+    float tangential_pressure = 0.0f;
     float tilt_x = 0.0f;
     float tilt_y = 0.0f;
     float twist = 0.0f;

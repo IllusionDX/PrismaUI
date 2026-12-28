@@ -60,6 +60,10 @@ public:
     EM_BOOL on_mouse_cb(int type, const EmscriptenMouseEvent* e);
     EM_BOOL on_wheel_cb(const EmscriptenWheelEvent* e);
     EM_BOOL on_touch_cb(int type, const EmscriptenTouchEvent* e);
+    void on_pen_pointer_cb(int action, uint32_t pointer_id, int is_eraser, uint32_t buttons_mask,
+                           float x, float y, float pressure, float tangential,
+                           float tilt_x, float tilt_y, float twist, double time_ms,
+                           int shift, int ctrl, int alt, int meta);
     EM_BOOL on_key_cb(int type, const EmscriptenKeyboardEvent* e);
     EM_BOOL on_resize_cb(const EmscriptenUiEvent* e);
     void on_raf_tick();
@@ -81,6 +85,7 @@ private:
     CursorKind cursor_ = CursorKind::Default;
     Vec2 last_mouse_{};
     bool has_last_mouse_ = false;
+    bool pen_active_ = false;
     mutable std::string local_clipboard_;
     std::function<void()> tick_fn_;
     PlatformWindowCallbacks cbs_{};

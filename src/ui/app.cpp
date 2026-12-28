@@ -145,6 +145,8 @@ struct UiSurface::Impl final : public Window {
     std::vector<std::function<void()>> pending_tasks;
 
     Vec2 mouse_pos{-10000.0f, -10000.0f};
+    Vec2 last_pointer_pos{};
+    bool has_last_pointer_pos = false;
     uint64_t captured_id = 0;
     uint64_t pressed_id = 0;
     uint64_t focused_id_val = 0;
@@ -356,6 +358,14 @@ struct UiSurface::Impl final : public Window {
 
     void set_focus(uint64_t id) override {
         apply_focus_change(id, focus_visible_val);
+    }
+
+    void set_tablet_backend(TabletBackendMode mode) override {
+        if (plat) plat->set_tablet_backend(mode);
+    }
+
+    TabletBackendMode tablet_backend() const override {
+        return plat ? plat->tablet_backend() : TabletBackendMode::WindowsInk;
     }
 
     void request_redraw() override { needs_redraw = true; }
@@ -849,52 +859,168 @@ struct UiSurface::Impl final : public Window {
             if (plat->is_embedded()) plat->invalidate();
         };
         cbs.on_pointer = [this](PointerEvent& ev) {
-            if (ev.is_primary) mouse_pos = ev.sample.position;
-            const Hitbox* target = captured_id ? hitboxes.find_by_id(captured_id) : hitboxes.top_hit(ev.sample.position);
-            if (target && target->on_pointer) {
-                target->on_pointer(ev);
+            Vec2 delta{};
+            if (ev.is_primary) {
+                delta = has_last_pointer_pos ? (ev.sample.position - last_pointer_pos) : Vec2{};
+                last_pointer_pos = ev.sample.position;
+                has_last_pointer_pos = true;
+                mouse_pos = ev.sample.position;
             }
-            if (!ev.handled && ev.is_primary) {
+
+            std::vector<const Hitbox*> stack;
+            if (captured_id != 0) {
+                if (const Hitbox* cap = hitboxes.find_by_id(captured_id)) {
+                    stack.push_back(cap);
+                }
+            } else {
+                hitboxes.hits_at(ev.sample.position, stack);
+            }
+
+            for (const Hitbox* hb : stack) {
+                if (hb->on_pointer) {
+                    hb->on_pointer(ev);
+                    if (ev.handled) break;
+                }
+            }
+
+            if (ev.is_primary) {
                 if (ev.action == PointerAction::Down) {
-                    uint32_t streak = update_click_streak(ev.sample.position, ev.button);
-                    pressed_id = target ? target->id : 0;
-                    apply_focus_change((target && target->is_click_focusable() && target->id != 0) ? target->id : 0, false);
-                    if (target && target->on_mouse_down) {
-                        MouseDownEvent me{ev.sample.position, ev.button, ev.mods, streak, false, EventPhase::Bubble};
-                        target->on_mouse_down(me);
+                    const uint32_t streak = update_click_streak(ev.sample.position, ev.button);
+                    uint64_t next_focus = 0;
+                    uint64_t next_pressed = 0;
+                    for (const Hitbox* hb : stack) {
+                        if (ev.button == MouseButton::Left && next_pressed == 0 &&
+                            (hb->on_click || hb->on_mouse_down || hb->on_pointer || hb->is_click_focusable())) {
+                            next_pressed = hb->id;
+                        }
+                        if (ev.button == MouseButton::Left && next_focus == 0 &&
+                            hb->is_click_focusable() && hb->id != 0) {
+                            next_focus = hb->id;
+                        }
+                    }
+                    pressed_id = next_pressed;
+                    if (ev.button == MouseButton::Left) {
+                        apply_focus_change(next_focus, false);
+                    }
+
+                    if (!ev.handled) {
+                        if (ev.button == MouseButton::Left) {
+                            drag_controller_.handle_mouse_down(ev.sample.position, ev.mods, hitboxes);
+                        }
+                        MouseDownEvent me{ev.sample.position, ev.button, ev.mods, streak, false, EventPhase::Capture};
+                        for (int i = static_cast<int>(stack.size()) - 1; i >= 0; --i) {
+                            const Hitbox* hb = stack[static_cast<size_t>(i)];
+                            if (hb->on_mouse_down_capture) {
+                                hb->on_mouse_down_capture(me);
+                                if (me.handled) break;
+                            }
+                        }
+                        if (!me.handled && ev.button == MouseButton::Left && !stack.empty()) {
+                            const Hitbox* top_hb = stack.front();
+                            if (top_hb->window_control == WindowControlArea::Drag &&
+                                !top_hb->on_click && !top_hb->on_mouse_down) {
+                                if (streak == 2) plat->toggle_maximize();
+                                else plat->start_system_move();
+                                me.handled = true;
+                            }
+                        }
+                        if (!me.handled) {
+                            me.phase = EventPhase::Bubble;
+                            for (const Hitbox* hb : stack) {
+                                if (hb->on_mouse_down) {
+                                    hb->on_mouse_down(me);
+                                }
+                                if (me.handled || hb->on_click) break;
+                            }
+                        }
                     }
                 } else if (ev.action == PointerAction::Move) {
-                    if (target && target->on_mouse_move) {
+                    const bool left_down = (ev.buttons_mask & pointer_buttons::Left) != 0;
+                    if (!ev.handled &&
+                        drag_controller_.handle_mouse_move(ev.sample.position, left_down, ev.mods, hitboxes, *this)) {
+                        pressed_id = 0;
+                        plat->set_cursor(drag_controller_.hovered_drop_target_id() != 0 ? CursorKind::Hand : CursorKind::Default);
+                        needs_redraw = true;
+                        if (plat->is_embedded()) plat->invalidate();
+                        return;
+                    }
+                    if (!ev.handled) {
                         MouseMoveEvent me{};
                         me.position = ev.sample.position;
-                        me.left_down = (ev.buttons_mask & pointer_buttons::Left) != 0;
+                        me.delta = delta;
+                        me.left_down = left_down;
                         me.right_down = (ev.buttons_mask & pointer_buttons::Right) != 0;
                         me.middle_down = (ev.buttons_mask & pointer_buttons::Middle) != 0;
                         me.mods = ev.mods;
-                        target->on_mouse_move(me);
+                        for (const Hitbox* hb : stack) {
+                            if (hb->on_mouse_move) {
+                                hb->on_mouse_move(me);
+                                if (me.handled) break;
+                            }
+                        }
                     }
                 } else if (ev.action == PointerAction::Up || ev.action == PointerAction::Cancel) {
-                    if (target && target->on_mouse_up) {
-                        MouseUpEvent me{ev.sample.position, ev.button, ev.mods, false};
-                        target->on_mouse_up(me);
+                    if (!ev.handled && ev.action == PointerAction::Up && ev.button == MouseButton::Left &&
+                        drag_controller_.handle_mouse_up(ev.sample.position, ev.mods, hitboxes, *this)) {
+                        pressed_id = 0;
+                        if (captured_id != 0) release_mouse();
+                        needs_redraw = true;
+                        if (plat->is_embedded()) plat->invalidate();
+                        return;
                     }
-                    if (ev.action == PointerAction::Up && ev.button == MouseButton::Left && pressed_id != 0) {
-                        std::vector<const Hitbox*> stack;
-                        hitboxes.hits_at(ev.sample.position, stack);
+                    if (!ev.handled) {
+                        MouseUpEvent me{ev.sample.position, ev.button, ev.mods, false};
                         for (const Hitbox* hb : stack) {
-                            if (hb->id == pressed_id && hb->on_click) {
-                                ClickEvent ce{ev.sample.position, ev.mods, false, std::max(1u, click_streak)};
-                                hb->on_click(ce, *this);
-                                break;
+                            if (hb->on_mouse_up) {
+                                hb->on_mouse_up(me);
+                                if (me.handled) break;
+                            }
+                        }
+                        if (ev.action == PointerAction::Up && ev.button == MouseButton::Left && pressed_id != 0) {
+                            std::vector<const Hitbox*> release_stack;
+                            hitboxes.hits_at(ev.sample.position, release_stack);
+                            for (const Hitbox* hb : release_stack) {
+                                if (hb->id == pressed_id && hb->on_click) {
+                                    ClickEvent ce{ev.sample.position, ev.mods, false, std::max(1u, click_streak)};
+                                    hb->on_click(ce, *this);
+                                    break;
+                                }
                             }
                         }
                     }
                     pressed_id = 0;
                     if (captured_id != 0) release_mouse();
                 }
+
+                // Keep hover highlights, enter/leave callbacks, and cursor feedback synchronized with stylus motion.
+                hitboxes.resolve_hover(mouse_pos, captured_id);
+                const auto& curr_hovered = hitboxes.hovered_ids();
+                if (curr_hovered != prev_hovered_ids) {
+                    for (uint64_t old_id : prev_hovered_ids) {
+                        if (curr_hovered.find(old_id) == curr_hovered.end()) {
+                            if (const Hitbox* h = hitboxes.find_by_id(old_id)) {
+                                if (h->on_mouse_leave) h->on_mouse_leave();
+                            }
+                        }
+                    }
+                    for (uint64_t new_id : curr_hovered) {
+                        if (prev_hovered_ids.find(new_id) == prev_hovered_ids.end()) {
+                            if (const Hitbox* h = hitboxes.find_by_id(new_id)) {
+                                if (h->on_mouse_enter) h->on_mouse_enter();
+                            }
+                        }
+                    }
+                    prev_hovered_ids = curr_hovered;
+                }
+                if (const Hitbox* active = captured_id ? hitboxes.find_by_id(captured_id) : hitboxes.top_hit(mouse_pos)) {
+                    plat->set_cursor(active->cursor);
+                } else {
+                    plat->set_cursor(CursorKind::Default);
+                }
             } else if (ev.action == PointerAction::Up || ev.action == PointerAction::Cancel) {
                 if (captured_id != 0) release_mouse();
             }
+
             needs_redraw = true;
             if (plat->is_embedded()) plat->invalidate();
         };
@@ -1278,7 +1404,13 @@ bool UiSurface::create_standalone(const WindowOptions& options, RenderRootFn ren
         impl_->plat->set_max_size(static_cast<int>(options.max_size->width),
                                   static_cast<int>(options.max_size->height));
     }
-    if (options.enable_wintab) impl_->plat->set_wintab_enabled(true);
+    const TabletBackendMode effective_tablet =
+        (options.tablet_backend != TabletBackendMode::WindowsInk)
+            ? options.tablet_backend
+            : (options.enable_wintab ? TabletBackendMode::WinTab : TabletBackendMode::WindowsInk);
+    if (effective_tablet != TabletBackendMode::WindowsInk) {
+        impl_->plat->set_tablet_backend(effective_tablet);
+    }
     if (!impl_->init_backends()) return false;
     impl_->plat->show();
     impl_->render_frame();
@@ -1306,7 +1438,13 @@ bool UiSurface::attach_to_parent(void* native_parent, const WindowOptions& optio
         impl_->plat->set_max_size(static_cast<int>(options.max_size->width),
                                   static_cast<int>(options.max_size->height));
     }
-    if (options.enable_wintab) impl_->plat->set_wintab_enabled(true);
+    const TabletBackendMode effective_tablet =
+        (options.tablet_backend != TabletBackendMode::WindowsInk)
+            ? options.tablet_backend
+            : (options.enable_wintab ? TabletBackendMode::WinTab : TabletBackendMode::WindowsInk);
+    if (effective_tablet != TabletBackendMode::WindowsInk) {
+        impl_->plat->set_tablet_backend(effective_tablet);
+    }
     if (!impl_->init_backends()) return false;
     impl_->render_frame();
     return true;
