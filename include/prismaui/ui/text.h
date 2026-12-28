@@ -2,7 +2,9 @@
 
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <utility>
+#include <vector>
 #include "prismaui/text/font_rasterizer.h"
 #include "prismaui/text/glyph_cache.h"
 #include "prismaui/ui/element.h"
@@ -22,7 +24,8 @@ public:
     TextElement&& name params && { __VA_ARGS__ return std::move(*this); }
 
     PUI_TEXT_METHOD(family, (std::string f), { font_.family = std::move(f); })
-    PUI_TEXT_METHOD(size, (float px_val), { font_.size_px = px_val; })
+    PUI_TEXT_METHOD(size, (float px_val), { font_.size_px = px_val; has_size_rem_ = false; })
+    PUI_TEXT_METHOD(size_rem, (float rem_val), { size_rem_ = rem_val; has_size_rem_ = true; })
     PUI_TEXT_METHOD(bold, (bool b = true), { font_.bold = b; font_.weight = b ? 700u : 400u; })
     PUI_TEXT_METHOD(weight, (uint16_t w), { font_.weight = w; font_.bold = (w >= 600u); })
     PUI_TEXT_METHOD(italic, (bool it = true), { font_.italic = it; })
@@ -33,6 +36,12 @@ public:
     PUI_TEXT_METHOD(wrap, (float max_width_dip), { max_width_ = max_width_dip; elide_ = false; })
     PUI_TEXT_METHOD(elide, (float max_width_dip), { max_width_ = max_width_dip; elide_ = true; })
     PUI_TEXT_METHOD(color, (Color c), { color_ = c; })
+    PUI_TEXT_METHOD(group_hover_color, (Color c), {
+        group_hover_colors_.push_back({element_id("default"), c});
+    })
+    PUI_TEXT_METHOD(group_hover_color, (std::string_view group_name, Color c), {
+        group_hover_colors_.push_back({element_id(group_name), c});
+    })
 
 #undef PUI_TEXT_METHOD
 
@@ -52,9 +61,17 @@ public:
     void paint(Rect bounds, Scene& scene, PaintContext& cx) override;
 
 private:
+    struct GroupColorRule {
+        uint64_t group_name_id = 0;
+        Color color{};
+    };
+
     std::string content_;
     FontKey font_{};
+    float size_rem_ = 1.0f;
+    bool has_size_rem_ = false;
     Color color_ = rgb(0xEDEDEF);
+    std::vector<GroupColorRule> group_hover_colors_{};
     float max_width_ = 0.0f;
     bool elide_ = false;
     TextLayout cached_layout_{};

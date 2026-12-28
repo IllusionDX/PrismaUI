@@ -88,11 +88,19 @@ private:
     uint64_t next_seq_ = 0;
 };
 
+struct GroupScopeEntry {
+    uint64_t group_name_id = 0;
+    uint64_t hitbox_id = 0;
+
+    constexpr bool operator==(const GroupScopeEntry&) const noexcept = default;
+};
+
 struct LayoutContext {
     LayoutTree& tree;
     GlyphCache* glyphs = nullptr;
     float dpi_scale = 1.0f;
     ImageCache* images = nullptr;
+    float root_font_size = 16.0f;
 };
 
 struct PrepaintContext {
@@ -110,6 +118,7 @@ struct PrepaintContext {
     std::vector<KeyContext> context_stack{};
     DeferredOverlayQueue* deferred_queue = nullptr;
     Rect viewport_rect{};
+    std::vector<GroupScopeEntry> group_stack{};
 
     void flush_deferred(Window& window) {
         if (deferred_queue) deferred_queue->flush_prepaint(window, *this);
@@ -130,6 +139,22 @@ struct PaintContext {
     uint64_t active_drop_target_id = 0;
     VectorCache* vectors = nullptr;
     ImageCache* images = nullptr;
+    std::vector<GroupScopeEntry> group_stack{};
+
+    bool is_group_hovered(uint64_t group_name_id) const {
+        if (!hitboxes || group_name_id == 0) return false;
+        for (int i = static_cast<int>(group_stack.size()) - 1; i >= 0; --i) {
+            const auto& entry = group_stack[static_cast<size_t>(i)];
+            if (entry.group_name_id == group_name_id) {
+                return hitboxes->is_within_hovered(entry.hitbox_id);
+            }
+        }
+        return false;
+    }
+
+    bool is_group_hovered(std::string_view group_name = "default") const {
+        return is_group_hovered(element_id(group_name));
+    }
 
     void flush_deferred(Scene& scene) {
         if (deferred_queue) deferred_queue->flush_paint(scene, *this);

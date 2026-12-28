@@ -196,7 +196,8 @@ public:
         if (end_idx <= first_idx || visible.empty()) return;
 
         mounted_.reserve(end_idx - first_idx);
-        LayoutContext slice_lcx{slice_tree_, cx.glyphs, cx.dpi_scale, window.image_cache()};
+        slice_tree_.set_root_font_size(window.root_font_size());
+        LayoutContext slice_lcx{slice_tree_, cx.glyphs, cx.dpi_scale, window.image_cache(), window.root_font_size()};
 
         for (size_t idx = first_idx; idx < end_idx; ++idx) {
             ElementPtr item_elem = builder_(idx, window);
@@ -239,7 +240,8 @@ public:
                 list_hb_id,
                 cx.context_stack,
                 cx.deferred_queue,
-                cx.viewport_rect
+                cx.viewport_rect,
+                cx.group_stack
             };
             item_elem->prepaint(screen_b, window, item_pcx);
             mounted_.push_back({idx, std::move(item_elem), screen_b, slot_origin});
@@ -275,7 +277,8 @@ public:
                 cx.deferred_queue,
                 cx.active_drop_target_id,
                 cx.vectors,
-                cx.images
+                cx.images,
+                cx.group_stack
             };
             m.element->paint(m.bounds, scene, item_cx);
         }

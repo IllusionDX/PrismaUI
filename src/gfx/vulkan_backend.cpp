@@ -1536,8 +1536,12 @@ void VulkanBackend::render(const Scene& scene, Color clear_color, float dpi_scal
                                 ? (q.snap_to_pixel ? std::max(1.0f, std::round(q.border_width * dpi_scale))
                                                    : q.border_width * dpi_scale)
                                 : 0.0f;
-                params[3] = q.gradient == GradientDirection::Vertical ? 1.0f
-                          : (q.gradient == GradientDirection::Horizontal ? 2.0f : 0.0f);
+                if (q.gradient == GradientDirection::Checkerboard) {
+                    inner[0] = q.pattern_offset.x * dpi_scale;
+                    inner[1] = q.pattern_offset.y * dpi_scale;
+                    params[1] = std::max(1.0f, q.pattern_size * dpi_scale);
+                }
+                params[3] = static_cast<float>(q.gradient);
             } else {
                 const auto& s = cmd.shadow;
                 float blur = std::max(0.0f, s.shadow.blur * dpi_scale);

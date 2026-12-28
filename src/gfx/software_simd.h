@@ -25,6 +25,10 @@ struct SdfQuadSpanParams {
     float border_width = 0.0f;
     bool has_border = false;
     bool is_horiz_gradient = false;
+    bool is_checkerboard = false;
+    int checker_row_parity = 0;
+    float checker_origin_x = 0.0f;
+    float checker_cell_px = 8.0f;
     float grad_x0 = 0.0f;
     float grad_inv_w = 0.0f;
     Color grad_start{};
@@ -33,6 +37,10 @@ struct SdfQuadSpanParams {
     uint8_t fill_g = 0;
     uint8_t fill_b = 0;
     uint8_t fill_a = 0;
+    uint8_t fill2_r = 0;
+    uint8_t fill2_g = 0;
+    uint8_t fill2_b = 0;
+    uint8_t fill2_a = 0;
     uint8_t border_r = 0;
     uint8_t border_g = 0;
     uint8_t border_b = 0;
@@ -53,8 +61,15 @@ struct SoftwareSimdOps {
                                 float x0, float inv_w,
                                 Color c_start, Color c_end) = nullptr;
 
+    // Fills or SrcOver-blends an unrounded 2D checkerboard scanline across `dst[0 .. count)`
+    // starting at pixel index `start_x` for a row with cell parity `row_parity` (`0` or `1`).
+    void (*checkerboard_span)(uint32_t* dst, int start_x, int count,
+                              float origin_x, float cell_px, int row_parity,
+                              uint8_t r0, uint8_t g0, uint8_t b0, uint8_t a0,
+                              uint8_t r1, uint8_t g1, uint8_t b1, uint8_t a1) = nullptr;
+
     // Evaluates analytical 4-corner rounded-box SDF, anti-aliased edge coverage, optional border ring,
-    // and optional horizontal gradient across `dst[0 .. count)` starting at pixel `start_x` (unclipped by rounded clip).
+    // and optional horizontal gradient or checkerboard across `dst[0 .. count)` starting at pixel `start_x`.
     void (*sdf_quad_span)(uint32_t* dst, int start_x, int count,
                           const SdfQuadSpanParams& params) = nullptr;
 

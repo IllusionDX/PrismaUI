@@ -71,8 +71,16 @@ public:
     PUI_IMG_METHOD(size, (float w_px, float h_px), { style_.width = Length::px(w_px); style_.height = Length::px(h_px); })
     PUI_IMG_METHOD(w, (float px), { style_.width = Length::px(px); })
     PUI_IMG_METHOD(h, (float px), { style_.height = Length::px(px); })
+    PUI_IMG_METHOD(size, (Length len), { style_.width = len; style_.height = len; })
     PUI_IMG_METHOD(w, (Length len), { style_.width = len; })
     PUI_IMG_METHOD(h, (Length len), { style_.height = len; })
+    PUI_IMG_METHOD(w_rem, (float r), { style_.width = Length::rem(r); })
+    PUI_IMG_METHOD(h_rem, (float r), { style_.height = Length::rem(r); })
+    PUI_IMG_METHOD(size_rem, (float r), { style_.width = Length::rem(r); style_.height = Length::rem(r); })
+    PUI_IMG_METHOD(grid_col, (int32_t start, uint32_t span = 1), { style_.grid_column = GridPlacement::at(start, span); })
+    PUI_IMG_METHOD(grid_row, (int32_t start, uint32_t span = 1), { style_.grid_row = GridPlacement::at(start, span); })
+    PUI_IMG_METHOD(col_span, (uint32_t span), { style_.grid_column.span = std::max(1u, span); })
+    PUI_IMG_METHOD(row_span, (uint32_t span), { style_.grid_row.span = std::max(1u, span); })
     PUI_IMG_METHOD(w_full, (), { style_.width = Length::percent(100.0f); })
     PUI_IMG_METHOD(h_full, (), { style_.height = Length::percent(100.0f); })
     PUI_IMG_METHOD(min_w, (float px), { style_.min_width = px; })
@@ -109,7 +117,19 @@ public:
     PUI_IMG_METHOD(rounded_full, (), { corners_ = Corners::all(9999.0f); })
     PUI_IMG_METHOD(rounded_corners, (float tl, float tr, float br, float bl), { corners_ = {tl, tr, br, bl}; })
     PUI_IMG_METHOD(border, (float width, Color c), { border_width_ = width; border_color_ = c; })
-    PUI_IMG_METHOD(bg, (Color c), { bg_ = c; })
+    PUI_IMG_METHOD(bg, (Color c), { bg_ = c; use_checkerboard_ = false; })
+    PUI_IMG_METHOD(checkerboard, (float cell_size_dip = 8.0f, Color color_a = rgb(0x2A2A2E), Color color_b = rgb(0x1E1E22)), {
+        use_checkerboard_ = true;
+        checker_cell_size_ = std::max(1.0f, cell_size_dip);
+        bg_ = color_a;
+        bg_end_ = color_b;
+    })
+    PUI_IMG_METHOD(checkerboard_light, (float cell_size_dip = 8.0f), {
+        use_checkerboard_ = true;
+        checker_cell_size_ = std::max(1.0f, cell_size_dip);
+        bg_ = rgb(0xFFFFFF);
+        bg_end_ = rgb(0xCCCCCC);
+    })
     PUI_IMG_METHOD(placeholder_bg, (Color c), { placeholder_bg_ = c; })
     PUI_IMG_METHOD(tint, (Color c), { tint_ = c; })
     PUI_IMG_METHOD(opacity, (float a), { opacity_ = std::clamp(a, 0.0f, 1.0f); })
@@ -142,6 +162,9 @@ private:
     Vec2 object_pos_{0.5f, 0.5f};
     Corners corners_{};
     Color bg_ = Color::transparent();
+    Color bg_end_ = Color::transparent();
+    bool use_checkerboard_ = false;
+    float checker_cell_size_ = 8.0f;
     Color placeholder_bg_ = Color::transparent();
     Color border_color_ = Color::transparent();
     float border_width_ = 0.0f;

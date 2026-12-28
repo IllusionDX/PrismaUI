@@ -88,6 +88,7 @@ public:
         Size measured_intrinsic{};
         Size last_allocated_size{-1.0f, -1.0f};
         float last_dpi_scale = 0.0f;
+        float last_root_font_size = 0.0f;
         bool layout_valid = false;
 
         bool hitboxes_valid = false;
@@ -96,6 +97,8 @@ public:
         uint64_t last_focused_id = 0;
         uint64_t last_parent_hitbox_id = 0;
         std::vector<KeyContext> last_context_stack;
+        std::vector<GroupScopeEntry> last_group_stack;
+        uint64_t last_group_hover_mask = 0;
         std::vector<Hitbox> cached_local_hitboxes;
 
         bool scene_valid = false;

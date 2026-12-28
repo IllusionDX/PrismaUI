@@ -124,7 +124,13 @@ void main() {
     if (outerAlpha <= 0.001) discard;
 
     vec4 fill = vBgStart;
-    if (vParams.w > 0.5) {
+    if (vParams.w > 2.5) {
+        float cellPx = max(1.0, vParams.y);
+        vec2 cell = floor(((vScreenPx - vRect.xy) + vInnerRect.xy) / cellPx);
+        float s = cell.x + cell.y;
+        float parity = s - 2.0 * floor(s * 0.5);
+        fill = (parity < 0.5) ? vBgStart : vBgEnd;
+    } else if (vParams.w > 0.5) {
         float gt = (vParams.w < 1.5) ? vUv.y : vUv.x;
         fill = mix(vBgStart, vBgEnd, gt);
         fill.rgb = clamp(fill.rgb + ignDither(vScreenPx), 0.0, 1.0);
@@ -660,7 +666,9 @@ void WebGL2Backend::render(const Scene& scene, Color clear_color, float dpi_scal
                 }
                 if (w <= 0.0f || h <= 0.0f) continue;
                 float rect[4] = {x, y, w, h};
-                float zero4[4] = {0, 0, 0, 0};
+                const bool is_chk = (q.gradient == GradientDirection::Checkerboard);
+                float inner[4] = {is_chk ? (q.pattern_offset.x * dpi_scale) : 0.0f,
+                                  is_chk ? (q.pattern_offset.y * dpi_scale) : 0.0f, 0.0f, 0.0f};
                 float bg0[4] = {q.background.r, q.background.g, q.background.b, q.background.a};
                 float bg1[4] = {q.background_end.r, q.background_end.g, q.background_end.b, q.background_end.a};
                 float border[4] = {q.border_color.r, q.border_color.g, q.border_color.b, q.border_color.a};
@@ -670,10 +678,9 @@ void WebGL2Backend::render(const Scene& scene, Color clear_color, float dpi_scal
                                ? (q.snap_to_pixel ? std::max(1.0f, std::round(q.border_width * dpi_scale))
                                                   : q.border_width * dpi_scale)
                                : 0.0f;
-                float gd = q.gradient == GradientDirection::Vertical ? 1.0f
-                         : (q.gradient == GradientDirection::Horizontal ? 2.0f : 0.0f);
-                float prm[4] = {bw, 0.0f, 0.0f, gd};
-                emit_quad_verts(rect, zero4, bg0, bg1, border, rad, prm);
+                float cell_px = is_chk ? std::max(1.0f, q.pattern_size * dpi_scale) : 0.0f;
+                float prm[4] = {bw, cell_px, 0.0f, static_cast<float>(q.gradient)};
+                emit_quad_verts(rect, inner, bg0, bg1, border, rad, prm);
             } else {
                 const auto& s = cmd.shadow;
                 float blur = std::max(0.0f, s.shadow.blur * dpi_scale);

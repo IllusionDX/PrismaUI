@@ -73,7 +73,17 @@ void ImageElement::paint(Rect bounds, Scene& scene, PaintContext& cx) {
     const bool has_radii = (corners_.tl > 0.0f || corners_.tr > 0.0f ||
                             corners_.br > 0.0f || corners_.bl > 0.0f);
 
-    if (!bg_.is_transparent()) {
+    if (use_checkerboard_) {
+        QuadPrimitive bg_q{};
+        bg_q.bounds = bounds;
+        bg_q.background = bg_.mul_alpha(opacity_);
+        bg_q.background_end = bg_end_.mul_alpha(opacity_);
+        bg_q.gradient = GradientDirection::Checkerboard;
+        bg_q.pattern_size = checker_cell_size_;
+        bg_q.corner_radii = corners_;
+        bg_q.snap_to_pixel = true;
+        scene.paint_quad(bg_q);
+    } else if (!bg_.is_transparent()) {
         QuadPrimitive bg_q{};
         bg_q.bounds = bounds;
         bg_q.background = bg_.mul_alpha(opacity_);

@@ -77,6 +77,7 @@ public:
         if (vp.height <= 0.0f) vp.height = std::max(1.0f, cx.clip_rect.bottom());
 
         overlay_tree_.clear();
+        overlay_tree_.set_root_font_size(window.root_font_size());
         FlexStyle root_style{};
         root_style.direction = FlexDirection::Column;
         root_style.align_items = AlignItems::Start;
@@ -84,7 +85,7 @@ public:
         root_style.height = Length::px(vp.height);
         LayoutNodeId root_node = overlay_tree_.add_node(root_style, kInvalidLayoutNode);
 
-        LayoutContext olcx{overlay_tree_, cx.glyphs, cx.dpi_scale, window.image_cache()};
+        LayoutContext olcx{overlay_tree_, cx.glyphs, cx.dpi_scale, window.image_cache(), window.root_font_size()};
         child_node_ = child_->request_layout(root_node, olcx);
         overlay_tree_.compute(root_node, vp);
 
@@ -119,8 +120,9 @@ public:
         const Rect full_vp_clip{0.0f, 0.0f, vp.width, vp.height};
         const uint64_t inherited_parent_hb = cx.parent_hitbox_id;
         const std::vector<KeyContext> inherited_ctx_stack = cx.context_stack;
+        const std::vector<GroupScopeEntry> inherited_group_stack = cx.group_stack;
 
-        auto run_prepaint = [this, full_vp_clip, inherited_parent_hb, inherited_ctx_stack](
+        auto run_prepaint = [this, full_vp_clip, inherited_parent_hb, inherited_ctx_stack, inherited_group_stack](
                                 Window& w, PrepaintContext& root_cx) {
             PrepaintContext ocx{
                 overlay_tree_,
@@ -136,12 +138,13 @@ public:
                 inherited_parent_hb,
                 inherited_ctx_stack,
                 root_cx.deferred_queue,
-                full_vp_clip
+                full_vp_clip,
+                inherited_group_stack
             };
             child_->prepaint(placed_bounds_, w, ocx);
         };
 
-        auto run_paint = [this](Scene& scene, PaintContext& root_cx) {
+        auto run_paint = [this, inherited_group_stack](Scene& scene, PaintContext& root_cx) {
             PaintContext ocx{
                 overlay_tree_,
                 root_cx.gpu,
@@ -155,7 +158,8 @@ public:
                 root_cx.deferred_queue,
                 root_cx.active_drop_target_id,
                 root_cx.vectors,
-                root_cx.images
+                root_cx.images,
+                inherited_group_stack
             };
             child_->paint(placed_bounds_, scene, ocx);
         };
@@ -184,7 +188,8 @@ public:
             cx.deferred_queue,
             cx.active_drop_target_id,
             cx.vectors,
-            cx.images
+            cx.images,
+            cx.group_stack
         };
         child_->paint(placed_bounds_, scene, ocx);
     }

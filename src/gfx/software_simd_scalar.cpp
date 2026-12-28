@@ -97,6 +97,37 @@ void scalar_horiz_gradient_span(uint32_t* dst, int start_x, int count,
     }
 }
 
+void scalar_checkerboard_span(uint32_t* dst, int start_x, int count,
+                              float origin_x, float cell_px, int row_parity,
+                              uint8_t r0, uint8_t g0, uint8_t b0, uint8_t a0,
+                              uint8_t r1, uint8_t g1, uint8_t b1, uint8_t a1) {
+    if (count <= 0) return;
+    if (a0 == 0 && a1 == 0) return;
+    const float safe_cell = std::max(1.0f, cell_px);
+    const int rp = row_parity & 1;
+
+    if (a0 == 255 && a1 == 255) {
+        const uint32_t px0 = pack_bgra_u32(r0, g0, b0, 255);
+        const uint32_t px1 = pack_bgra_u32(r1, g1, b1, 255);
+        for (int i = 0; i < count; ++i) {
+            const float fx = static_cast<float>(start_x + i) + 0.5f;
+            const int cx_idx = static_cast<int>(std::floor((fx - origin_x) / safe_cell));
+            dst[i] = ((cx_idx ^ rp) & 1) ? px1 : px0;
+        }
+        return;
+    }
+
+    for (int i = 0; i < count; ++i) {
+        const float fx = static_cast<float>(start_x + i) + 0.5f;
+        const int cx_idx = static_cast<int>(std::floor((fx - origin_x) / safe_cell));
+        if ((cx_idx ^ rp) & 1) {
+            blend_straight_u8(dst[i], r1, g1, b1, a1);
+        } else {
+            blend_straight_u8(dst[i], r0, g0, b0, a0);
+        }
+    }
+}
+
 void scalar_sdf_quad_span(uint32_t* dst, int start_x, int count,
                           const SdfQuadSpanParams& p) {
     if (count <= 0) return;
@@ -128,7 +159,16 @@ void scalar_sdf_quad_span(uint32_t* dst, int start_x, int count,
             uint8_t fg = p.fill_g;
             uint8_t fb = p.fill_b;
             uint8_t fa = p.fill_a;
-            if (p.is_horiz_gradient) {
+            if (p.is_checkerboard) {
+                const float safe_cell = std::max(1.0f, p.checker_cell_px);
+                const int cx_idx = static_cast<int>(std::floor((fx - p.checker_origin_x) / safe_cell));
+                if ((cx_idx ^ p.checker_row_parity) & 1) {
+                    fr = p.fill2_r;
+                    fg = p.fill2_g;
+                    fb = p.fill2_b;
+                    fa = p.fill2_a;
+                }
+            } else if (p.is_horiz_gradient) {
                 const float gt = std::clamp((fx - p.grad_x0) * p.grad_inv_w, 0.0f, 1.0f);
                 fr = float_to_u8(p.grad_start.r + dr * gt);
                 fg = float_to_u8(p.grad_start.g + dg * gt);
@@ -253,6 +293,7 @@ const SoftwareSimdOps& get_software_simd_ops_scalar() noexcept {
         "Scalar",
         &scalar_fill_span,
         &scalar_horiz_gradient_span,
+        &scalar_checkerboard_span,
         &scalar_sdf_quad_span,
         &scalar_blit_rgba8_1to1,
         &scalar_composite_layer_span,

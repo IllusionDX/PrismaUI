@@ -331,6 +331,8 @@ SoftwareBackend::CmdSnapshot SoftwareBackend::snapshot_command(const SceneComman
             h = hash_bytes(h, &q.border_width, sizeof(q.border_width));
             h = hash_bytes(h, &q.corner_radii, sizeof(q.corner_radii));
             h = hash_bytes(h, &q.snap_to_pixel, sizeof(q.snap_to_pixel));
+            h = hash_bytes(h, &q.pattern_size, sizeof(q.pattern_size));
+            h = hash_bytes(h, &q.pattern_offset, sizeof(q.pattern_offset));
             Rect b{
                 std::floor(q.bounds.x * dpi_scale) - 1.0f,
                 std::floor(q.bounds.y * dpi_scale) - 1.0f,
@@ -681,6 +683,14 @@ void SoftwareBackend::draw_quad(const QuadPrimitive& q, const ClipMaskPx& cm, fl
     const uint8_t sg_u8 = to_u8(q.background.g);
     const uint8_t sb_u8 = to_u8(q.background.b);
     const uint8_t sa_u8 = to_u8(q.background.a);
+    const uint8_t er_u8 = to_u8(q.background_end.r);
+    const uint8_t eg_u8 = to_u8(q.background_end.g);
+    const uint8_t eb_u8 = to_u8(q.background_end.b);
+    const uint8_t ea_u8 = to_u8(q.background_end.a);
+
+    const float checker_cell_px = std::max(1.0f, q.pattern_size * scale);
+    const float checker_origin_x = x0 - q.pattern_offset.x * scale;
+    const float checker_origin_y = y0 - q.pattern_offset.y * scale;
 
     if (max_r <= 0.25f && !has_border && !has_rounded_clip) {
         const int span_w = ix1 - ix0;
@@ -688,6 +698,17 @@ void SoftwareBackend::draw_quad(const QuadPrimitive& q, const ClipMaskPx& cm, fl
             for (int y = iy0; y < iy1; ++y) {
                 simd_ops_->fill_span(pixels_ + static_cast<size_t>(y) * width_ + ix0, span_w,
                                      sr_u8, sg_u8, sb_u8, sa_u8);
+            }
+            return;
+        }
+        if (q.gradient == GradientDirection::Checkerboard) {
+            for (int y = iy0; y < iy1; ++y) {
+                const float fy = static_cast<float>(y) + 0.5f;
+                const int row_par = static_cast<int>(std::floor((fy - checker_origin_y) / checker_cell_px)) & 1;
+                simd_ops_->checkerboard_span(pixels_ + static_cast<size_t>(y) * width_ + ix0,
+                                             ix0, span_w, checker_origin_x, checker_cell_px, row_par,
+                                             sr_u8, sg_u8, sb_u8, sa_u8,
+                                             er_u8, eg_u8, eb_u8, ea_u8);
             }
             return;
         }
@@ -734,7 +755,7 @@ void SoftwareBackend::draw_quad(const QuadPrimitive& q, const ClipMaskPx& cm, fl
     float inv_w = w > 0.0f ? (1.0f / w) : 0.0f;
     float inv_h = h > 0.0f ? (1.0f / h) : 0.0f;
 
-    auto draw_sdf_span = [&](uint32_t* row, int sx0, int sx1, int y, float py,
+    auto draw_sdf_span = [&](uint32_t* row, int sx0, int sx1, int y, float py, int row_par,
                              uint8_t row_r, uint8_t row_g, uint8_t row_b, uint8_t row_a) {
         if (sx1 <= sx0) return;
         if (!has_rounded_clip) {
@@ -750,6 +771,10 @@ void SoftwareBackend::draw_quad(const QuadPrimitive& q, const ClipMaskPx& cm, fl
             sp.border_width = bw;
             sp.has_border = has_border;
             sp.is_horiz_gradient = (q.gradient == GradientDirection::Horizontal);
+            sp.is_checkerboard = (q.gradient == GradientDirection::Checkerboard);
+            sp.checker_row_parity = row_par;
+            sp.checker_origin_x = checker_origin_x;
+            sp.checker_cell_px = checker_cell_px;
             sp.grad_x0 = x0;
             sp.grad_inv_w = inv_w;
             sp.grad_start = q.background;
@@ -758,6 +783,10 @@ void SoftwareBackend::draw_quad(const QuadPrimitive& q, const ClipMaskPx& cm, fl
             sp.fill_g = row_g;
             sp.fill_b = row_b;
             sp.fill_a = row_a;
+            sp.fill2_r = er_u8;
+            sp.fill2_g = eg_u8;
+            sp.fill2_b = eb_u8;
+            sp.fill2_a = ea_u8;
             sp.border_r = br_u8;
             sp.border_g = bg_u8;
             sp.border_b = bb_u8;
@@ -780,7 +809,12 @@ void SoftwareBackend::draw_quad(const QuadPrimitive& q, const ClipMaskPx& cm, fl
                 blend_u8(row[x], br_u8, bg_u8, bb_u8, mul_u8(ba_u8, cov));
             } else {
                 uint8_t fr = row_r, fg = row_g, fb = row_b, fa = row_a;
-                if (q.gradient == GradientDirection::Horizontal) {
+                if (q.gradient == GradientDirection::Checkerboard) {
+                    const int cx_idx = static_cast<int>(std::floor((fx - checker_origin_x) / checker_cell_px));
+                    if ((cx_idx ^ row_par) & 1) {
+                        fr = er_u8; fg = eg_u8; fb = eb_u8; fa = ea_u8;
+                    }
+                } else if (q.gradient == GradientDirection::Horizontal) {
                     float gt = std::clamp((fx - x0) * inv_w, 0.0f, 1.0f);
                     fr = to_u8(q.background.r + (q.background_end.r - q.background.r) * gt);
                     fg = to_u8(q.background.g + (q.background_end.g - q.background.g) * gt);
@@ -796,11 +830,15 @@ void SoftwareBackend::draw_quad(const QuadPrimitive& q, const ClipMaskPx& cm, fl
 
     for (int y = iy0; y < iy1; ++y) {
         uint32_t* row = pixels_ + static_cast<size_t>(y) * width_;
-        float py = (static_cast<float>(y) + 0.5f) - cy;
+        const float fy = static_cast<float>(y) + 0.5f;
+        const float py = fy - cy;
+        const int row_par = (q.gradient == GradientDirection::Checkerboard)
+            ? (static_cast<int>(std::floor((fy - checker_origin_y) / checker_cell_px)) & 1)
+            : 0;
 
         uint8_t row_r = sr_u8, row_g = sg_u8, row_b = sb_u8, row_a = sa_u8;
         if (q.gradient == GradientDirection::Vertical) {
-            float gt = std::clamp((static_cast<float>(y) + 0.5f - y0) * inv_h, 0.0f, 1.0f);
+            float gt = std::clamp((fy - y0) * inv_h, 0.0f, 1.0f);
             row_r = to_u8(q.background.r + (q.background_end.r - q.background.r) * gt);
             row_g = to_u8(q.background.g + (q.background_end.g - q.background.g) * gt);
             row_b = to_u8(q.background.b + (q.background_end.b - q.background.b) * gt);
@@ -808,11 +846,18 @@ void SoftwareBackend::draw_quad(const QuadPrimitive& q, const ClipMaskPx& cm, fl
         }
 
         if (y >= safe_y0 && y < safe_y1 && safe_x1 > safe_x0 && q.gradient != GradientDirection::Horizontal) {
-            draw_sdf_span(row, ix0, safe_x0, y, py, row_r, row_g, row_b, row_a);
-            simd_ops_->fill_span(row + safe_x0, safe_x1 - safe_x0, row_r, row_g, row_b, row_a);
-            draw_sdf_span(row, safe_x1, ix1, y, py, row_r, row_g, row_b, row_a);
+            draw_sdf_span(row, ix0, safe_x0, y, py, row_par, row_r, row_g, row_b, row_a);
+            if (q.gradient == GradientDirection::Checkerboard) {
+                simd_ops_->checkerboard_span(row + safe_x0, safe_x0, safe_x1 - safe_x0,
+                                             checker_origin_x, checker_cell_px, row_par,
+                                             sr_u8, sg_u8, sb_u8, sa_u8,
+                                             er_u8, eg_u8, eb_u8, ea_u8);
+            } else {
+                simd_ops_->fill_span(row + safe_x0, safe_x1 - safe_x0, row_r, row_g, row_b, row_a);
+            }
+            draw_sdf_span(row, safe_x1, ix1, y, py, row_par, row_r, row_g, row_b, row_a);
         } else {
-            draw_sdf_span(row, ix0, ix1, y, py, row_r, row_g, row_b, row_a);
+            draw_sdf_span(row, ix0, ix1, y, py, row_par, row_r, row_g, row_b, row_a);
         }
     }
 }

@@ -290,6 +290,7 @@ public:
     void clear() {
         hitboxes_.clear();
         hovered_ids_.clear();
+        hovered_ancestor_ids_.clear();
         next_auto_id_ = 1;
     }
 
@@ -386,10 +387,11 @@ public:
     /// Computes true Z-occluded hover set after `prepaint()` completes and before `paint()` runs.
     void resolve_hover(Vec2 mouse_pos, uint64_t captured_id) {
         hovered_ids_.clear();
+        hovered_ancestor_ids_.clear();
         if (captured_id != 0) {
             if (const Hitbox* cap = find_by_id(captured_id)) {
                 if (cap->bounds.contains(mouse_pos)) {
-                    hovered_ids_.insert(captured_id);
+                    mark_hovered_with_ancestors(captured_id);
                 }
             }
             return;
@@ -398,7 +400,7 @@ public:
             const auto& hb = hitboxes_[i];
             if (hb.behavior == HitboxBehavior::Passthrough) continue;
             if (!hb.bounds.contains(mouse_pos)) continue;
-            if (hb.id != 0) hovered_ids_.insert(hb.id);
+            if (hb.id != 0) mark_hovered_with_ancestors(hb.id);
             if (hb.behavior == HitboxBehavior::BlockMouse || hb.has_pointer_handlers()) {
                 break;
             }
@@ -409,7 +411,13 @@ public:
         return id != 0 && hovered_ids_.find(id) != hovered_ids_.end();
     }
 
+    /// Returns true when `id` itself or any structural descendant hitbox of `id` is currently hovered.
+    bool is_within_hovered(uint64_t id) const {
+        return id != 0 && hovered_ancestor_ids_.find(id) != hovered_ancestor_ids_.end();
+    }
+
     const std::unordered_set<uint64_t>& hovered_ids() const { return hovered_ids_; }
+    const std::unordered_set<uint64_t>& hovered_ancestor_ids() const { return hovered_ancestor_ids_; }
 
     // Computes the deterministic sequential Tab ring:
     //   1. Elements with `tab_index > 0` sorted ascending (`1, 2, 3...`), preserving UI tree order on ties.
@@ -464,8 +472,22 @@ public:
     const std::vector<Hitbox>& all() const { return hitboxes_; }
 
 private:
+    void mark_hovered_with_ancestors(uint64_t id) {
+        if (id == 0) return;
+        hovered_ids_.insert(id);
+        uint64_t cur = id;
+        size_t guard = 0;
+        while (cur != 0 && guard++ < hitboxes_.size()) {
+            hovered_ancestor_ids_.insert(cur);
+            const Hitbox* hb = find_by_id(cur);
+            if (!hb || hb->parent_id == cur) break;
+            cur = hb->parent_id;
+        }
+    }
+
     std::vector<Hitbox> hitboxes_;
     std::unordered_set<uint64_t> hovered_ids_;
+    std::unordered_set<uint64_t> hovered_ancestor_ids_;
     uint64_t next_auto_id_ = 1;
 };
 

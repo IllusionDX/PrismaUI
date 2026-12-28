@@ -119,10 +119,12 @@ LayoutNodeId RetainedViewElement::request_layout(LayoutNodeId parent, LayoutCont
                     const bool was_dirty = ((rec->dirty_flags & ViewDirty_Subtree) != 0 || !rec->cached_root);
                     ensure_subtree_built(*rec, *win);
                     if (was_dirty || std::fabs(cx.dpi_scale - rec->last_dpi_scale) > 0.001f ||
+                        std::fabs(cx.root_font_size - rec->last_root_font_size) > 0.001f ||
                         (rec->measured_intrinsic.width <= 0.0f && rec->measured_intrinsic.height <= 0.0f)) {
                         if (rec->cached_root) {
                             LayoutTree measure_tree;
-                            LayoutContext mcx{measure_tree, cx.glyphs, cx.dpi_scale, cx.images};
+                            measure_tree.set_root_font_size(cx.root_font_size);
+                            LayoutContext mcx{measure_tree, cx.glyphs, cx.dpi_scale, cx.images, cx.root_font_size};
                             LayoutNodeId mroot = rec->cached_root->request_layout(kInvalidLayoutNode, mcx);
                             measure_tree.compute(mroot, {1e6f, 1e6f});
                             Rect mb = measure_tree.bounds(mroot);
@@ -147,18 +149,22 @@ void RetainedViewElement::prepaint(Rect bounds, Window& window, PrepaintContext&
     ensure_subtree_built(*rec, window);
     if (!rec->cached_root) return;
 
+    const float cur_root_em = window.root_font_size();
     const bool size_changed =
         std::fabs(bounds.w - rec->last_allocated_size.width) > 0.01f ||
         std::fabs(bounds.h - rec->last_allocated_size.height) > 0.01f ||
-        std::fabs(cx.dpi_scale - rec->last_dpi_scale) > 0.001f;
+        std::fabs(cx.dpi_scale - rec->last_dpi_scale) > 0.001f ||
+        std::fabs(cur_root_em - rec->last_root_font_size) > 0.001f;
 
     if (!rec->layout_valid || size_changed) {
         rec->local_layout.clear();
-        LayoutContext lcx{rec->local_layout, cx.glyphs, cx.dpi_scale, window.image_cache()};
+        rec->local_layout.set_root_font_size(cur_root_em);
+        LayoutContext lcx{rec->local_layout, cx.glyphs, cx.dpi_scale, window.image_cache(), cur_root_em};
         rec->local_root_id = rec->cached_root->request_layout(kInvalidLayoutNode, lcx);
         rec->local_layout.compute(rec->local_root_id, {bounds.w, bounds.h});
         rec->last_allocated_size = {bounds.w, bounds.h};
         rec->last_dpi_scale = cx.dpi_scale;
+        rec->last_root_font_size = cur_root_em;
         rec->layout_valid = true;
         rec->hitboxes_valid = false;
         rec->dirty_flags |= ViewDirty_Paint;
@@ -176,7 +182,8 @@ void RetainedViewElement::prepaint(Rect bounds, Window& window, PrepaintContext&
         (rec->contains_hitbox_id(cx.focused_id) || rec->contains_hitbox_id(rec->last_focused_id));
     const bool context_changed =
         (cx.parent_hitbox_id != rec->last_parent_hitbox_id) ||
-        (cx.context_stack != rec->last_context_stack);
+        (cx.context_stack != rec->last_context_stack) ||
+        (cx.group_stack != rec->last_group_stack);
 
     if (!rec->hitboxes_valid || mouse_changed_here || focus_changed_here || context_changed) {
         HitboxRegistry local_hb;
@@ -204,7 +211,8 @@ void RetainedViewElement::prepaint(Rect bounds, Window& window, PrepaintContext&
             cx.context_stack,
             cx.deferred_queue,
             {cx.viewport_rect.x - bounds.x, cx.viewport_rect.y - bounds.y,
-             cx.viewport_rect.w, cx.viewport_rect.h}
+             cx.viewport_rect.w, cx.viewport_rect.h},
+            cx.group_stack
         };
 
         Rect root_local_bounds = rec->local_layout.bounds(rec->local_root_id);
@@ -216,6 +224,7 @@ void RetainedViewElement::prepaint(Rect bounds, Window& window, PrepaintContext&
         rec->last_focused_id = cx.focused_id;
         rec->last_parent_hitbox_id = cx.parent_hitbox_id;
         rec->last_context_stack = cx.context_stack;
+        rec->last_group_stack = cx.group_stack;
         rec->hitboxes_valid = true;
 
         if (mouse_changed_here || focus_changed_here) {
@@ -242,6 +251,20 @@ void RetainedViewElement::paint(Rect bounds, Scene& scene, PaintContext& cx) {
 
     if (clip_) scene.push_clip(bounds);
 
+    uint64_t group_hover_mask = 0;
+    if (cx.hitboxes && !cx.group_stack.empty()) {
+        const size_t limit = std::min<size_t>(cx.group_stack.size(), 64u);
+        for (size_t i = 0; i < limit; ++i) {
+            if (cx.hitboxes->is_within_hovered(cx.group_stack[i].hitbox_id)) {
+                group_hover_mask |= (1ull << i);
+            }
+        }
+    }
+    if (group_hover_mask != rec->last_group_hover_mask) {
+        rec->last_group_hover_mask = group_hover_mask;
+        rec->dirty_flags |= ViewDirty_Paint;
+    }
+
     if ((rec->dirty_flags & ViewDirty_Paint) == 0 && rec->scene_valid) {
         scene.replay_slice(rec->cached_scene_slice, bounds.origin());
         if (clip_) scene.pop_clip();
@@ -265,7 +288,8 @@ void RetainedViewElement::paint(Rect bounds, Scene& scene, PaintContext& cx) {
         cx.deferred_queue,
         cx.active_drop_target_id,
         cx.vectors,
-        cx.images
+        cx.images,
+        cx.group_stack
     };
 
     Rect root_bounds = rec->local_layout.bounds(rec->local_root_id);
