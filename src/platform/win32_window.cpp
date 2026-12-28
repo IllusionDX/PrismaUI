@@ -1115,6 +1115,12 @@ ExternalDragResult Win32Window::start_external_file_drag(const FileDragOptions& 
     HGLOBAL hdrop = build_cf_hdrop_global(drag.paths);
     if (!hdrop) return ExternalDragResult::Cancelled;
 
+    // DoDragDrop enters a modal OLE loop that blocks until pointer release; avoid hanging if no button is held.
+    if ((GetKeyState(VK_LBUTTON) & 0x8000) == 0 && (GetKeyState(VK_RBUTTON) & 0x8000) == 0) {
+        GlobalFree(hdrop);
+        return ExternalDragResult::Cancelled;
+    }
+
     const HRESULT ole_hr = OleInitialize(nullptr);
     if (FAILED(ole_hr)) {
         GlobalFree(hdrop);

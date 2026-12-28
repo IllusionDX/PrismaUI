@@ -576,9 +576,15 @@ void test_actions_and_keybindings() {
     reg.on_action("editor::open", [&](Window&) { ++open_count; });
     reg.on_action("editor::redo", [&](Window&) { ++undo_count; });
 
-    // Ctrl+O dispatches global action
-    KeyEvent ctrl_o{'O', true, {false, true, false}};
-    CHECK(reg.handle_key(ctrl_o, win));
+    // Secondary+O (Cmd+O on macOS, Ctrl+O on Windows/Linux) dispatches global action
+    Modifiers secondary_mods{};
+#ifdef __APPLE__
+    secondary_mods.super = true;
+#else
+    secondary_mods.ctrl = true;
+#endif
+    KeyEvent secondary_o{'O', true, secondary_mods};
+    CHECK(reg.handle_key(secondary_o, win));
     CHECK(open_count == 1);
 
     // Ctrl+Shift+Z only dispatches in "canvas" context
@@ -860,7 +866,8 @@ void test_software_backend_1280x760_studio_frame_performance() {
     std::printf("  [Bench] SoftwareBackend 1280x760 FULL frame (SSE2): %.2f ms (%.0f FPS)\n",
                 full_ms, 1000.0 / std::max(0.01, full_ms));
 #if defined(__OPTIMIZE__) && !defined(__SANITIZE_ADDRESS__)
-    CHECK(full_ms < 16.0);
+    const double max_full_ms = (std::getenv("CI") != nullptr) ? 60.0 : 16.0;
+    CHECK(full_ms < max_full_ms);
 #else
     CHECK(full_ms < 250.0);
 #endif

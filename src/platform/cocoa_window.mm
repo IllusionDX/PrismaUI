@@ -823,7 +823,7 @@ void CocoaWindow::present_cgimage_bgra8(const uint32_t* pixels, int w, int h) {
         CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
         CGDataProviderRef prov = CGDataProviderCreateWithData(
             nullptr, pixels, static_cast<size_t>(w) * h * 4, nullptr);
-        CGBitmapInfo info = kCGBitmapByteOrder32Little | kCGImageAlphaNoneSkipFirst;
+        CGBitmapInfo info = static_cast<CGBitmapInfo>(kCGBitmapByteOrder32Little) | static_cast<CGBitmapInfo>(kCGImageAlphaNoneSkipFirst);
         CGImageRef img = CGImageCreate(
             static_cast<size_t>(w), static_cast<size_t>(h), 8, 32,
             static_cast<size_t>(w) * 4, cs, info, prov, nullptr, false, kCGRenderingIntentDefault);
@@ -890,7 +890,7 @@ std::optional<ClipboardImage> CocoaWindow::clipboard_image_rgba8() const {
         CGContextRef ctx = CGBitmapContextCreate(
             out.rgba8.data(), static_cast<size_t>(w), static_cast<size_t>(h),
             8, static_cast<size_t>(w) * 4u, cs,
-            kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+            static_cast<CGBitmapInfo>(kCGImageAlphaPremultipliedLast) | static_cast<CGBitmapInfo>(kCGBitmapByteOrder32Big));
         CGColorSpaceRelease(cs);
         if (!ctx) return std::nullopt;
 

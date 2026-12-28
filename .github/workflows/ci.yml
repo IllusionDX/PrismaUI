@@ -44,7 +44,7 @@ jobs:
         run: cmake --build build -j
 
       - name: Run unit and integration tests
-        run: xvfb-run -a ctest --test-dir build --output-on-failure
+        run: xvfb-run -a ctest --test-dir build --output-on-failure --timeout 60
 
   linux-sanitizers:
     name: Linux Headless (ASan + UBSan)
@@ -78,7 +78,7 @@ jobs:
         env:
           ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
           UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
-        run: ctest --test-dir build-asan --output-on-failure
+        run: ctest --test-dir build-asan --output-on-failure --timeout 60
 
   windows-msvc:
     name: Windows x64 (MSVC / D3D11 / Vulkan)
@@ -99,7 +99,7 @@ jobs:
         run: cmake --build build --config Release --parallel
 
       - name: Run unit and integration tests
-        run: ctest --test-dir build -C Release --output-on-failure
+        run: ctest --test-dir build -C Release --output-on-failure --timeout 60
 
   macos:
     name: macOS (Cocoa / Metal / CoreText)
@@ -120,4 +120,4 @@ jobs:
         run: cmake --build build -j
 
       - name: Run unit and integration tests
-        run: ctest --test-dir build --output-on-failure
+        run: ctest --test-dir build --output-on-failure --timeout 60
