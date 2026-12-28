@@ -132,27 +132,66 @@ struct VulkanBackend::VkDispatch {
     vk::PFN_vkCmdCopyImageToBuffer vkCmdCopyImageToBuffer = nullptr;
 };
 
-VulkanBackend::VulkanBackend() : vk_(std::make_unique<VkDispatch>()) {}
+VulkanBackend::SharedVulkanState::SharedVulkanState()
+    : vk(std::make_unique<VkDispatch>()) {}
+
+VulkanBackend::SharedVulkanState::~SharedVulkanState() {
+    if (device && vk && vk->vkDeviceWaitIdle) {
+        vk->vkDeviceWaitIdle(device);
+    }
+    if (device && vk) {
+        for (auto& kv : textures) {
+            auto& e = kv.second;
+            if (!e.imported) {
+                if (e.view) vk->vkDestroyImageView(device, e.view, nullptr);
+                if (e.image) vk->vkDestroyImage(device, e.image, nullptr);
+                if (e.memory) vk->vkFreeMemory(device, e.memory, nullptr);
+            }
+        }
+        textures.clear();
+
+        for (auto& pt : desc_pools) {
+            if (pt.pool) vk->vkDestroyDescriptorPool(device, pt.pool, nullptr);
+        }
+        desc_pools.clear();
+
+        if (no_tex_layout) vk->vkDestroyPipelineLayout(device, no_tex_layout, nullptr);
+        if (tex_layout) vk->vkDestroyPipelineLayout(device, tex_layout, nullptr);
+        if (tex_set_layout) vk->vkDestroyDescriptorSetLayout(device, tex_set_layout, nullptr);
+        if (linear_sampler) vk->vkDestroySampler(device, linear_sampler, nullptr);
+        if (nearest_sampler) vk->vkDestroySampler(device, nearest_sampler, nullptr);
+        vk->vkDestroyDevice(device, nullptr);
+        device = nullptr;
+    }
+    if (instance && vk && vk->vkDestroyInstance) {
+        vk->vkDestroyInstance(instance, nullptr);
+        instance = nullptr;
+    }
+    if (loader_lib) {
+#ifdef _WIN32
+        FreeLibrary(static_cast<HMODULE>(loader_lib));
+#else
+        dlclose(loader_lib);
+#endif
+        loader_lib = nullptr;
+    }
+}
+
+VulkanBackend::VulkanBackend()
+    : shared_(std::make_shared<SharedVulkanState>())
+    , vk_(shared_->vk.get()) {}
 
 VulkanBackend::~VulkanBackend() {
-    if (device_ && vk_->vkDeviceWaitIdle) {
+    if (device_ && vk_ && vk_->vkDeviceWaitIdle) {
         vk_->vkDeviceWaitIdle(device_);
     }
 
     destroy_texture(cpu_upload_tex_);
-    for (auto& kv : textures_) {
-        auto& e = kv.second;
-        if (e.view) vk_->vkDestroyImageView(device_, e.view, nullptr);
-        if (e.image) vk_->vkDestroyImage(device_, e.image, nullptr);
-        if (e.memory) vk_->vkFreeMemory(device_, e.memory, nullptr);
-    }
-    textures_.clear();
-
     destroy_layer_pool();
     destroy_headless_target();
     destroy_swapchain();
 
-    if (device_) {
+    if (device_ && vk_) {
         for (size_t i = 0; i < kMaxFramesInFlight; ++i) {
             auto& f = frames_[i];
             if (f.vb_mapped && f.vb_mem) vk_->vkUnmapMemory(device_, f.vb_mem);
@@ -167,56 +206,64 @@ VulkanBackend::~VulkanBackend() {
         if (msdf_pipe_) vk_->vkDestroyPipeline(device_, msdf_pipe_, nullptr);
         if (line_pipe_) vk_->vkDestroyPipeline(device_, line_pipe_, nullptr);
         if (mesh_pipe_) vk_->vkDestroyPipeline(device_, mesh_pipe_, nullptr);
-        if (no_tex_layout_) vk_->vkDestroyPipelineLayout(device_, no_tex_layout_, nullptr);
-        if (tex_layout_) vk_->vkDestroyPipelineLayout(device_, tex_layout_, nullptr);
-        for (auto& pt : desc_pools_) {
-            if (pt.pool) vk_->vkDestroyDescriptorPool(device_, pt.pool, nullptr);
-        }
-        desc_pools_.clear();
-        if (tex_set_layout_) vk_->vkDestroyDescriptorSetLayout(device_, tex_set_layout_, nullptr);
-        if (linear_sampler_) vk_->vkDestroySampler(device_, linear_sampler_, nullptr);
-        if (nearest_sampler_) vk_->vkDestroySampler(device_, nearest_sampler_, nullptr);
         if (clear_render_pass_) vk_->vkDestroyRenderPass(device_, clear_render_pass_, nullptr);
         if (load_render_pass_) vk_->vkDestroyRenderPass(device_, load_render_pass_, nullptr);
         if (cmd_pool_) vk_->vkDestroyCommandPool(device_, cmd_pool_, nullptr);
-        vk_->vkDestroyDevice(device_, nullptr);
-        device_ = nullptr;
     }
 
-    if (instance_) {
-        if (surface_ && vk_->vkDestroySurfaceKHR) {
-            vk_->vkDestroySurfaceKHR(instance_, surface_, nullptr);
-            surface_ = 0;
-        }
-        if (vk_->vkDestroyInstance) {
-            vk_->vkDestroyInstance(instance_, nullptr);
-        }
-        instance_ = nullptr;
+    // Destroy the per-window `VkSurfaceKHR` before releasing `shared_` so `VkInstance` outlives the surface.
+    if (instance_ && surface_ && vk_ && vk_->vkDestroySurfaceKHR) {
+        vk_->vkDestroySurfaceKHR(instance_, surface_, nullptr);
+        surface_ = 0;
     }
 
-    if (loader_lib_) {
-#ifdef _WIN32
-        FreeLibrary(static_cast<HMODULE>(loader_lib_));
-#else
-        dlclose(loader_lib_);
-#endif
-        loader_lib_ = nullptr;
+    device_ = nullptr;
+    instance_ = nullptr;
+    vk_ = nullptr;
+    shared_.reset();
+}
+
+void VulkanBackend::sync_shared_aliases() {
+    if (!shared_) return;
+    vk_ = shared_->vk.get();
+    instance_ = shared_->instance;
+    phys_dev_ = shared_->phys_dev;
+    device_ = shared_->device;
+    queue_ = shared_->queue;
+    queue_family_ = shared_->queue_family;
+    mem_props_ = shared_->mem_props;
+}
+
+bool VulkanBackend::attach_shared_device(const std::shared_ptr<SharedGpuDevice>& candidate,
+                                         bool require_surface_support) {
+    auto sv = std::dynamic_pointer_cast<SharedVulkanState>(candidate);
+    if (!sv || !sv->device || !sv->instance || !sv->vk) return false;
+    shared_ = std::move(sv);
+    sync_shared_aliases();
+    if (require_surface_support && surface_) {
+        vk::VkBool32 present_ok = vk::kVK_FALSE;
+        if (!vk_->vkGetPhysicalDeviceSurfaceSupportKHR ||
+            vk_->vkGetPhysicalDeviceSurfaceSupportKHR(phys_dev_, queue_family_, surface_, &present_ok) != vk::VK_SUCCESS ||
+            !present_ok) {
+            return false;
+        }
     }
+    return true;
 }
 
 bool VulkanBackend::load_loader() {
-    if (loader_lib_) return true;
+    if (shared_->loader_lib) return true;
 #ifdef _WIN32
     HMODULE mod = LoadLibraryW(L"vulkan-1.dll");
     if (!mod) return false;
-    loader_lib_ = mod;
+    shared_->loader_lib = mod;
     vk_->vkGetInstanceProcAddr = reinterpret_cast<vk::PFN_vkGetInstanceProcAddr>(
         reinterpret_cast<void*>(GetProcAddress(mod, "vkGetInstanceProcAddr")));
 #else
     void* mod = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
     if (!mod) mod = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
     if (!mod) return false;
-    loader_lib_ = mod;
+    shared_->loader_lib = mod;
     vk_->vkGetInstanceProcAddr = reinterpret_cast<vk::PFN_vkGetInstanceProcAddr>(
         dlsym(mod, "vkGetInstanceProcAddr"));
 #endif
@@ -275,6 +322,7 @@ bool VulkanBackend::create_instance(const std::vector<const char*>& exts) {
         load_inst(vk_->vkCreateXlibSurfaceKHR, "vkCreateXlibSurfaceKHR");
         load_inst(vk_->vkCreateWaylandSurfaceKHR, "vkCreateWaylandSurfaceKHR");
     }
+    shared_->instance = instance_;
     return ok;
 }
 
@@ -331,7 +379,7 @@ bool VulkanBackend::pick_device_and_create(bool require_swapchain) {
     phys_dev_ = chosen_pd;
     queue_family_ = chosen_qf;
     vk_->vkGetPhysicalDeviceMemoryProperties(phys_dev_, &mem_props_);
-    backend_label_ = std::string("Vulkan 1.1 (") + chosen_name + ")";
+    shared_->backend_label = std::string("Vulkan 1.1 (") + chosen_name + ")";
 
     const float prio = 1.0f;
     vk::VkDeviceQueueCreateInfo qci{};
@@ -446,16 +494,25 @@ bool VulkanBackend::pick_device_and_create(bool require_swapchain) {
     if (!ok) return false;
 
     vk_->vkGetDeviceQueue(device_, queue_family_, 0, &queue_);
+    shared_->phys_dev = phys_dev_;
+    shared_->device = device_;
+    shared_->queue = queue_;
+    shared_->queue_family = queue_family_;
+    shared_->mem_props = mem_props_;
     return queue_ != nullptr;
 }
 
 #ifdef _WIN32
-bool VulkanBackend::initialize_win32(void* hinstance, void* hwnd, int phys_w, int phys_h) {
+bool VulkanBackend::initialize_win32(void* hinstance, void* hwnd, int phys_w, int phys_h,
+                                     std::shared_ptr<SharedGpuDevice> shared_dev) {
     if (!hwnd) return false;
     width_ = std::max(1, phys_w);
     height_ = std::max(1, phys_h);
     headless_ = false;
-    if (!create_instance({"VK_KHR_surface", "VK_KHR_win32_surface"})) return false;
+    const bool reusing = attach_shared_device(shared_dev, false);
+    if (!reusing) {
+        if (!create_instance({"VK_KHR_surface", "VK_KHR_win32_surface"})) return false;
+    }
     if (!vk_->vkCreateWin32SurfaceKHR) return false;
 
     vk::VkWin32SurfaceCreateInfoKHR sci{};
@@ -465,7 +522,11 @@ bool VulkanBackend::initialize_win32(void* hinstance, void* hwnd, int phys_w, in
     if (vk_->vkCreateWin32SurfaceKHR(instance_, &sci, nullptr, &surface_) != vk::VK_SUCCESS) {
         return false;
     }
-    if (!pick_device_and_create(true)) return false;
+    if (reusing) {
+        if (!attach_shared_device(shared_dev, true)) return false;
+    } else {
+        if (!pick_device_and_create(true)) return false;
+    }
     if (!create_frame_slots()) return false;
     if (!recreate_swapchain(true)) return false;
     if (!create_render_passes()) return false;
@@ -475,12 +536,16 @@ bool VulkanBackend::initialize_win32(void* hinstance, void* hwnd, int phys_w, in
 #endif
 
 #ifdef __linux__
-bool VulkanBackend::initialize_x11(void* x11_display, unsigned long x11_window, int phys_w, int phys_h) {
+bool VulkanBackend::initialize_x11(void* x11_display, unsigned long x11_window, int phys_w, int phys_h,
+                                   std::shared_ptr<SharedGpuDevice> shared_dev) {
     if (!x11_display || !x11_window) return false;
     width_ = std::max(1, phys_w);
     height_ = std::max(1, phys_h);
     headless_ = false;
-    if (!create_instance({"VK_KHR_surface", "VK_KHR_xlib_surface"})) return false;
+    const bool reusing = attach_shared_device(shared_dev, false);
+    if (!reusing) {
+        if (!create_instance({"VK_KHR_surface", "VK_KHR_xlib_surface"})) return false;
+    }
     if (!vk_->vkCreateXlibSurfaceKHR) return false;
 
     vk::VkXlibSurfaceCreateInfoKHR sci{};
@@ -490,7 +555,11 @@ bool VulkanBackend::initialize_x11(void* x11_display, unsigned long x11_window, 
     if (vk_->vkCreateXlibSurfaceKHR(instance_, &sci, nullptr, &surface_) != vk::VK_SUCCESS) {
         return false;
     }
-    if (!pick_device_and_create(true)) return false;
+    if (reusing) {
+        if (!attach_shared_device(shared_dev, true)) return false;
+    } else {
+        if (!pick_device_and_create(true)) return false;
+    }
     if (!create_frame_slots()) return false;
     if (!recreate_swapchain(true)) return false;
     if (!create_render_passes()) return false;
@@ -498,12 +567,16 @@ bool VulkanBackend::initialize_x11(void* x11_display, unsigned long x11_window, 
     return recreate_swapchain(true);
 }
 
-bool VulkanBackend::initialize_wayland(void* wl_display, void* wl_surface, int phys_w, int phys_h) {
+bool VulkanBackend::initialize_wayland(void* wl_display, void* wl_surface, int phys_w, int phys_h,
+                                       std::shared_ptr<SharedGpuDevice> shared_dev) {
     if (!wl_display || !wl_surface) return false;
     width_ = std::max(1, phys_w);
     height_ = std::max(1, phys_h);
     headless_ = false;
-    if (!create_instance({"VK_KHR_surface", "VK_KHR_wayland_surface"})) return false;
+    const bool reusing = attach_shared_device(shared_dev, false);
+    if (!reusing) {
+        if (!create_instance({"VK_KHR_surface", "VK_KHR_wayland_surface"})) return false;
+    }
     if (!vk_->vkCreateWaylandSurfaceKHR) return false;
 
     vk::VkWaylandSurfaceCreateInfoKHR sci{};
@@ -513,7 +586,11 @@ bool VulkanBackend::initialize_wayland(void* wl_display, void* wl_surface, int p
     if (vk_->vkCreateWaylandSurfaceKHR(instance_, &sci, nullptr, &surface_) != vk::VK_SUCCESS) {
         return false;
     }
-    if (!pick_device_and_create(true)) return false;
+    if (reusing) {
+        if (!attach_shared_device(shared_dev, true)) return false;
+    } else {
+        if (!pick_device_and_create(true)) return false;
+    }
     if (!create_frame_slots()) return false;
     if (!recreate_swapchain(true)) return false;
     if (!create_render_passes()) return false;
@@ -522,13 +599,16 @@ bool VulkanBackend::initialize_wayland(void* wl_display, void* wl_surface, int p
 }
 #endif
 
-bool VulkanBackend::initialize_headless(int phys_w, int phys_h) {
+bool VulkanBackend::initialize_headless(int phys_w, int phys_h,
+                                        std::shared_ptr<SharedGpuDevice> shared_dev) {
     width_ = std::max(1, phys_w);
     height_ = std::max(1, phys_h);
     headless_ = true;
     target_format_ = vk::VK_FORMAT_R8G8B8A8_UNORM;
-    if (!create_instance({})) return false;
-    if (!pick_device_and_create(false)) return false;
+    if (!attach_shared_device(shared_dev, false)) {
+        if (!create_instance({})) return false;
+        if (!pick_device_and_create(false)) return false;
+    }
     if (!create_frame_slots()) return false;
     if (!create_render_passes()) return false;
     if (!create_pipelines()) return false;
@@ -701,10 +781,10 @@ bool VulkanBackend::create_pipelines() {
         sci.maxLod = 1.0f;
         return vk_->vkCreateSampler(device_, &sci, nullptr, &out_samp) == vk::VK_SUCCESS;
     };
-    if (!linear_sampler_ && !make_sampler(vk::VK_FILTER_LINEAR, linear_sampler_)) return false;
-    if (!nearest_sampler_ && !make_sampler(vk::VK_FILTER_NEAREST, nearest_sampler_)) return false;
+    if (!shared_->linear_sampler && !make_sampler(vk::VK_FILTER_LINEAR, shared_->linear_sampler)) return false;
+    if (!shared_->nearest_sampler && !make_sampler(vk::VK_FILTER_NEAREST, shared_->nearest_sampler)) return false;
 
-    if (!tex_set_layout_) {
+    if (!shared_->tex_set_layout) {
         vk::VkDescriptorSetLayoutBinding b{};
         b.binding = 0;
         b.descriptorType = vk::VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
@@ -715,7 +795,7 @@ bool VulkanBackend::create_pipelines() {
         dslci.sType = vk::VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
         dslci.bindingCount = 1;
         dslci.pBindings = &b;
-        if (vk_->vkCreateDescriptorSetLayout(device_, &dslci, nullptr, &tex_set_layout_) != vk::VK_SUCCESS) return false;
+        if (vk_->vkCreateDescriptorSetLayout(device_, &dslci, nullptr, &shared_->tex_set_layout) != vk::VK_SUCCESS) return false;
     }
 
     vk::VkPushConstantRange pcr{};
@@ -723,21 +803,21 @@ bool VulkanBackend::create_pipelines() {
     pcr.offset = 0;
     pcr.size = sizeof(PushConstants);
 
-    if (!no_tex_layout_) {
+    if (!shared_->no_tex_layout) {
         vk::VkPipelineLayoutCreateInfo plci{};
         plci.sType = vk::VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
         plci.pushConstantRangeCount = 1;
         plci.pPushConstantRanges = &pcr;
-        if (vk_->vkCreatePipelineLayout(device_, &plci, nullptr, &no_tex_layout_) != vk::VK_SUCCESS) return false;
+        if (vk_->vkCreatePipelineLayout(device_, &plci, nullptr, &shared_->no_tex_layout) != vk::VK_SUCCESS) return false;
     }
-    if (!tex_layout_) {
+    if (!shared_->tex_layout) {
         vk::VkPipelineLayoutCreateInfo plci{};
         plci.sType = vk::VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
         plci.setLayoutCount = 1;
-        plci.pSetLayouts = &tex_set_layout_;
+        plci.pSetLayouts = &shared_->tex_set_layout;
         plci.pushConstantRangeCount = 1;
         plci.pPushConstantRanges = &pcr;
-        if (vk_->vkCreatePipelineLayout(device_, &plci, nullptr, &tex_layout_) != vk::VK_SUCCESS) return false;
+        if (vk_->vkCreatePipelineLayout(device_, &plci, nullptr, &shared_->tex_layout) != vk::VK_SUCCESS) return false;
     }
 
     auto make_shader = [&](const uint32_t* spv, size_t bytes) -> vk::VkShaderModule {
@@ -851,7 +931,7 @@ bool VulkanBackend::create_pipelines() {
 
     bool ok = m_qvs && m_qfs && m_tvs && m_tfs && m_mfs && m_lvs && m_lfs && m_pvs && m_pfs;
     if (ok) {
-        ok &= build_pipe(m_qvs, m_qfs, no_tex_layout_, sizeof(QuadVertex), {
+        ok &= build_pipe(m_qvs, m_qfs, shared_->no_tex_layout, sizeof(QuadVertex), {
             {0, 0, vk::VK_FORMAT_R32G32_SFLOAT, offsetof(QuadVertex, pos)},
             {1, 0, vk::VK_FORMAT_R32G32_SFLOAT, offsetof(QuadVertex, uv)},
             {2, 0, vk::VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(QuadVertex, rect)},
@@ -869,12 +949,12 @@ bool VulkanBackend::create_pipelines() {
             {2, 0, vk::VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(TexVertex, tint)},
             {3, 0, vk::VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(TexVertex, params)}
         };
-        ok &= build_pipe(m_tvs, m_tfs, tex_layout_, sizeof(TexVertex), tex_attrs, tex_pipe_);
-        ok &= build_pipe(m_tvs, m_mfs, tex_layout_, sizeof(TexVertex), tex_attrs, msdf_pipe_);
-        ok &= build_pipe(m_lvs, m_lfs, no_tex_layout_, sizeof(float) * 2, {
+        ok &= build_pipe(m_tvs, m_tfs, shared_->tex_layout, sizeof(TexVertex), tex_attrs, tex_pipe_);
+        ok &= build_pipe(m_tvs, m_mfs, shared_->tex_layout, sizeof(TexVertex), tex_attrs, msdf_pipe_);
+        ok &= build_pipe(m_lvs, m_lfs, shared_->no_tex_layout, sizeof(float) * 2, {
             {0, 0, vk::VK_FORMAT_R32G32_SFLOAT, 0}
         }, line_pipe_);
-        ok &= build_pipe(m_pvs, m_pfs, no_tex_layout_, sizeof(MeshVertex), {
+        ok &= build_pipe(m_pvs, m_pfs, shared_->no_tex_layout, sizeof(MeshVertex), {
             {0, 0, vk::VK_FORMAT_R32G32_SFLOAT, offsetof(MeshVertex, pos)},
             {1, 0, vk::VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(MeshVertex, color)}
         }, mesh_pipe_);
@@ -1105,7 +1185,7 @@ bool VulkanBackend::create_headless_target() {
 
 vk::VkDescriptorPool VulkanBackend::obtain_descriptor_pool() {
     constexpr uint32_t kSetsPerPool = 128;
-    for (auto& pt : desc_pools_) {
+    for (auto& pt : shared_->desc_pools) {
         if (pt.allocated + 2 <= kSetsPerPool) {
             pt.allocated += 2;
             return pt.pool;
@@ -1124,7 +1204,7 @@ vk::VkDescriptorPool VulkanBackend::obtain_descriptor_pool() {
 
     vk::VkDescriptorPool pool = 0;
     if (vk_->vkCreateDescriptorPool(device_, &dpci, nullptr, &pool) != vk::VK_SUCCESS) return 0;
-    desc_pools_.push_back({pool, 2});
+    shared_->desc_pools.push_back({pool, 2});
     return pool;
 }
 
@@ -1207,11 +1287,11 @@ bool VulkanBackend::ensure_layer_target(size_t idx) {
     dsai.sType = vk::VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
     dsai.descriptorPool = lt.pool;
     dsai.descriptorSetCount = 1;
-    dsai.pSetLayouts = &tex_set_layout_;
+    dsai.pSetLayouts = &shared_->tex_set_layout;
     if (vk_->vkAllocateDescriptorSets(device_, &dsai, &lt.desc_set) != vk::VK_SUCCESS) return false;
 
     vk::VkDescriptorImageInfo dii{};
-    dii.sampler = nearest_sampler_;
+    dii.sampler = shared_->nearest_sampler;
     dii.imageView = lt.view;
     dii.imageLayout = vk::VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 
@@ -1524,8 +1604,8 @@ void VulkanBackend::render(const Scene& scene, Color clear_color, float dpi_scal
             bool is_msdf = (cmd.kind == PrimitiveKind::MsdfIcon);
             const TextureHandle& th = is_msdf ? cmd.msdf_icon.texture : cmd.tex_quad.texture;
             if (!owns_texture(th)) continue;
-            auto it = textures_.find(th.id);
-            if (it == textures_.end()) continue;
+            auto it = shared_->textures.find(th.id);
+            if (it == shared_->textures.end()) continue;
             bool nearest = is_msdf ? false : cmd.tex_quad.nearest_filter;
             vk::VkDescriptorSet ds = nearest ? it->second.desc_nearest : it->second.desc_linear;
             if (!ds) continue;
@@ -1552,8 +1632,8 @@ void VulkanBackend::render(const Scene& scene, Color clear_color, float dpi_scal
             }
         } else if (cmd.kind == PrimitiveKind::CpuFramebuffer) {
             if (!cpu_upload_tex_.valid()) continue;
-            auto it = textures_.find(cpu_upload_tex_.id);
-            if (it == textures_.end() || !it->second.desc_linear) continue;
+            auto it = shared_->textures.find(cpu_upload_tex_.id);
+            if (it == shared_->textures.end() || !it->second.desc_linear) continue;
             float tint[4] = {1, 1, 1, 1};
             float mode = (cmd.cpu_fb.view.alpha_mode == AlphaMode::Premultiplied) ? 2.0f : 0.0f;
             float params[4] = {0, 0, 0, mode};
@@ -1671,6 +1751,23 @@ void VulkanBackend::render(const Scene& scene, Color clear_color, float dpi_scal
     vk_->vkBeginCommandBuffer(slot.cmd, &cbbi);
     active_cmd_ = slot.cmd;
 
+    if (!scene.pre_pass_callbacks().empty()) {
+        // Execute application compute dispatches and offscreen render passes before opening the UI render pass,
+        // because Vulkan forbids `vkCmdDispatch` and nested `vkCmdBeginRenderPass` inside an active render pass.
+        for (const auto& pre_cb : scene.pre_pass_callbacks()) {
+            if (pre_cb) pre_cb(*this);
+        }
+        vk::VkMemoryBarrier mb{};
+        mb.sType = vk::VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        mb.srcAccessMask = vk::kVK_ACCESS_MEMORY_WRITE_BIT;
+        mb.dstAccessMask = vk::kVK_ACCESS_SHADER_READ_BIT | vk::kVK_ACCESS_COLOR_ATTACHMENT_READ_BIT;
+        vk_->vkCmdPipelineBarrier(
+            slot.cmd,
+            vk::kVK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+            vk::kVK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | vk::kVK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+            0, 1, &mb, 0, nullptr, 0, nullptr);
+    }
+
     const vk::VkViewport vp{0.0f, 0.0f, static_cast<float>(width_), static_cast<float>(height_), 0.0f, 1.0f};
     const vk::VkRect2D full_area{{0, 0}, {static_cast<uint32_t>(width_), static_cast<uint32_t>(height_)}};
 
@@ -1764,25 +1861,25 @@ void VulkanBackend::render(const Scene& scene, Color clear_color, float dpi_scal
 
         if (op.kind == DrawOp::Quad) {
             vk_->vkCmdBindPipeline(slot.cmd, vk::VK_PIPELINE_BIND_POINT_GRAPHICS, quad_pipe_);
-            vk_->vkCmdPushConstants(slot.cmd, no_tex_layout_,
+            vk_->vkCmdPushConstants(slot.cmd, shared_->no_tex_layout,
                                     vk::kVK_SHADER_STAGE_VERTEX_BIT | vk::kVK_SHADER_STAGE_FRAGMENT_BIT,
                                     0, sizeof(pc), &pc);
         } else if (op.kind == DrawOp::Tex || op.kind == DrawOp::Msdf) {
             vk_->vkCmdBindPipeline(slot.cmd, vk::VK_PIPELINE_BIND_POINT_GRAPHICS,
                                     op.kind == DrawOp::Msdf ? msdf_pipe_ : tex_pipe_);
             vk_->vkCmdBindDescriptorSets(slot.cmd, vk::VK_PIPELINE_BIND_POINT_GRAPHICS,
-                                         tex_layout_, 0, 1, &op.desc_set, 0, nullptr);
-            vk_->vkCmdPushConstants(slot.cmd, tex_layout_,
+                                         shared_->tex_layout, 0, 1, &op.desc_set, 0, nullptr);
+            vk_->vkCmdPushConstants(slot.cmd, shared_->tex_layout,
                                     vk::kVK_SHADER_STAGE_VERTEX_BIT | vk::kVK_SHADER_STAGE_FRAGMENT_BIT,
                                     0, sizeof(pc), &pc);
         } else if (op.kind == DrawOp::Line) {
             vk_->vkCmdBindPipeline(slot.cmd, vk::VK_PIPELINE_BIND_POINT_GRAPHICS, line_pipe_);
-            vk_->vkCmdPushConstants(slot.cmd, no_tex_layout_,
+            vk_->vkCmdPushConstants(slot.cmd, shared_->no_tex_layout,
                                     vk::kVK_SHADER_STAGE_VERTEX_BIT | vk::kVK_SHADER_STAGE_FRAGMENT_BIT,
                                     0, sizeof(pc), &pc);
         } else if (op.kind == DrawOp::Mesh) {
             vk_->vkCmdBindPipeline(slot.cmd, vk::VK_PIPELINE_BIND_POINT_GRAPHICS, mesh_pipe_);
-            vk_->vkCmdPushConstants(slot.cmd, no_tex_layout_,
+            vk_->vkCmdPushConstants(slot.cmd, shared_->no_tex_layout,
                                     vk::kVK_SHADER_STAGE_VERTEX_BIT | vk::kVK_SHADER_STAGE_FRAGMENT_BIT,
                                     0, sizeof(pc), &pc);
         }
@@ -1916,26 +2013,73 @@ bool VulkanBackend::readback_rgba8(std::vector<uint8_t>& out_rgba8) {
     return ok;
 }
 
+namespace {
+
+vk::VkFormat to_vk_texture_format(TextureFormat fmt) noexcept {
+    switch (fmt) {
+        case TextureFormat::Bgra8Unorm:  return vk::VK_FORMAT_B8G8R8A8_UNORM;
+        case TextureFormat::Rgba16Float: return vk::VK_FORMAT_R16G16B16A16_SFLOAT;
+        case TextureFormat::Rgba8Unorm:
+        default:                         return vk::VK_FORMAT_R8G8B8A8_UNORM;
+    }
+}
+
+} // namespace
+
 TextureHandle VulkanBackend::create_rgba8_texture(int width, int height, const uint8_t* initial_rgba8) {
-    if (!device_ || width <= 0 || height <= 0) return {};
+    TextureDesc desc{};
+    desc.width = width;
+    desc.height = height;
+    desc.format = TextureFormat::Rgba8Unorm;
+    desc.usage = static_cast<uint8_t>(TextureUsage::Sampled);
+    desc.initial_data = initial_rgba8;
+    desc.initial_stride_bytes = width * 4;
+    return create_texture(desc);
+}
+
+bool VulkanBackend::update_rgba8_texture(TextureHandle tex, int x, int y, int w, int h,
+                                         const uint8_t* rgba8, int stride_bytes) {
+    return update_texture(tex, x, y, w, h, rgba8, stride_bytes);
+}
+
+TextureHandle VulkanBackend::create_texture(const TextureDesc& desc) {
+    if (!device_ || !shared_ || desc.width <= 0 || desc.height <= 0) return {};
+
+    const vk::VkFormat vk_fmt = to_vk_texture_format(desc.format);
+    const int bpp = bytes_per_pixel(desc.format);
 
     GpuTextureEntry entry{};
-    entry.width = width;
-    entry.height = height;
+    entry.width = desc.width;
+    entry.height = desc.height;
+    entry.format = desc.format;
+
+    vk::VkFlags vk_usage = vk::kVK_IMAGE_USAGE_TRANSFER_DST_BIT | vk::kVK_IMAGE_USAGE_SAMPLED_BIT;
+    if ((desc.usage & static_cast<uint8_t>(TextureUsage::RenderTarget)) != 0) {
+        vk_usage |= vk::kVK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | vk::kVK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    }
+    if ((desc.usage & static_cast<uint8_t>(TextureUsage::Storage)) != 0) {
+        vk_usage |= vk::kVK_IMAGE_USAGE_STORAGE_BIT;
+    }
 
     vk::VkImageCreateInfo ici{};
     ici.sType = vk::VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
     ici.imageType = vk::VK_IMAGE_TYPE_2D;
-    ici.format = vk::VK_FORMAT_R8G8B8A8_UNORM;
-    ici.extent = {static_cast<uint32_t>(width), static_cast<uint32_t>(height), 1};
+    ici.format = vk_fmt;
+    ici.extent = {static_cast<uint32_t>(desc.width), static_cast<uint32_t>(desc.height), 1};
     ici.mipLevels = 1;
     ici.arrayLayers = 1;
     ici.samples = vk::kVK_SAMPLE_COUNT_1_BIT;
     ici.tiling = vk::VK_IMAGE_TILING_OPTIMAL;
-    ici.usage = vk::kVK_IMAGE_USAGE_TRANSFER_DST_BIT | vk::kVK_IMAGE_USAGE_SAMPLED_BIT;
+    ici.usage = vk_usage;
     ici.sharingMode = vk::VK_SHARING_MODE_EXCLUSIVE;
     ici.initialLayout = vk::VK_IMAGE_LAYOUT_UNDEFINED;
-    if (vk_->vkCreateImage(device_, &ici, nullptr, &entry.image) != vk::VK_SUCCESS) return {};
+    if (vk_->vkCreateImage(device_, &ici, nullptr, &entry.image) != vk::VK_SUCCESS) {
+        // Retry without STORAGE_BIT if the driver does not expose storage image support for this format.
+        ici.usage &= ~vk::kVK_IMAGE_USAGE_STORAGE_BIT;
+        if (vk_->vkCreateImage(device_, &ici, nullptr, &entry.image) != vk::VK_SUCCESS) {
+            return {};
+        }
+    }
 
     vk::VkMemoryRequirements req{};
     vk_->vkGetImageMemoryRequirements(device_, entry.image, &req);
@@ -1961,7 +2105,7 @@ TextureHandle VulkanBackend::create_rgba8_texture(int width, int height, const u
     ivci.sType = vk::VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
     ivci.image = entry.image;
     ivci.viewType = vk::VK_IMAGE_VIEW_TYPE_2D;
-    ivci.format = vk::VK_FORMAT_R8G8B8A8_UNORM;
+    ivci.format = vk_fmt;
     ivci.subresourceRange = {vk::kVK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     if (vk_->vkCreateImageView(device_, &ivci, nullptr, &entry.view) != vk::VK_SUCCESS) {
         vk_->vkFreeMemory(device_, entry.memory, nullptr);
@@ -1970,7 +2114,7 @@ TextureHandle VulkanBackend::create_rgba8_texture(int width, int height, const u
     }
 
     entry.pool = obtain_descriptor_pool();
-    vk::VkDescriptorSetLayout layouts[2] = {tex_set_layout_, tex_set_layout_};
+    vk::VkDescriptorSetLayout layouts[2] = {shared_->tex_set_layout, shared_->tex_set_layout};
     vk::VkDescriptorSet sets[2]{};
     vk::VkDescriptorSetAllocateInfo dsai{};
     dsai.sType = vk::VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
@@ -1987,8 +2131,8 @@ TextureHandle VulkanBackend::create_rgba8_texture(int width, int height, const u
     entry.desc_nearest = sets[1];
 
     vk::VkDescriptorImageInfo dii[2]{};
-    dii[0] = {linear_sampler_, entry.view, vk::VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-    dii[1] = {nearest_sampler_, entry.view, vk::VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    dii[0] = {shared_->linear_sampler, entry.view, vk::VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    dii[1] = {shared_->nearest_sampler, entry.view, vk::VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
 
     vk::VkWriteDescriptorSet wds[2]{};
     for (int i = 0; i < 2; ++i) {
@@ -2001,13 +2145,14 @@ TextureHandle VulkanBackend::create_rgba8_texture(int width, int height, const u
     }
     vk_->vkUpdateDescriptorSets(device_, 2, wds, 0, nullptr);
 
-    uint64_t id = next_tex_id_++;
+    const uint64_t id = shared_->next_tex_id++;
     void* srv_ptr = reinterpret_cast<void*>(static_cast<uintptr_t>(entry.view));
-    textures_[id] = entry;
-    TextureHandle th{id, srv_ptr, width, height, device_epoch()};
+    shared_->textures[id] = entry;
+    TextureHandle th{id, srv_ptr, desc.width, desc.height, device_epoch(), desc.format, false};
 
-    if (initial_rgba8) {
-        update_rgba8_texture(th, 0, 0, width, height, initial_rgba8, width * 4);
+    if (desc.initial_data) {
+        update_texture(th, 0, 0, desc.width, desc.height, desc.initial_data,
+                       desc.initial_stride_bytes > 0 ? desc.initial_stride_bytes : (desc.width * bpp));
     } else {
         exec_one_shot([&](vk::VkCommandBuffer cmd) {
             vk::VkImageMemoryBarrier bar{};
@@ -2024,28 +2169,33 @@ TextureHandle VulkanBackend::create_rgba8_texture(int width, int height, const u
                                       vk::kVK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
                                       0, 0, nullptr, 0, nullptr, 1, &bar);
         });
-        textures_[id].initialized = true;
+        shared_->textures[id].initialized = true;
     }
     return th;
 }
 
-bool VulkanBackend::update_rgba8_texture(TextureHandle tex, int x, int y, int w, int h,
-                                         const uint8_t* rgba8, int stride_bytes) {
-    if (!owns_texture(tex) || !device_ || !rgba8 || w <= 0 || h <= 0) return false;
-    auto it = textures_.find(tex.id);
-    if (it == textures_.end()) return false;
+bool VulkanBackend::update_texture(TextureHandle tex, int x, int y, int w, int h,
+                                   const void* data, int stride_bytes) {
+    if (!owns_texture(tex) || !device_ || !shared_ || !data || w <= 0 || h <= 0) return false;
+    auto it = shared_->textures.find(tex.id);
+    if (it == shared_->textures.end() || !it->second.image) return false;
 
-    int eff_stride = stride_bytes > 0 ? stride_bytes : (w * 4);
-    int x0 = std::max(0, x);
-    int y0 = std::max(0, y);
-    int x1 = std::min(it->second.width, x + w);
-    int y1 = std::min(it->second.height, y + h);
+    const int bpp = bytes_per_pixel(it->second.format);
+    const int eff_stride = stride_bytes > 0 ? stride_bytes : (w * bpp);
+    const int x0 = std::max(0, x);
+    const int y0 = std::max(0, y);
+    const int x1 = std::min(it->second.width, x + w);
+    const int y1 = std::min(it->second.height, y + h);
     if (x1 <= x0 || y1 <= y0) return false;
-    int rw = x1 - x0;
-    int rh = y1 - y0;
-    const uint8_t* src_base = rgba8 + static_cast<size_t>(y0 - y) * eff_stride + static_cast<size_t>(x0 - x) * 4;
+    const int rw = x1 - x0;
+    const int rh = y1 - y0;
 
-    const size_t byte_len = static_cast<size_t>(rw) * static_cast<size_t>(rh) * 4;
+    const auto* src_bytes = static_cast<const uint8_t*>(data);
+    const uint8_t* src_base = src_bytes
+                            + static_cast<size_t>(y0 - y) * static_cast<size_t>(eff_stride)
+                            + static_cast<size_t>(x0 - x) * static_cast<size_t>(bpp);
+
+    const size_t byte_len = static_cast<size_t>(rw) * static_cast<size_t>(rh) * static_cast<size_t>(bpp);
     vk::VkBuffer staging = 0;
     vk::VkDeviceMemory staging_mem = 0;
     if (!create_buffer(byte_len, vk::kVK_BUFFER_USAGE_TRANSFER_SRC_BIT,
@@ -2060,14 +2210,14 @@ bool VulkanBackend::update_rgba8_texture(TextureHandle tex, int x, int y, int w,
         vk_->vkFreeMemory(device_, staging_mem, nullptr);
         return false;
     }
-    if (eff_stride == rw * 4) {
+    if (eff_stride == rw * bpp) {
         std::memcpy(mapped, src_base, byte_len);
     } else {
-        uint8_t* dst = static_cast<uint8_t*>(mapped);
+        auto* dst = static_cast<uint8_t*>(mapped);
         for (int row = 0; row < rh; ++row) {
-            std::memcpy(dst + static_cast<size_t>(row) * rw * 4,
-                        src_base + static_cast<size_t>(row) * eff_stride,
-                        static_cast<size_t>(rw) * 4);
+            std::memcpy(dst + static_cast<size_t>(row) * static_cast<size_t>(rw * bpp),
+                        src_base + static_cast<size_t>(row) * static_cast<size_t>(eff_stride),
+                        static_cast<size_t>(rw * bpp));
         }
     }
     vk_->vkUnmapMemory(device_, staging_mem);
@@ -2115,26 +2265,96 @@ bool VulkanBackend::update_rgba8_texture(TextureHandle tex, int x, int y, int w,
     return ok;
 }
 
+TextureHandle VulkanBackend::import_native_texture(const NativeTextureImportDesc& desc) {
+    if (!device_ || !shared_ || !desc.native_view_or_handle || desc.width <= 0 || desc.height <= 0) {
+        return {};
+    }
+    const auto ext_view = static_cast<vk::VkImageView>(reinterpret_cast<uintptr_t>(desc.native_view_or_handle));
+    const auto ext_img = static_cast<vk::VkImage>(reinterpret_cast<uintptr_t>(desc.native_resource));
+
+    GpuTextureEntry entry{};
+    entry.image = ext_img;
+    entry.view = ext_view;
+    entry.width = desc.width;
+    entry.height = desc.height;
+    entry.format = desc.format;
+    entry.initialized = true;
+    entry.imported = true;
+    entry.pool = obtain_descriptor_pool();
+
+    vk::VkDescriptorSetLayout layouts[2] = {shared_->tex_set_layout, shared_->tex_set_layout};
+    vk::VkDescriptorSet sets[2]{};
+    vk::VkDescriptorSetAllocateInfo dsai{};
+    dsai.sType = vk::VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    dsai.descriptorPool = entry.pool;
+    dsai.descriptorSetCount = 2;
+    dsai.pSetLayouts = layouts;
+    if (!entry.pool || vk_->vkAllocateDescriptorSets(device_, &dsai, sets) != vk::VK_SUCCESS) {
+        return {};
+    }
+    entry.desc_linear = sets[0];
+    entry.desc_nearest = sets[1];
+
+    vk::VkDescriptorImageInfo dii[2]{};
+    dii[0] = {shared_->linear_sampler, entry.view, vk::VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    dii[1] = {shared_->nearest_sampler, entry.view, vk::VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+
+    vk::VkWriteDescriptorSet wds[2]{};
+    for (int i = 0; i < 2; ++i) {
+        wds[i].sType = vk::VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        wds[i].dstSet = sets[i];
+        wds[i].dstBinding = 0;
+        wds[i].descriptorCount = 1;
+        wds[i].descriptorType = vk::VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        wds[i].pImageInfo = &dii[i];
+    }
+    vk_->vkUpdateDescriptorSets(device_, 2, wds, 0, nullptr);
+
+    const uint64_t id = shared_->next_tex_id++;
+    shared_->textures[id] = entry;
+    return TextureHandle{id, desc.native_view_or_handle, desc.width, desc.height, device_epoch(), desc.format, true};
+}
+
+void VulkanBackend::release_imported_texture(TextureHandle& tex) {
+    destroy_texture(tex);
+}
+
+void* VulkanBackend::native_texture_resource(TextureHandle tex) const {
+    if (!owns_texture(tex) || !shared_) return nullptr;
+    auto it = shared_->textures.find(tex.id);
+    if (it == shared_->textures.end()) return nullptr;
+    return reinterpret_cast<void*>(static_cast<uintptr_t>(it->second.image));
+}
+
+void* VulkanBackend::native_texture_render_target(TextureHandle tex) const {
+    if (!owns_texture(tex) || !shared_) return nullptr;
+    auto it = shared_->textures.find(tex.id);
+    if (it == shared_->textures.end()) return nullptr;
+    return reinterpret_cast<void*>(static_cast<uintptr_t>(it->second.view));
+}
+
 void VulkanBackend::destroy_texture(TextureHandle& tex) {
-    if (owns_texture(tex) && device_) {
-        auto it = textures_.find(tex.id);
-        if (it != textures_.end()) {
+    if (owns_texture(tex) && device_ && shared_) {
+        auto it = shared_->textures.find(tex.id);
+        if (it != shared_->textures.end()) {
             vk_->vkDeviceWaitIdle(device_);
             auto& e = it->second;
             if (e.pool) {
                 vk::VkDescriptorSet sets[2] = {e.desc_linear, e.desc_nearest};
                 vk_->vkFreeDescriptorSets(device_, e.pool, 2, sets);
-                for (auto& pt : desc_pools_) {
+                for (auto& pt : shared_->desc_pools) {
                     if (pt.pool == e.pool && pt.allocated >= 2) {
                         pt.allocated -= 2;
                         break;
                     }
                 }
             }
-            if (e.view) vk_->vkDestroyImageView(device_, e.view, nullptr);
-            if (e.image) vk_->vkDestroyImage(device_, e.image, nullptr);
-            if (e.memory) vk_->vkFreeMemory(device_, e.memory, nullptr);
-            textures_.erase(it);
+            if (!e.imported) {
+                if (e.view) vk_->vkDestroyImageView(device_, e.view, nullptr);
+                if (e.image) vk_->vkDestroyImage(device_, e.image, nullptr);
+                if (e.memory) vk_->vkFreeMemory(device_, e.memory, nullptr);
+            }
+            shared_->textures.erase(it);
         }
     }
     tex = {};

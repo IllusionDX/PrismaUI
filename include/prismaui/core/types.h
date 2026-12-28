@@ -25,6 +25,9 @@ struct Vec2 {
 struct Size {
     float width = 0.0f;
     float height = 0.0f;
+
+    constexpr bool operator==(Size o) const noexcept { return width == o.width && height == o.height; }
+    constexpr bool operator!=(Size o) const noexcept { return !(*this == o); }
 };
 
 struct Rect {
@@ -229,5 +232,14 @@ constexpr Color hsla(float h_deg, float s, float l, float a = 1.0f) {
     else             { r = c; b = x; }
     return {r + m, g + m, b + m, a};
 }
+
+inline namespace literals {
+
+constexpr float operator""_px(long double v) noexcept { return static_cast<float>(v); }
+constexpr float operator""_px(unsigned long long v) noexcept { return static_cast<float>(v); }
+constexpr Color operator""_rgb(unsigned long long hex) noexcept { return rgb(static_cast<uint32_t>(hex)); }
+constexpr Color operator""_rgba(unsigned long long hex) noexcept { return rgba(static_cast<uint32_t>(hex)); }
+
+} // namespace literals
 
 } // namespace pui

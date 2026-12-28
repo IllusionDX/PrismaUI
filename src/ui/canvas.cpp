@@ -14,8 +14,11 @@ void CanvasElement::prepaint(Rect bounds, Window& window, PrepaintContext& cx) {
 }
 
 void CanvasElement::paint(Rect bounds, Scene& scene, PaintContext& cx) {
+    if (pre_pass_fn_) {
+        scene.enqueue_gpu_pre_pass(pre_pass_fn_);
+    }
     if (!paint_fn_) return;
-    if (clip_) scene.push_clip(bounds);
+    if (clip_) scene.push_clip(bounds, corners_);
     paint_fn_(bounds, scene, cx);
     if (clip_) scene.pop_clip();
 }

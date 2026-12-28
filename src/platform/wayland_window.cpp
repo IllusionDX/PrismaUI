@@ -624,6 +624,50 @@ void WaylandWindow::set_bounds(int dip_w, int dip_h) {
     update_surface_size(dip_w, dip_h);
 }
 
+void* WaylandWindow::create_child_viewport_surface(Rect bounds_dip) {
+    if (!compositor_ || !subcompositor_ || !surface_) return nullptr;
+    wl_surface* child_surf = wl_compositor_create_surface(compositor_);
+    if (!child_surf) return nullptr;
+    wl_subsurface* sub = wl_subcompositor_get_subsurface(subcompositor_, child_surf, surface_);
+    if (!sub) {
+        wl_surface_destroy(child_surf);
+        return nullptr;
+    }
+    wl_subsurface_set_position(sub,
+                               static_cast<int32_t>(std::lround(bounds_dip.x)),
+                               static_cast<int32_t>(std::lround(bounds_dip.y)));
+    wl_subsurface_set_desync(sub);
+    child_subsurfaces_[child_surf] = sub;
+    if (display_) wl_display_flush(display_);
+    return child_surf;
+}
+
+void WaylandWindow::update_child_viewport_surface(void* child_handle, Rect bounds_dip, bool visible) {
+    auto* child_surf = static_cast<wl_surface*>(child_handle);
+    auto it = child_subsurfaces_.find(child_surf);
+    if (it == child_subsurfaces_.end() || !it->second) return;
+    if (!visible) {
+        wl_surface_attach(child_surf, nullptr, 0, 0);
+        wl_surface_commit(child_surf);
+    } else {
+        wl_subsurface_set_position(it->second,
+                                   static_cast<int32_t>(std::lround(bounds_dip.x)),
+                                   static_cast<int32_t>(std::lround(bounds_dip.y)));
+    }
+    if (surface_) wl_surface_commit(surface_);
+    if (display_) wl_display_flush(display_);
+}
+
+void WaylandWindow::destroy_child_viewport_surface(void* child_handle) {
+    auto* child_surf = static_cast<wl_surface*>(child_handle);
+    auto it = child_subsurfaces_.find(child_surf);
+    if (it == child_subsurfaces_.end()) return;
+    if (it->second) wl_subsurface_destroy(it->second);
+    if (it->first) wl_surface_destroy(it->first);
+    child_subsurfaces_.erase(it);
+    if (display_) wl_display_flush(display_);
+}
+
 void WaylandWindow::minimize() {
 #ifdef PRISMAUI_HAS_WAYLAND_XDG
     if (xdg_toplevel_ && display_) {
@@ -662,6 +706,11 @@ void WaylandWindow::show() {
 
 void WaylandWindow::close() {
     open_ = false;
+    for (auto& kv : child_subsurfaces_) {
+        if (kv.second) wl_subsurface_destroy(kv.second);
+        if (kv.first) wl_surface_destroy(kv.first);
+    }
+    child_subsurfaces_.clear();
     release_shm();
 #ifdef PRISMAUI_HAS_WAYLAND_CURSOR
     if (cursor_surface_) { wl_surface_destroy(cursor_surface_); cursor_surface_ = nullptr; }

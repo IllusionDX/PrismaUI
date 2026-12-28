@@ -45,6 +45,12 @@ public:
     bool update_rgba8_texture(TextureHandle tex, int x, int y, int w, int h,
                               const uint8_t* rgba8, int stride_bytes) override;
     void destroy_texture(TextureHandle& tex) override;
+    TextureHandle create_texture(const TextureDesc& desc) override;
+    bool update_texture(TextureHandle tex, int x, int y, int w, int h,
+                        const void* data, int stride_bytes) override;
+    TextureHandle import_native_texture(const NativeTextureImportDesc& desc) override;
+    void release_imported_texture(TextureHandle& tex) override;
+    void* native_texture_resource(TextureHandle tex) const override;
 
     uint32_t last_draw_call_count() const { return last_draw_calls_; }
 
@@ -88,6 +94,8 @@ private:
         GLuint gl_id = 0;
         int width = 0;
         int height = 0;
+        TextureFormat format = TextureFormat::Rgba8Unorm;
+        bool imported = false;
     };
 
     struct LayerFbo {

@@ -1,6 +1,8 @@
 #pragma once
 
 #include <algorithm>
+#include <concepts>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <string>
@@ -18,19 +20,18 @@
 namespace pui {
 
 class Window;
+class TransitionStore;
 class GlyphCache;
-struct PrepaintContext;
-struct PaintContext;
 
 struct DeferredOverlayEntry {
     int priority = 1;
     uint64_t sequence = 0;
-    std::function<void(Window&, PrepaintContext&)> prepaint_fn;
-    std::function<void(Scene&, PaintContext&)> paint_fn;
+    std::function<void(Window&, struct PrepaintContext&)> prepaint_fn;
+    std::function<void(Scene&, struct PaintContext&)> paint_fn;
 };
 
-/// Per-frame overlay queue populated by `deferred(...)` / `anchored(...)` portals so overlays escape
-/// ancestor `overflow_hidden` clips and render/hit-test on top of the base UI tree in priority order.
+// Per-frame out-of-tree overlay queue allowing popups, tooltips, and menus (`deferred` / `anchored`)
+// to escape ancestor `overflow_hidden` clips and render/hit-test above the base UI tree in priority order.
 class DeferredOverlayQueue {
 public:
     void clear() {
@@ -40,43 +41,42 @@ public:
     }
 
     void enqueue(int priority,
-                 std::function<void(Window&, PrepaintContext&)> prepaint_fn,
-                 std::function<void(Scene&, PaintContext&)> paint_fn) {
+                 std::function<void(Window&, struct PrepaintContext&)> prepaint_fn,
+                 std::function<void(Scene&, struct PaintContext&)> paint_fn) {
         pending_.push_back({priority, next_seq_++, std::move(prepaint_fn), std::move(paint_fn)});
     }
 
-    bool empty() const noexcept { return pending_.empty() && flushed_.empty(); }
-    size_t flushed_count() const noexcept { return flushed_.size(); }
+    bool empty() const { return pending_.empty() && flushed_.empty(); }
 
-    void flush_prepaint(Window& window, PrepaintContext& root_cx) {
+    void flush_prepaint(Window& window, struct PrepaintContext& cx) {
+        // An overlay's prepaint may enqueue a nested child overlay (such as a submenu),
+        // so drain iteratively until no new entries arrive (capped at 16 nesting levels).
         size_t guard = 0;
         while (!pending_.empty() && guard++ < 16) {
-            std::vector<DeferredOverlayEntry> wave;
-            wave.swap(pending_);
-            std::stable_sort(wave.begin(), wave.end(),
+            std::vector<DeferredOverlayEntry> batch;
+            batch.swap(pending_);
+            std::stable_sort(batch.begin(), batch.end(),
                              [](const DeferredOverlayEntry& a, const DeferredOverlayEntry& b) {
                                  if (a.priority != b.priority) return a.priority < b.priority;
                                  return a.sequence < b.sequence;
                              });
-            for (auto& entry : wave) {
-                if (entry.prepaint_fn) {
-                    entry.prepaint_fn(window, root_cx);
-                }
+            for (auto& entry : batch) {
+                if (entry.prepaint_fn) entry.prepaint_fn(window, cx);
                 flushed_.push_back(std::move(entry));
             }
         }
-        std::stable_sort(flushed_.begin(), flushed_.end(),
-                         [](const DeferredOverlayEntry& a, const DeferredOverlayEntry& b) {
-                             if (a.priority != b.priority) return a.priority < b.priority;
-                             return a.sequence < b.sequence;
-                         });
+        if (flushed_.size() > 1) {
+            std::stable_sort(flushed_.begin(), flushed_.end(),
+                             [](const DeferredOverlayEntry& a, const DeferredOverlayEntry& b) {
+                                 if (a.priority != b.priority) return a.priority < b.priority;
+                                 return a.sequence < b.sequence;
+                             });
+        }
     }
 
-    void flush_paint(Scene& scene, PaintContext& root_cx) {
+    void flush_paint(Scene& scene, struct PaintContext& cx) {
         for (auto& entry : flushed_) {
-            if (entry.paint_fn) {
-                entry.paint_fn(scene, root_cx);
-            }
+            if (entry.paint_fn) entry.paint_fn(scene, cx);
         }
     }
 
@@ -131,7 +131,7 @@ struct PaintContext {
     }
 };
 
-/// Base interface for any UI element in PrismaUI (Div, Canvas, VirtualList, DeferredElement, or custom elements).
+// Base interface for any declarative UI element in PrismaUI.
 class Element {
 public:
     virtual ~Element() = default;
@@ -141,21 +141,22 @@ public:
     virtual void paint(Rect bounds, Scene& scene, PaintContext& cx) = 0;
 };
 
-/// Dual-mode deleter supporting both heap-allocated (`std::make_unique`) and zero-heap `FrameArena` elements.
+template <typename T>
+concept ElementLike = std::derived_from<std::remove_cvref_t<T>, Element>;
+
+// Custom deleter supporting both heap-allocated elements (`delete p`) and zero-heap
+// `FrameArena`-allocated elements (whose destructors run during `FrameArena::reset()`).
 struct ElementDeleter {
     bool arena_allocated = false;
 
     constexpr ElementDeleter() noexcept = default;
-    constexpr explicit ElementDeleter(bool from_arena) noexcept : arena_allocated(from_arena) {}
-
-    template <typename U>
-    constexpr ElementDeleter(std::default_delete<U>) noexcept : arena_allocated(false) {}
+    explicit constexpr ElementDeleter(bool from_arena) noexcept : arena_allocated(from_arena) {}
+    template <typename T>
+    constexpr ElementDeleter(std::default_delete<T>) noexcept : arena_allocated(false) {}
 
     void operator()(Element* p) const noexcept {
         if (!p) return;
-        if (arena_allocated) {
-            p->~Element();
-        } else {
+        if (!arena_allocated) {
             delete p;
         }
     }
@@ -163,12 +164,14 @@ struct ElementDeleter {
 
 using ElementPtr = std::unique_ptr<Element, ElementDeleter>;
 
-/// Allocates and constructs a concrete `Element` subclass directly inside `FrameArena` with zero heap allocations.
-template <typename Elem, typename... Args>
+template <typename TElement, typename... Args>
+ElementPtr make_heap_element(Args&&... args) {
+    return ElementPtr(new TElement(std::forward<Args>(args)...), ElementDeleter{false});
+}
+
+template <typename TElement, typename... Args>
 ElementPtr make_arena_element(FrameArena& arena, Args&&... args) {
-    using Concrete = std::decay_t<Elem>;
-    static_assert(std::is_base_of_v<Element, Concrete>, "Elem must derive from pui::Element");
-    Concrete* raw = arena.create_untracked<Concrete>(std::forward<Args>(args)...);
+    TElement* raw = arena.create<TElement>(std::forward<Args>(args)...);
     return ElementPtr(raw, ElementDeleter{true});
 }
 

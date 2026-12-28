@@ -39,13 +39,64 @@ inline uint8_t to_u8(float v) {
     return static_cast<uint8_t>(c * 255.0f + 0.5f);
 }
 
+// IEEE-754 binary16 to float32 conversion for CPU fallback sampling of Rgba16Float brush canvases.
+inline float half_to_float(uint16_t h) noexcept {
+    const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
+    const uint32_t exp  = (h >> 10) & 0x1Fu;
+    const uint32_t mant = h & 0x03FFu;
+    uint32_t bits = 0;
+    if (exp == 0) {
+        if (mant == 0) {
+            bits = sign;
+        } else {
+            uint32_t m = mant;
+            uint32_t e = 127 - 15 + 1;
+            while ((m & 0x0400u) == 0) {
+                m <<= 1;
+                --e;
+            }
+            m &= 0x03FFu;
+            bits = sign | (e << 23) | (m << 13);
+        }
+    } else if (exp == 31) {
+        bits = sign | 0x7F800000u | (mant << 13);
+    } else {
+        bits = sign | ((exp + (127 - 15)) << 23) | (mant << 13);
+    }
+    float out = 0.0f;
+    std::memcpy(&out, &bits, sizeof(float));
+    return out;
+}
+
+inline void convert_row_to_rgba8(TextureFormat fmt, const uint8_t* src, uint8_t* dst_rgba8, int pixel_count) {
+    if (fmt == TextureFormat::Rgba8Unorm) {
+        std::memcpy(dst_rgba8, src, static_cast<size_t>(pixel_count) * 4);
+    } else if (fmt == TextureFormat::Bgra8Unorm) {
+        for (int i = 0; i < pixel_count; ++i) {
+            dst_rgba8[i * 4 + 0] = src[i * 4 + 2];
+            dst_rgba8[i * 4 + 1] = src[i * 4 + 1];
+            dst_rgba8[i * 4 + 2] = src[i * 4 + 0];
+            dst_rgba8[i * 4 + 3] = src[i * 4 + 3];
+        }
+    } else if (fmt == TextureFormat::Rgba16Float) {
+        for (int i = 0; i < pixel_count; ++i) {
+            uint16_t ch[4]{};
+            std::memcpy(ch, src + static_cast<size_t>(i) * 8, 8);
+            dst_rgba8[i * 4 + 0] = to_u8(half_to_float(ch[0]));
+            dst_rgba8[i * 4 + 1] = to_u8(half_to_float(ch[1]));
+            dst_rgba8[i * 4 + 2] = to_u8(half_to_float(ch[2]));
+            dst_rgba8[i * 4 + 3] = to_u8(half_to_float(ch[3]));
+        }
+    }
+}
+
 inline uint8_t mul_u8(uint8_t a, uint8_t b) {
     uint32_t t = static_cast<uint32_t>(a) * b + 128u;
     return static_cast<uint8_t>((t + (t >> 8)) >> 8);
 }
 
 // Porter-Duff SrcOver: straight-alpha source over premultiplied-BGRA8 destination.
-// When dst alpha == 255 (main backbuffer), out_a == 255 identically!
+// When dst alpha == 255 (main backbuffer), out_a == 255 identically.
 inline void blend_u8(uint32_t& dst_px, uint8_t sr, uint8_t sg, uint8_t sb, uint8_t sa) {
     if (sa == 0) return;
     if (sa == 255) {
@@ -218,10 +269,22 @@ uint8_t SoftwareBackend::ClipMaskPx::coverage(float px_center, float py_center) 
     return cov;
 }
 
-SoftwareBackend::SoftwareBackend(void* native_hwnd, void* native_display, PresentCallback custom_present)
+SoftwareBackend::SoftwareBackend(void* native_hwnd, void* native_display,
+                                 PresentCallback custom_present,
+                                 std::shared_ptr<SharedGpuDevice> shared_dev)
     : hwnd_(native_hwnd)
     , native_display_(native_display)
-    , custom_present_(std::move(custom_present)) {}
+    , custom_present_(std::move(custom_present)) {
+    if (auto cast_dev = std::dynamic_pointer_cast<SharedState>(shared_dev)) {
+        shared_dev_ = std::move(cast_dev);
+    } else {
+        shared_dev_ = std::make_shared<SharedState>();
+    }
+}
+
+std::shared_ptr<SharedGpuDevice> SoftwareBackend::shared_device() const {
+    return shared_dev_;
+}
 
 SoftwareBackend::~SoftwareBackend() {
     release_dib();
@@ -365,8 +428,8 @@ SoftwareBackend::CmdSnapshot SoftwareBackend::snapshot_command(const SceneComman
             h = hash_bytes(h, &cmd.tex_quad.tint, sizeof(cmd.tex_quad.tint));
             h = hash_bytes(h, &cmd.tex_quad.alpha_mode, sizeof(cmd.tex_quad.alpha_mode));
             h = hash_bytes(h, &cmd.tex_quad.texture.id, sizeof(cmd.tex_quad.texture.id));
-            auto it = textures_.find(cmd.tex_quad.texture.id);
-            uint64_t ver = (it != textures_.end() && owns_texture(cmd.tex_quad.texture)) ? it->second.version : 0;
+            auto it = shared_dev_->textures.find(cmd.tex_quad.texture.id);
+            uint64_t ver = (it != shared_dev_->textures.end() && owns_texture(cmd.tex_quad.texture)) ? it->second.version : 0;
             h = hash_bytes(h, &ver, sizeof(ver));
             Rect b{
                 std::floor(cmd.tex_quad.bounds.x * dpi_scale),
@@ -382,8 +445,8 @@ SoftwareBackend::CmdSnapshot SoftwareBackend::snapshot_command(const SceneComman
             h = hash_bytes(h, &cmd.msdf_icon.uv_rect, sizeof(cmd.msdf_icon.uv_rect));
             h = hash_bytes(h, &cmd.msdf_icon.tint, sizeof(cmd.msdf_icon.tint));
             h = hash_bytes(h, &cmd.msdf_icon.texture.id, sizeof(cmd.msdf_icon.texture.id));
-            auto it = textures_.find(cmd.msdf_icon.texture.id);
-            uint64_t ver = (it != textures_.end() && owns_texture(cmd.msdf_icon.texture)) ? it->second.version : 0;
+            auto it = shared_dev_->textures.find(cmd.msdf_icon.texture.id);
+            uint64_t ver = (it != shared_dev_->textures.end() && owns_texture(cmd.msdf_icon.texture)) ? it->second.version : 0;
             h = hash_bytes(h, &ver, sizeof(ver));
             Rect b{
                 std::floor(cmd.msdf_icon.bounds.x * dpi_scale),
@@ -460,6 +523,9 @@ SoftwareBackend::CmdSnapshot SoftwareBackend::snapshot_command(const SceneComman
 
 void SoftwareBackend::render(const Scene& scene, Color clear_color, float dpi_scale) {
     if (!pixels_ || width_ <= 0 || height_ <= 0) return;
+    for (const auto& pre_cb : scene.pre_pass_callbacks()) {
+        if (pre_cb) pre_cb(*this);
+    }
 
     const uint8_t cr = to_u8(clear_color.r);
     const uint8_t cg = to_u8(clear_color.g);
@@ -902,8 +968,8 @@ void SoftwareBackend::draw_shadow(const ShadowPrimitive& sp, const ClipMaskPx& c
 
 void SoftwareBackend::draw_texture(const TextureQuadPrimitive& tq, const ClipMaskPx& cm, float scale) {
     if (!owns_texture(tq.texture)) return;
-    auto it = textures_.find(tq.texture.id);
-    if (it == textures_.end()) return;
+    auto it = shared_dev_->textures.find(tq.texture.id);
+    if (it == shared_dev_->textures.end()) return;
     const SoftTexture& st = it->second;
     if (st.width <= 0 || st.height <= 0) return;
 
@@ -981,8 +1047,8 @@ void SoftwareBackend::draw_texture(const TextureQuadPrimitive& tq, const ClipMas
 
 void SoftwareBackend::draw_msdf_icon(const MsdfIconPrimitive& icon, const ClipMaskPx& cm, float scale) {
     if (!owns_texture(icon.texture)) return;
-    auto it = textures_.find(icon.texture.id);
-    if (it == textures_.end()) return;
+    auto it = shared_dev_->textures.find(icon.texture.id);
+    if (it == shared_dev_->textures.end()) return;
     const SoftTexture& st = it->second;
     if (st.width <= 0 || st.height <= 0) return;
 
@@ -1183,7 +1249,7 @@ void SoftwareBackend::draw_triangle_mesh(const TriangleMeshPrimitive& mesh,
         const uint8_t cb = to_u8(v0.color.b);
         const uint8_t ca = to_u8(v0.color.a);
 
-        // Top-left fill rule prevents double-blending along shared internal mesh edges!
+        // Top-left fill rule prevents double-blending along shared internal mesh edges.
         auto is_top_left = [](Vec2 a, Vec2 b) -> bool {
             const float dy = b.y - a.y;
             const float dx = b.x - a.x;
@@ -1284,43 +1350,133 @@ Status SoftwareBackend::present(bool /*vsync*/) {
 }
 
 TextureHandle SoftwareBackend::create_rgba8_texture(int width, int height, const uint8_t* initial_rgba8) {
-    if (width <= 0 || height <= 0) return {};
-    uint64_t id = next_tex_id_++;
-    SoftTexture st{};
-    st.width = width;
-    st.height = height;
-    st.rgba8.resize(static_cast<size_t>(width) * height * 4, 0);
-    if (initial_rgba8) {
-        std::memcpy(st.rgba8.data(), initial_rgba8, st.rgba8.size());
-    }
-    textures_[id] = std::move(st);
-    return TextureHandle{id, reinterpret_cast<void*>(static_cast<uintptr_t>(id)), width, height, device_epoch()};
+    TextureDesc desc{};
+    desc.width = width;
+    desc.height = height;
+    desc.format = TextureFormat::Rgba8Unorm;
+    desc.initial_data = initial_rgba8;
+    desc.initial_stride_bytes = width * 4;
+    return create_texture(desc);
 }
 
 bool SoftwareBackend::update_rgba8_texture(TextureHandle tex, int x, int y, int w, int h,
                                            const uint8_t* rgba8, int stride_bytes) {
-    if (!owns_texture(tex) || !rgba8 || w <= 0 || h <= 0) return false;
-    auto it = textures_.find(tex.id);
-    if (it == textures_.end()) return false;
+    return update_texture(tex, x, y, w, h, rgba8, stride_bytes);
+}
+
+TextureHandle SoftwareBackend::create_texture(const TextureDesc& desc) {
+    if (desc.width <= 0 || desc.height <= 0 || !shared_dev_) return {};
+    const int bpp = bytes_per_pixel(desc.format);
+    const uint64_t id = shared_dev_->next_tex_id++;
+
+    SoftTexture st{};
+    st.width = desc.width;
+    st.height = desc.height;
+    st.format = desc.format;
+    st.rgba8.resize(static_cast<size_t>(desc.width) * static_cast<size_t>(desc.height) * 4, 0);
+    st.raw_storage.resize(static_cast<size_t>(desc.width) * static_cast<size_t>(desc.height) * static_cast<size_t>(bpp), 0);
+
+    shared_dev_->textures[id] = std::move(st);
+    TextureHandle th{
+        id,
+        reinterpret_cast<void*>(static_cast<uintptr_t>(id)),
+        desc.width,
+        desc.height,
+        device_epoch(),
+        desc.format,
+        false
+    };
+    if (desc.initial_data) {
+        update_texture(th, 0, 0, desc.width, desc.height, desc.initial_data,
+                       desc.initial_stride_bytes > 0 ? desc.initial_stride_bytes : (desc.width * bpp));
+    }
+    return th;
+}
+
+bool SoftwareBackend::update_texture(TextureHandle tex, int x, int y, int w, int h,
+                                     const void* data, int stride_bytes) {
+    if (!owns_texture(tex) || !data || w <= 0 || h <= 0 || !shared_dev_) return false;
+    auto it = shared_dev_->textures.find(tex.id);
+    if (it == shared_dev_->textures.end()) return false;
     SoftTexture& st = it->second;
-    int eff_stride = stride_bytes > 0 ? stride_bytes : (w * 4);
-    int x0 = std::max(0, x);
-    int y0 = std::max(0, y);
-    int x1 = std::min(st.width, x + w);
-    int y1 = std::min(st.height, y + h);
+    const int bpp = bytes_per_pixel(st.format);
+    const int eff_stride = stride_bytes > 0 ? stride_bytes : (w * bpp);
+
+    const int x0 = std::max(0, x);
+    const int y0 = std::max(0, y);
+    const int x1 = std::min(st.width, x + w);
+    const int y1 = std::min(st.height, y + h);
     if (x1 <= x0 || y1 <= y0) return false;
+
+    const auto* src_bytes = static_cast<const uint8_t*>(data);
+    const int span_px = x1 - x0;
     for (int row = y0; row < y1; ++row) {
-        const uint8_t* src = rgba8 + static_cast<size_t>(row - y) * eff_stride + static_cast<size_t>(x0 - x) * 4;
-        uint8_t* dst = st.rgba8.data() + (static_cast<size_t>(row) * st.width + x0) * 4;
-        std::memcpy(dst, src, static_cast<size_t>(x1 - x0) * 4);
+        const uint8_t* src = src_bytes + static_cast<size_t>(row - y) * static_cast<size_t>(eff_stride)
+                           + static_cast<size_t>(x0 - x) * static_cast<size_t>(bpp);
+        if (!st.raw_storage.empty()) {
+            uint8_t* raw_dst = st.raw_storage.data()
+                             + (static_cast<size_t>(row) * static_cast<size_t>(st.width) + static_cast<size_t>(x0)) * static_cast<size_t>(bpp);
+            std::memcpy(raw_dst, src, static_cast<size_t>(span_px) * static_cast<size_t>(bpp));
+        }
+        uint8_t* rgba_dst = st.rgba8.data() + (static_cast<size_t>(row) * static_cast<size_t>(st.width) + static_cast<size_t>(x0)) * 4;
+        convert_row_to_rgba8(st.format, src, rgba_dst, span_px);
     }
     ++st.version;
     return true;
 }
 
+TextureHandle SoftwareBackend::import_native_texture(const NativeTextureImportDesc& desc) {
+    if (!desc.native_view_or_handle || desc.width <= 0 || desc.height <= 0 || !shared_dev_) return {};
+    const int bpp = bytes_per_pixel(desc.format);
+    const uint64_t id = shared_dev_->next_tex_id++;
+
+    SoftTexture st{};
+    st.width = desc.width;
+    st.height = desc.height;
+    st.format = desc.format;
+    st.imported = true;
+    st.external_ptr = desc.native_view_or_handle;
+    st.rgba8.resize(static_cast<size_t>(desc.width) * static_cast<size_t>(desc.height) * 4, 0);
+
+    const auto* ext_bytes = static_cast<const uint8_t*>(desc.native_view_or_handle);
+    for (int row = 0; row < desc.height; ++row) {
+        convert_row_to_rgba8(
+            desc.format,
+            ext_bytes + static_cast<size_t>(row) * static_cast<size_t>(desc.width) * static_cast<size_t>(bpp),
+            st.rgba8.data() + static_cast<size_t>(row) * static_cast<size_t>(desc.width) * 4,
+            desc.width);
+    }
+    shared_dev_->textures[id] = std::move(st);
+    return TextureHandle{
+        id,
+        desc.native_view_or_handle,
+        desc.width,
+        desc.height,
+        device_epoch(),
+        desc.format,
+        true
+    };
+}
+
+void SoftwareBackend::release_imported_texture(TextureHandle& tex) {
+    destroy_texture(tex);
+}
+
+void* SoftwareBackend::native_texture_resource(TextureHandle tex) const {
+    if (!owns_texture(tex) || !shared_dev_) return nullptr;
+    auto it = shared_dev_->textures.find(tex.id);
+    if (it == shared_dev_->textures.end()) return nullptr;
+    if (it->second.imported) return it->second.external_ptr;
+    return const_cast<uint8_t*>(it->second.raw_storage.data());
+}
+
+void* SoftwareBackend::native_texture_render_target(TextureHandle tex) const {
+    return native_texture_resource(tex);
+}
+
 void SoftwareBackend::destroy_texture(TextureHandle& tex) {
-    if (owns_texture(tex)) {
-        textures_.erase(tex.id);
+    if (owns_texture(tex) && shared_dev_) {
+        shared_dev_->textures.erase(tex.id);
         full_dirty_ = true;
     }
     tex = {};

@@ -16,11 +16,18 @@ public:
     ~Win32Window() override;
 
     void configure_window_style(WindowDecorations decorations, WindowKind kind, bool always_on_top) override;
+    void configure_window_placement(std::optional<Vec2> initial_pos_px, void* owner_native_handle) override;
     bool create_toplevel(const std::string& title, int dip_w, int dip_h,
                          PlatformWindowCallbacks cbs) override;
     bool create_embedded(void* native_parent, int dip_w, int dip_h,
                          PlatformWindowCallbacks cbs) override;
     void set_bounds(int dip_w, int dip_h) override;
+    Rect outer_bounds_px() const override;
+    void set_outer_position_px(int screen_x, int screen_y) override;
+    void bring_to_front() override;
+    void* create_child_viewport_surface(Rect bounds_dip) override;
+    void update_child_viewport_surface(void* child_handle, Rect bounds_dip, bool visible) override;
+    void destroy_child_viewport_surface(void* child_handle) override;
     void show() override;
     void close() override;
     void minimize() override;
@@ -80,6 +87,8 @@ private:
     WindowDecorations decorations_ = WindowDecorations::ServerSide;
     WindowKind kind_ = WindowKind::Normal;
     bool always_on_top_ = false;
+    std::optional<Vec2> initial_pos_px_{};
+    HWND owner_hwnd_ = nullptr;
     POINT pointer_lock_anchor_screen_{};
     PlatformWindowCallbacks cbs_{};
 };

@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 #include "prismaui/platform/platform_window.h"
 
@@ -33,6 +34,9 @@ public:
     bool create_embedded(void* native_parent, int dip_w, int dip_h,
                          PlatformWindowCallbacks cbs) override;
     void set_bounds(int dip_w, int dip_h) override;
+    void* create_child_viewport_surface(Rect bounds_dip) override;
+    void update_child_viewport_surface(void* child_handle, Rect bounds_dip, bool visible) override;
+    void destroy_child_viewport_surface(void* child_handle) override;
     void show() override;
     void close() override;
     void minimize() override;
@@ -101,6 +105,7 @@ private:
     wl_surface* surface_ = nullptr;
     wl_subcompositor* subcompositor_ = nullptr;
     wl_subsurface* subsurface_ = nullptr;
+    std::unordered_map<wl_surface*, wl_subsurface*> child_subsurfaces_;
 
 #ifdef PRISMAUI_HAS_WAYLAND_CURSOR
     wl_cursor_theme* cursor_theme_ = nullptr;

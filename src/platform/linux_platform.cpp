@@ -62,13 +62,19 @@ std::unique_ptr<PlatformWindow> create_platform_window() {
 #endif
 }
 
-std::unique_ptr<Renderer> create_platform_renderer(PlatformWindow& window, PreferredBackend preferred) {
+std::unique_ptr<Renderer> create_platform_renderer(PlatformWindow& window,
+                                                   PreferredBackend preferred,
+                                                   std::shared_ptr<SharedGpuDevice> shared_device) {
+    if (shared_device && preferred == PreferredBackend::Auto) {
+        if (shared_device->backend_kind() == GpuBackendKind::Vulkan) preferred = PreferredBackend::Vulkan;
+        else if (shared_device->backend_kind() == GpuBackendKind::Software) preferred = PreferredBackend::Software;
+    }
 #ifdef PRISMAUI_HAS_WAYLAND
     if (auto* wl = dynamic_cast<WaylandWindow*>(&window)) {
         if (preferred == PreferredBackend::Vulkan || preferred == PreferredBackend::Auto) {
             auto vk = std::make_unique<VulkanBackend>();
             if (vk->initialize_wayland(wl->wl_display_handle(), wl->wl_surface_handle(),
-                                       wl->phys_width(), wl->phys_height())) {
+                                       wl->phys_width(), wl->phys_height(), shared_device)) {
                 return vk;
             }
         }
@@ -87,7 +93,8 @@ std::unique_ptr<Renderer> create_platform_renderer(PlatformWindow& window, Prefe
             nullptr, nullptr,
             [wl](const uint32_t* pixels, int w, int h, int dx, int dy, int dw, int dh) {
                 wl->present_shm_bgra8(pixels, w, h, dx, dy, dw, dh);
-            });
+            },
+            shared_device);
         soft->resize(wl->phys_width(), wl->phys_height());
         return soft;
     }
@@ -98,7 +105,7 @@ std::unique_ptr<Renderer> create_platform_renderer(PlatformWindow& window, Prefe
         if (preferred == PreferredBackend::Vulkan || preferred == PreferredBackend::Auto) {
             auto vk = std::make_unique<VulkanBackend>();
             if (vk->initialize_x11(x11->x11_display(), x11->x11_window(),
-                                   x11->phys_width(), x11->phys_height())) {
+                                   x11->phys_width(), x11->phys_height(), shared_device)) {
                 return vk;
             }
         }
@@ -113,14 +120,14 @@ std::unique_ptr<Renderer> create_platform_renderer(PlatformWindow& window, Prefe
 #endif
         auto soft = std::make_unique<SoftwareBackend>(
             reinterpret_cast<void*>(static_cast<uintptr_t>(x11->x11_window())),
-            x11->x11_display());
+            x11->x11_display(), nullptr, shared_device);
         soft->resize(x11->phys_width(), x11->phys_height());
         return soft;
     }
 #endif
 
     (void)preferred;
-    auto soft = std::make_unique<SoftwareBackend>(window.native_handle());
+    auto soft = std::make_unique<SoftwareBackend>(window.native_handle(), nullptr, nullptr, std::move(shared_device));
     soft->resize(window.phys_width(), window.phys_height());
     return soft;
 }

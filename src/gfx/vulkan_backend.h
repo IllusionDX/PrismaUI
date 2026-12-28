@@ -14,30 +14,78 @@
 
 namespace pui {
 
-/// Native Khronos Vulkan 1.1 single-pass atomic renderer (`VkSwapchainKHR` + headless offscreen mode).
-/// - Dynamically loads `vulkan-1.dll` (Windows) or `libvulkan.so.1` (Linux) per instance (zero singletons,
-///   zero build-time dependency on external Vulkan SDK libraries).
-/// - Supports Win32 (`VK_KHR_win32_surface`), X11 (`VK_KHR_xlib_surface`), Wayland (`VK_KHR_wayland_surface`),
-///   and headless offscreen rendering (`initialize_headless` + `readback_rgba8`) for CI/unit testing.
-/// - Implements full feature parity: 4-corner SDF quads, gradients + IGN dither, outer & inset analytical shadows,
-///   dual nested rounded SDF clips, straight & premultiplied RGBA8 textures, MSDF icons, anti-aliased lines,
-///   vector `PathBuilder` `TriangleMesh`, true offscreen `PushLayer`/`PopLayer` group opacity compositing,
-///   and `CustomGpuDraw` (`active_render_encoder()` returns `VkCommandBuffer`).
+// Native Khronos Vulkan 1.1 single-pass atomic renderer (`VkSwapchainKHR` and headless offscreen mode).
+// Dynamically loads `vulkan-1.dll` (Windows) or `libvulkan.so.1` (Linux) per device state with zero global singletons.
+// Multiple `VulkanBackend` surfaces within one `App` can share a single `SharedVulkanState` (`VkDevice`)
+// so textures, `RGBA16F` brush render targets, and imported `VkImageView` handles render across floating OS windows zero-copy.
 class VulkanBackend final : public Renderer, public GpuContext {
 public:
+    struct VkDispatch;
+
+    struct GpuTextureEntry {
+        vk::VkImage image = 0;
+        vk::VkDeviceMemory memory = 0;
+        vk::VkImageView view = 0;
+        vk::VkDescriptorPool pool = 0;
+        vk::VkDescriptorSet desc_linear = 0;
+        vk::VkDescriptorSet desc_nearest = 0;
+        int width = 0;
+        int height = 0;
+        TextureFormat format = TextureFormat::Rgba8Unorm;
+        bool initialized = false;
+        bool imported = false;
+    };
+
+    struct PoolTracker {
+        vk::VkDescriptorPool pool = 0;
+        uint32_t allocated = 0;
+    };
+
+    struct SharedVulkanState final : public SharedGpuDevice {
+        void* loader_lib = nullptr;
+        std::unique_ptr<VkDispatch> vk;
+        vk::VkInstance instance = nullptr;
+        vk::VkPhysicalDevice phys_dev = nullptr;
+        vk::VkDevice device = nullptr;
+        vk::VkQueue queue = nullptr;
+        uint32_t queue_family = 0;
+        vk::VkPhysicalDeviceMemoryProperties mem_props{};
+        std::string backend_label = "Vulkan 1.1";
+
+        vk::VkSampler linear_sampler = 0;
+        vk::VkSampler nearest_sampler = 0;
+        vk::VkDescriptorSetLayout tex_set_layout = 0;
+        vk::VkPipelineLayout no_tex_layout = 0;
+        vk::VkPipelineLayout tex_layout = 0;
+
+        std::vector<PoolTracker> desc_pools;
+        uint64_t next_tex_id = 1;
+        std::unordered_map<uint64_t, GpuTextureEntry> textures;
+
+        SharedVulkanState();
+        ~SharedVulkanState() override;
+
+        GpuBackendKind backend_kind() const override { return GpuBackendKind::Vulkan; }
+        void* native_device() const override { return device; }
+    };
+
     VulkanBackend();
     ~VulkanBackend() override;
 
 #ifdef _WIN32
-    bool initialize_win32(void* hinstance, void* hwnd, int phys_w, int phys_h);
+    bool initialize_win32(void* hinstance, void* hwnd, int phys_w, int phys_h,
+                          std::shared_ptr<SharedGpuDevice> shared_dev = nullptr);
 #endif
 #ifdef __linux__
-    bool initialize_x11(void* x11_display, unsigned long x11_window, int phys_w, int phys_h);
-    bool initialize_wayland(void* wl_display, void* wl_surface, int phys_w, int phys_h);
+    bool initialize_x11(void* x11_display, unsigned long x11_window, int phys_w, int phys_h,
+                        std::shared_ptr<SharedGpuDevice> shared_dev = nullptr);
+    bool initialize_wayland(void* wl_display, void* wl_surface, int phys_w, int phys_h,
+                            std::shared_ptr<SharedGpuDevice> shared_dev = nullptr);
 #endif
-    bool initialize_headless(int phys_w, int phys_h);
+    bool initialize_headless(int phys_w, int phys_h,
+                             std::shared_ptr<SharedGpuDevice> shared_dev = nullptr);
 
-    /// Copies the most recently rendered headless RGBA8 frame into `out_rgba8` (`width * height * 4` bytes).
+    // Copies the most recently rendered headless RGBA8 frame into `out_rgba8` (`width * height * 4` bytes).
     bool readback_rgba8(std::vector<uint8_t>& out_rgba8);
 
     // Renderer
@@ -48,15 +96,24 @@ public:
 
     // GpuContext
     GpuBackendKind backend_kind() const override { return GpuBackendKind::Vulkan; }
-    const char* backend_name() const override { return backend_label_.c_str(); }
+    const char* backend_name() const override { return shared_ ? shared_->backend_label.c_str() : "Vulkan 1.1"; }
     void* native_device() const override { return device_; }
     void* native_context() const override { return queue_; }
     void* active_render_encoder() const override { return active_cmd_; }
+    std::shared_ptr<SharedGpuDevice> shared_device() const override { return shared_; }
 
     TextureHandle create_rgba8_texture(int width, int height, const uint8_t* initial_rgba8) override;
     bool update_rgba8_texture(TextureHandle tex, int x, int y, int w, int h,
                               const uint8_t* rgba8, int stride_bytes) override;
     void destroy_texture(TextureHandle& tex) override;
+
+    TextureHandle create_texture(const TextureDesc& desc) override;
+    bool update_texture(TextureHandle tex, int x, int y, int w, int h,
+                        const void* data, int stride_bytes) override;
+    TextureHandle import_native_texture(const NativeTextureImportDesc& desc) override;
+    void release_imported_texture(TextureHandle& tex) override;
+    void* native_texture_resource(TextureHandle tex) const override;
+    void* native_texture_render_target(TextureHandle tex) const override;
 
     uint32_t last_draw_call_count() const { return last_draw_calls_; }
     int width() const { return width_; }
@@ -64,8 +121,6 @@ public:
 
 private:
     static constexpr size_t kMaxFramesInFlight = 2;
-
-    struct VkDispatch;
 
     struct ClipStatePx {
         Rect scissor{};
@@ -76,13 +131,13 @@ private:
     };
 
     struct alignas(16) PushConstants {
-        float viewport[4];         // x=w, y=h, z=line_thickness, w=0
+        float viewport[4];
         float clip_rect[4];
         float clip_radii[4];
         float outer_clip_rect[4];
         float outer_clip_radii[4];
-        float extra0[4];           // line segment (ax, ay, bx, by)
-        float extra1[4];           // line color (r, g, b, a)
+        float extra0[4];
+        float extra1[4];
     };
 
     struct QuadVertex {
@@ -109,18 +164,6 @@ private:
         float color[4];
     };
 
-    struct GpuTextureEntry {
-        vk::VkImage image = 0;
-        vk::VkDeviceMemory memory = 0;
-        vk::VkImageView view = 0;
-        vk::VkDescriptorPool pool = 0;
-        vk::VkDescriptorSet desc_linear = 0;
-        vk::VkDescriptorSet desc_nearest = 0;
-        int width = 0;
-        int height = 0;
-        bool initialized = false;
-    };
-
     struct LayerTarget {
         vk::VkImage image = 0;
         vk::VkDeviceMemory memory = 0;
@@ -143,6 +186,8 @@ private:
         size_t vb_capacity = 0;
     };
 
+    bool attach_shared_device(const std::shared_ptr<SharedGpuDevice>& candidate, bool require_surface_support);
+    void sync_shared_aliases();
     bool load_loader();
     bool create_instance(const std::vector<const char*>& exts);
     bool pick_device_and_create(bool require_swapchain);
@@ -162,8 +207,8 @@ private:
     vk::VkDescriptorPool obtain_descriptor_pool();
     bool exec_one_shot(const std::function<void(vk::VkCommandBuffer)>& record_fn);
 
-    void* loader_lib_ = nullptr;
-    std::unique_ptr<VkDispatch> vk_;
+    std::shared_ptr<SharedVulkanState> shared_;
+    VkDispatch* vk_ = nullptr;
 
     vk::VkInstance instance_ = nullptr;
     vk::VkSurfaceKHR surface_ = 0;
@@ -184,7 +229,6 @@ private:
     int width_ = 1;
     int height_ = 1;
     uint32_t last_draw_calls_ = 0;
-    std::string backend_label_ = "Vulkan 1.1";
 
     vk::VkFormat target_format_ = vk::VK_FORMAT_B8G8R8A8_UNORM;
     vk::VkColorSpaceKHR target_colorspace_ = vk::VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
@@ -193,7 +237,6 @@ private:
     std::vector<vk::VkImageView> swapchain_views_;
     std::vector<vk::VkFramebuffer> swapchain_fbs_;
 
-    // Headless target
     vk::VkImage headless_image_ = 0;
     vk::VkDeviceMemory headless_mem_ = 0;
     vk::VkImageView headless_view_ = 0;
@@ -205,11 +248,6 @@ private:
 
     vk::VkRenderPass clear_render_pass_ = 0;
     vk::VkRenderPass load_render_pass_ = 0;
-    vk::VkSampler linear_sampler_ = 0;
-    vk::VkSampler nearest_sampler_ = 0;
-    vk::VkDescriptorSetLayout tex_set_layout_ = 0;
-    vk::VkPipelineLayout no_tex_layout_ = 0;
-    vk::VkPipelineLayout tex_layout_ = 0;
 
     vk::VkPipeline quad_pipe_ = 0;
     vk::VkPipeline tex_pipe_ = 0;
@@ -217,15 +255,7 @@ private:
     vk::VkPipeline line_pipe_ = 0;
     vk::VkPipeline mesh_pipe_ = 0;
 
-    struct PoolTracker {
-        vk::VkDescriptorPool pool = 0;
-        uint32_t allocated = 0;
-    };
-    std::vector<PoolTracker> desc_pools_;
     std::vector<LayerTarget> layer_pool_;
-
-    uint64_t next_tex_id_ = 1;
-    std::unordered_map<uint64_t, GpuTextureEntry> textures_;
     TextureHandle cpu_upload_tex_{};
 };
 

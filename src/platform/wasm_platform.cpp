@@ -16,7 +16,9 @@ std::unique_ptr<PlatformWindow> create_platform_window() {
     return std::make_unique<WasmWindow>();
 }
 
-std::unique_ptr<Renderer> create_platform_renderer(PlatformWindow& window, PreferredBackend preferred) {
+std::unique_ptr<Renderer> create_platform_renderer(PlatformWindow& window,
+                                                   PreferredBackend preferred,
+                                                   std::shared_ptr<SharedGpuDevice> shared_device) {
     auto* ww = dynamic_cast<WasmWindow*>(&window);
     std::string selector = ww ? ww->canvas_selector() : "#canvas";
 
@@ -41,7 +43,8 @@ std::unique_ptr<Renderer> create_platform_renderer(PlatformWindow& window, Prefe
         nullptr, nullptr,
         [ww](const uint32_t* pixels, int w, int h, int dx, int dy, int dw, int dh) {
             if (ww) ww->present_canvas2d_bgra8(pixels, w, h, dx, dy, dw, dh);
-        });
+        },
+        std::move(shared_device));
     soft->resize(window.phys_width(), window.phys_height());
     return soft;
 }
