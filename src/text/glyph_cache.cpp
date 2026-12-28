@@ -7,24 +7,27 @@ namespace pui {
 
 namespace {
 
-// Minimal UTF-8 decoder returning codepoint and advancing index.
 uint32_t decode_utf8(std::string_view s, size_t& i) {
     uint8_t c0 = static_cast<uint8_t>(s[i++]);
     if (c0 < 0x80) return c0;
     if ((c0 & 0xE0) == 0xC0 && i < s.size()) {
         uint8_t c1 = static_cast<uint8_t>(s[i++]);
-        return ((c0 & 0x1Fu) << 6) | (c1 & 0x3Fu);
+        if ((c1 & 0xC0) == 0x80) return ((c0 & 0x1Fu) << 6) | (c1 & 0x3Fu);
     }
     if ((c0 & 0xF0) == 0xE0 && i + 1 < s.size()) {
         uint8_t c1 = static_cast<uint8_t>(s[i++]);
         uint8_t c2 = static_cast<uint8_t>(s[i++]);
-        return ((c0 & 0x0Fu) << 12) | ((c1 & 0x3Fu) << 6) | (c2 & 0x3Fu);
+        if ((c1 & 0xC0) == 0x80 && (c2 & 0xC0) == 0x80) {
+            return ((c0 & 0x0Fu) << 12) | ((c1 & 0x3Fu) << 6) | (c2 & 0x3Fu);
+        }
     }
     if ((c0 & 0xF8) == 0xF0 && i + 2 < s.size()) {
         uint8_t c1 = static_cast<uint8_t>(s[i++]);
         uint8_t c2 = static_cast<uint8_t>(s[i++]);
         uint8_t c3 = static_cast<uint8_t>(s[i++]);
-        return ((c0 & 0x07u) << 18) | ((c1 & 0x3Fu) << 12) | ((c2 & 0x3Fu) << 6) | (c3 & 0x3Fu);
+        if ((c1 & 0xC0) == 0x80 && (c2 & 0xC0) == 0x80 && (c3 & 0xC0) == 0x80) {
+            return ((c0 & 0x07u) << 18) | ((c1 & 0x3Fu) << 12) | ((c2 & 0x3Fu) << 6) | (c3 & 0x3Fu);
+        }
     }
     return 0xFFFDu;
 }
@@ -47,43 +50,68 @@ GlyphCache::GlyphCache(FontRasterizer& rasterizer, GpuContext& gpu, int atlas_si
     , atlas_size_(std::max(128, atlas_size)) {}
 
 GlyphCache::~GlyphCache() {
-    if (atlas_tex_.valid()) {
-        gpu_.destroy_texture(atlas_tex_);
+    for (auto& p : pages_) {
+        if (p.tex.valid()) gpu_.destroy_texture(p.tex);
     }
+    pages_.clear();
 }
 
 void GlyphCache::clear() {
     entries_.clear();
-    cursor_x_ = 1;
-    cursor_y_ = 1;
-    shelf_h_ = 0;
-    if (atlas_tex_.valid()) {
-        std::vector<uint8_t> zeros(static_cast<size_t>(atlas_size_) * atlas_size_ * 4, 0);
-        gpu_.update_rgba8_texture(atlas_tex_, 0, 0, atlas_size_, atlas_size_, zeros.data(), atlas_size_ * 4);
+    for (auto& p : pages_) {
+        if (p.tex.valid()) gpu_.destroy_texture(p.tex);
     }
+    pages_.clear();
 }
 
-void GlyphCache::ensure_atlas_texture() {
-    if (atlas_tex_.valid()) return;
-    std::vector<uint8_t> zeros(static_cast<size_t>(atlas_size_) * atlas_size_ * 4, 0);
-    atlas_tex_ = gpu_.create_rgba8_texture(atlas_size_, atlas_size_, zeros.data());
+uint32_t GlyphCache::add_atlas_page(int min_dim) {
+    int dim = atlas_size_;
+    while (dim < min_dim && dim < 4096) dim *= 2;
+    std::vector<uint8_t> zeros(static_cast<size_t>(dim) * dim * 4, 0);
+    AtlasPage page{};
+    page.tex = gpu_.create_rgba8_texture(dim, dim, zeros.data());
+    page.cursor_x = 1;
+    page.cursor_y = 1;
+    page.shelf_h = 0;
+    uint32_t idx = static_cast<uint32_t>(pages_.size());
+    pages_.push_back(page);
+    return idx;
 }
 
-bool GlyphCache::alloc_shelf(int w, int h, int& out_x, int& out_y) {
+bool GlyphCache::alloc_in_page(AtlasPage& page, int w, int h, int& out_x, int& out_y) {
+    if (!page.tex.valid()) return false;
     constexpr int kPad = 1;
-    if (cursor_x_ + w + kPad > atlas_size_) {
-        cursor_x_ = kPad;
-        cursor_y_ += shelf_h_ + kPad;
-        shelf_h_ = 0;
+    if (w + kPad * 2 > page.tex.width || h + kPad * 2 > page.tex.height) return false;
+    if (page.cursor_x + w + kPad > page.tex.width) {
+        page.cursor_x = kPad;
+        page.cursor_y += page.shelf_h + kPad;
+        page.shelf_h = 0;
     }
-    if (cursor_y_ + h + kPad > atlas_size_) {
+    if (page.cursor_y + h + kPad > page.tex.height) {
         return false;
     }
-    out_x = cursor_x_;
-    out_y = cursor_y_;
-    cursor_x_ += w + kPad;
-    shelf_h_ = std::max(shelf_h_, h);
+    out_x = page.cursor_x;
+    out_y = page.cursor_y;
+    page.cursor_x += w + kPad;
+    page.shelf_h = std::max(page.shelf_h, h);
     return true;
+}
+
+bool GlyphCache::alloc_glyph_rect(int w, int h, uint32_t& out_page, int& out_x, int& out_y) {
+    constexpr int kPad = 1;
+    if (w <= 0 || h <= 0 || w + kPad * 2 > 4096 || h + kPad * 2 > 4096) return false;
+    for (uint32_t i = 0; i < pages_.size(); ++i) {
+        if (alloc_in_page(pages_[i], w, h, out_x, out_y)) {
+            out_page = i;
+            return true;
+        }
+    }
+    uint32_t new_idx = add_atlas_page(std::max(w, h) + kPad * 2);
+    if (new_idx < pages_.size() && alloc_in_page(pages_[new_idx], w, h, out_x, out_y)) {
+        out_page = new_idx;
+        return true;
+    }
+    return false;
 }
 
 const CachedGlyph& GlyphCache::get_glyph(const FontKey& font, uint32_t codepoint, float dpi_scale) {
@@ -107,32 +135,34 @@ const CachedGlyph& GlyphCache::get_glyph(const FontKey& font, uint32_t codepoint
 
     if (rg.metrics.width_px > 0 && rg.metrics.height_px > 0 &&
         rg.alpha8.size() >= static_cast<size_t>(rg.metrics.width_px) * rg.metrics.height_px) {
-        ensure_atlas_texture();
+        uint32_t page_idx = 0;
         int ax = 0, ay = 0;
-        if (!alloc_shelf(rg.metrics.width_px, rg.metrics.height_px, ax, ay)) {
-            clear();
-            alloc_shelf(rg.metrics.width_px, rg.metrics.height_px, ax, ay);
-        }
+        if (alloc_glyph_rect(rg.metrics.width_px, rg.metrics.height_px, page_idx, ax, ay)) {
+            AtlasPage& page = pages_[page_idx];
+            const size_t px_count = static_cast<size_t>(rg.metrics.width_px) * rg.metrics.height_px;
+            upload_scratch_.resize(px_count * 4);
+            for (size_t i = 0; i < px_count; ++i) {
+                upload_scratch_[i * 4 + 0] = 255;
+                upload_scratch_[i * 4 + 1] = 255;
+                upload_scratch_[i * 4 + 2] = 255;
+                upload_scratch_[i * 4 + 3] = rg.alpha8[i];
+            }
+            gpu_.update_rgba8_texture(page.tex, ax, ay, rg.metrics.width_px, rg.metrics.height_px,
+                                      upload_scratch_.data(), rg.metrics.width_px * 4);
 
-        // Convert A8 coverage to white+alpha RGBA8 so standard alpha blending + tint works in 1 shader.
-        const size_t px_count = static_cast<size_t>(rg.metrics.width_px) * rg.metrics.height_px;
-        upload_scratch_.resize(px_count * 4);
-        for (size_t i = 0; i < px_count; ++i) {
-            upload_scratch_[i * 4 + 0] = 255;
-            upload_scratch_[i * 4 + 1] = 255;
-            upload_scratch_[i * 4 + 2] = 255;
-            upload_scratch_[i * 4 + 3] = rg.alpha8[i];
+            const float inv_w = 1.0f / static_cast<float>(page.tex.width);
+            const float inv_h = 1.0f / static_cast<float>(page.tex.height);
+            cg.page_index = page_idx;
+            cg.uv_rect = {
+                static_cast<float>(ax) * inv_w,
+                static_cast<float>(ay) * inv_h,
+                static_cast<float>(rg.metrics.width_px) * inv_w,
+                static_cast<float>(rg.metrics.height_px) * inv_h
+            };
+        } else {
+            cg.metrics.width_px = 0;
+            cg.metrics.height_px = 0;
         }
-        gpu_.update_rgba8_texture(atlas_tex_, ax, ay, rg.metrics.width_px, rg.metrics.height_px,
-                                  upload_scratch_.data(), rg.metrics.width_px * 4);
-
-        const float inv = 1.0f / static_cast<float>(atlas_size_);
-        cg.uv_rect = {
-            static_cast<float>(ax) * inv,
-            static_cast<float>(ay) * inv,
-            static_cast<float>(rg.metrics.width_px) * inv,
-            static_cast<float>(rg.metrics.height_px) * inv
-        };
     }
 
     auto [inserted, _] = entries_.emplace(std::move(key), cg);
@@ -178,6 +208,7 @@ TextLayout GlyphCache::layout_text(std::string_view utf8, const FontKey& font, f
                 static_cast<float>(g.metrics.height_px) / clamped_dpi
             };
             pg.uv_rect = g.uv_rect;
+            pg.page_index = g.page_index;
             out.glyphs.push_back(pg);
         }
         out.clusters.push_back({byte_start, i, pen_x, pen_x + g.metrics.advance_x, 0});
@@ -252,7 +283,8 @@ TextLayout GlyphCache::layout_text_wrapped(std::string_view utf8, const FontKey&
                     {phys_x / clamped_dpi, phys_y / clamped_dpi,
                      static_cast<float>(g.metrics.width_px) / clamped_dpi,
                      static_cast<float>(g.metrics.height_px) / clamped_dpi},
-                    g.uv_rect
+                    g.uv_rect,
+                    g.page_index
                 });
             }
             out.clusters.push_back({bs, pos, pen_x, pen_x + g.metrics.advance_x, line});
@@ -267,9 +299,7 @@ TextLayout GlyphCache::layout_text_wrapped(std::string_view utf8, const FontKey&
             ++line;
             continue;
         }
-        if (tok.is_space && pen_x == 0.0f) {
-            continue; // trim leading space on wrapped lines
-        }
+        if (tok.is_space && pen_x == 0.0f) continue;
         if (!tok.is_space && pen_x > 0.0f && pen_x + tok.width > max_width) {
             max_line_w = std::max(max_line_w, pen_x);
             pen_x = 0.0f;

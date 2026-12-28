@@ -61,7 +61,7 @@ public:
     void dispatch_mouse_down(Vec2 pos, MouseButton btn, Modifiers mods);
     void dispatch_mouse_move(Vec2 pos, uint32_t buttons, Modifiers mods);
     void dispatch_mouse_up(Vec2 pos, MouseButton btn, Modifiers mods);
-    void dispatch_wheel(Vec2 pos, float delta_y, Modifiers mods);
+    void dispatch_wheel(Vec2 pos, float delta_x, float delta_y, Modifiers mods);
     void dispatch_pointer(PointerEvent& ev);
     void dispatch_key(uint32_t key_code, bool pressed, Modifiers mods, std::string_view text);
     void dispatch_file_drop(std::vector<std::string> paths);

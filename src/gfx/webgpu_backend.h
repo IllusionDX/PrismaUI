@@ -12,10 +12,10 @@
 namespace pui {
 
 /// WebAssembly WebGPU (WGSL) atomic single-pass renderer.
-/// Uses Emscripten's pre-initialized WebGPU device (`emscripten_webgpu_get_device()`) and
-/// WGSL pipelines for 4-corner SDF quads, analytical shadows, IGN micro-dithered gradients,
-/// premultiplied alpha blending, rounded SDF clipping, and MSDF icons.
-/// If the browser lacks WebGPU, `initialize()` returns false cleanly for WebGL2/Software fallback.
+/// Uses Emscripten's pre-initialized WebGPU device (`emscripten_webgpu_get_device()`),
+/// 256-byte aligned dynamic uniform ring buffer for per-batch dual rounded SDF clipping,
+/// and WGSL pipelines for 4-corner SDF quads, analytical shadows, IGN micro-dithered gradients,
+/// premultiplied alpha blending, MSDF icons, lines, CPU framebuffers, and CustomGpuDraw.
 class WebGPUBackend final : public Renderer, public GpuContext {
 public:
     WebGPUBackend() = default;
@@ -34,6 +34,7 @@ public:
     const char* backend_name() const override { return "WebGPU"; }
     void* native_device() const override { return device_; }
     void* native_context() const override { return queue_; }
+    void* active_render_encoder() const override { return active_pass_ ? static_cast<void*>(active_pass_) : static_cast<void*>(queue_); }
 
     TextureHandle create_rgba8_texture(int width, int height, const uint8_t* initial_rgba8) override;
     bool update_rgba8_texture(TextureHandle tex, int x, int y, int w, int h,
@@ -41,10 +42,17 @@ public:
     void destroy_texture(TextureHandle& tex) override;
 
 private:
-    struct Uniforms {
-        float viewport[4];   // w, h, 0, 0
-        float clip_rect[4];  // x, y, w, h
-        float clip_radii[4]; // tr, br, tl, bl
+    static constexpr size_t kUniformStride = 256; // WebGPU minUniformBufferOffsetAlignment
+
+    struct alignas(16) Uniforms {
+        float viewport[4];         // w, h, 0, 0
+        float clip_rect[4];        // x, y, w, h
+        float clip_radii[4];       // tr, br, tl, bl
+        float outer_clip_rect[4];  // x, y, w, h
+        float outer_clip_radii[4]; // tr, br, tl, bl
+        float line_seg[4];         // x0, y0, x1, y1
+        float line_color[4];       // r, g, b, a
+        float line_params[4];      // thickness, 0, 0, 0
     };
 
     struct QuadVertex {
@@ -77,6 +85,7 @@ private:
 
     bool create_swapchain();
     bool create_pipelines();
+    void ensure_uniform_capacity(size_t slot_count);
 
     std::string canvas_selector_;
     int width_ = 1;
@@ -87,12 +96,16 @@ private:
     WGPUDevice device_ = nullptr;
     WGPUQueue queue_ = nullptr;
     WGPUSwapChain swapchain_ = nullptr;
+    WGPURenderPassEncoder active_pass_ = nullptr;
 
     WGPUBuffer uniform_buf_ = nullptr;
+    size_t uniform_slot_cap_ = 0;
     WGPUBuffer quad_vb_ = nullptr;
     size_t quad_vb_cap_ = 0;
     WGPUBuffer tex_vb_ = nullptr;
     size_t tex_vb_cap_ = 0;
+    WGPUBuffer line_vb_ = nullptr;
+    size_t line_vb_cap_ = 0;
 
     WGPUSampler linear_sampler_ = nullptr;
     WGPUSampler nearest_sampler_ = nullptr;
@@ -104,6 +117,7 @@ private:
     WGPURenderPipeline quad_pipeline_ = nullptr;
     WGPURenderPipeline tex_pipeline_ = nullptr;
     WGPURenderPipeline msdf_pipeline_ = nullptr;
+    WGPURenderPipeline line_pipeline_ = nullptr;
 
     uint64_t next_tex_id_ = 1;
     std::unordered_map<uint64_t, GpuTextureEntry> textures_;

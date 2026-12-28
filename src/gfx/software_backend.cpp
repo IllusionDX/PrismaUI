@@ -15,6 +15,12 @@
 #elif defined(__linux__) && defined(PRISMAUI_HAS_X11)
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
+#ifdef None
+#undef None
+#endif
+#ifdef Status
+#undef Status
+#endif
 #endif
 
 namespace pui {
@@ -33,13 +39,12 @@ inline uint8_t to_u8(float v) {
     return static_cast<uint8_t>(c * 255.0f + 0.5f);
 }
 
-// Exact integer (a * b) / 255 without division (exact for all 0..255, including 255*255 == 255)
 inline uint8_t mul_u8(uint8_t a, uint8_t b) {
     uint32_t t = static_cast<uint32_t>(a) * b + 128u;
     return static_cast<uint8_t>((t + (t >> 8)) >> 8);
 }
 
-// Fast exact integer fixed-point alpha blend
+// Straight-alpha source blend over opaque destination
 inline void blend_u8(uint32_t& dst_px, uint8_t sr, uint8_t sg, uint8_t sb, uint8_t sa) {
     if (sa == 0) return;
     if (sa == 255) {
@@ -54,6 +59,24 @@ inline void blend_u8(uint32_t& dst_px, uint8_t sr, uint8_t sg, uint8_t sb, uint8
     uint32_t ob = (tb + (tb >> 8)) >> 8;
     uint32_t og = (tg + (tg >> 8)) >> 8;
     uint32_t or_ = (tr + (tr >> 8)) >> 8;
+    dst_px = ob | (og << 8) | (or_ << 16) | 0xFF000000u;
+}
+
+// Premultiplied-alpha source blend (avoids double-multiplying RGB * A!)
+inline void blend_premul_u8(uint32_t& dst_px, uint8_t pr, uint8_t pg, uint8_t pb, uint8_t sa) {
+    if (sa == 0 && pr == 0 && pg == 0 && pb == 0) return;
+    if (sa == 255) {
+        dst_px = pack_bgra(pr, pg, pb, 255);
+        return;
+    }
+    uint32_t dst = dst_px;
+    uint32_t inv = 255u - sa;
+    uint32_t tb = (dst & 0xFFu) * inv + 128u;
+    uint32_t tg = ((dst >> 8) & 0xFFu) * inv + 128u;
+    uint32_t tr = ((dst >> 16) & 0xFFu) * inv + 128u;
+    uint32_t ob = std::min<uint32_t>(255u, pb + ((tb + (tb >> 8)) >> 8));
+    uint32_t og = std::min<uint32_t>(255u, pg + ((tg + (tg >> 8)) >> 8));
+    uint32_t or_ = std::min<uint32_t>(255u, pr + ((tr + (tr >> 8)) >> 8));
     dst_px = ob | (og << 8) | (or_ << 16) | 0xFF000000u;
 }
 
@@ -77,7 +100,6 @@ inline void fill_span_u8(uint32_t* row, int x0, int x1, uint8_t sr, uint8_t sg, 
     }
 
 #ifdef PUI_HAS_SSE2
-    // 4-pixel-at-a-time bit-exact SSE2 integer alpha blend: (dst * inv + src * a + 128) / 255
     const uint16_t inv16 = static_cast<uint16_t>(255u - sa);
     const __m128i v_zero = _mm_setzero_si128();
     const __m128i v_inv = _mm_set1_epi16(static_cast<short>(inv16));
@@ -135,13 +157,22 @@ inline float sd_rounded_box4(float px, float py, float bx, float by,
     float qx = std::abs(px) - bx + r;
     float qy = std::abs(py) - by + r;
     if (qx <= 0.0f || qy <= 0.0f) {
-        return std::max(qx, qy) - r; // zero sqrt on flat edges and interior!
+        return std::max(qx, qy) - r;
     }
     return std::sqrt(qx * qx + qy * qy) - r;
 }
 
-// Precomputed 256-entry LUT for shadow falloff: 0.5 - 0.5 * tanh(u) over u in [-4.0, +4.0].
-// Constexpr/static immutable table (read-only ROM, zero mutable global state).
+inline uint8_t eval_rclip_u8(float x_center, float y_center, Rect rc, Corners r) {
+    float hx = rc.w * 0.5f;
+    float hy = rc.h * 0.5f;
+    float cx = rc.x + hx;
+    float cy = rc.y + hy;
+    float d = sd_rounded_box4(x_center - cx, y_center - cy, hx, hy, r.tr, r.br, r.tl, r.bl);
+    if (d >= 0.5f) return 0u;
+    if (d <= -0.5f) return 255u;
+    return static_cast<uint8_t>((0.5f - d) * 255.0f + 0.5f);
+}
+
 struct ShadowLut {
     std::array<uint8_t, 257> table{};
     ShadowLut() {
@@ -165,6 +196,19 @@ const ShadowLut& shadow_lut() {
 }
 
 } // namespace
+
+uint8_t SoftwareBackend::ClipMaskPx::coverage(float px_center, float py_center) const {
+    uint8_t cov = 255u;
+    if (has_r0) {
+        cov = eval_rclip_u8(px_center, py_center, r0_rect, r0_radii);
+        if (cov == 0u) return 0u;
+    }
+    if (has_r1) {
+        uint8_t c1 = eval_rclip_u8(px_center, py_center, r1_rect, r1_radii);
+        cov = mul_u8(cov, c1);
+    }
+    return cov;
+}
 
 SoftwareBackend::SoftwareBackend(void* native_hwnd, void* native_display, PresentCallback custom_present)
     : hwnd_(native_hwnd)
@@ -213,7 +257,7 @@ void SoftwareBackend::resize(int phys_w, int phys_h) {
                 BITMAPINFO bmi{};
                 bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
                 bmi.bmiHeader.biWidth = width_;
-                bmi.bmiHeader.biHeight = -height_; // top-down BGRA8
+                bmi.bmiHeader.biHeight = -height_;
                 bmi.bmiHeader.biPlanes = 1;
                 bmi.bmiHeader.biBitCount = 32;
                 bmi.bmiHeader.biCompression = BI_RGB;
@@ -250,7 +294,10 @@ SoftwareBackend::CmdSnapshot SoftwareBackend::snapshot_command(const SceneComman
     uint64_t h = 14695981039346656037ull;
     h = hash_bytes(h, &cmd.kind, sizeof(cmd.kind));
     h = hash_bytes(h, &cmd.clip, sizeof(cmd.clip));
+    h = hash_bytes(h, &cmd.clip_rect, sizeof(cmd.clip_rect));
     h = hash_bytes(h, &cmd.clip_radii, sizeof(cmd.clip_radii));
+    h = hash_bytes(h, &cmd.outer_clip_rect, sizeof(cmd.outer_clip_rect));
+    h = hash_bytes(h, &cmd.outer_clip_radii, sizeof(cmd.outer_clip_radii));
     Rect clip_px{
         cmd.clip.x * dpi_scale, cmd.clip.y * dpi_scale,
         cmd.clip.w * dpi_scale, cmd.clip.h * dpi_scale
@@ -299,9 +346,10 @@ SoftwareBackend::CmdSnapshot SoftwareBackend::snapshot_command(const SceneComman
             h = hash_bytes(h, &cmd.tex_quad.bounds, sizeof(cmd.tex_quad.bounds));
             h = hash_bytes(h, &cmd.tex_quad.uv_rect, sizeof(cmd.tex_quad.uv_rect));
             h = hash_bytes(h, &cmd.tex_quad.tint, sizeof(cmd.tex_quad.tint));
+            h = hash_bytes(h, &cmd.tex_quad.alpha_mode, sizeof(cmd.tex_quad.alpha_mode));
             h = hash_bytes(h, &cmd.tex_quad.texture.id, sizeof(cmd.tex_quad.texture.id));
             auto it = textures_.find(cmd.tex_quad.texture.id);
-            uint64_t ver = (it != textures_.end()) ? it->second.version : 0;
+            uint64_t ver = (it != textures_.end() && owns_texture(cmd.tex_quad.texture)) ? it->second.version : 0;
             h = hash_bytes(h, &ver, sizeof(ver));
             Rect b{
                 std::floor(cmd.tex_quad.bounds.x * dpi_scale),
@@ -318,7 +366,7 @@ SoftwareBackend::CmdSnapshot SoftwareBackend::snapshot_command(const SceneComman
             h = hash_bytes(h, &cmd.msdf_icon.tint, sizeof(cmd.msdf_icon.tint));
             h = hash_bytes(h, &cmd.msdf_icon.texture.id, sizeof(cmd.msdf_icon.texture.id));
             auto it = textures_.find(cmd.msdf_icon.texture.id);
-            uint64_t ver = (it != textures_.end()) ? it->second.version : 0;
+            uint64_t ver = (it != textures_.end() && owns_texture(cmd.msdf_icon.texture)) ? it->second.version : 0;
             h = hash_bytes(h, &ver, sizeof(ver));
             Rect b{
                 std::floor(cmd.msdf_icon.bounds.x * dpi_scale),
@@ -330,7 +378,6 @@ SoftwareBackend::CmdSnapshot SoftwareBackend::snapshot_command(const SceneComman
             break;
         }
         case PrimitiveKind::CpuFramebuffer: {
-            // External CPU memory may mutate every frame -> always dirty its bounds
             h = 0;
             Rect b{cmd.cpu_fb.bounds.x * dpi_scale, cmd.cpu_fb.bounds.y * dpi_scale,
                    cmd.cpu_fb.bounds.w * dpi_scale, cmd.cpu_fb.bounds.h * dpi_scale};
@@ -338,7 +385,10 @@ SoftwareBackend::CmdSnapshot SoftwareBackend::snapshot_command(const SceneComman
             break;
         }
         case PrimitiveKind::Line: {
-            h = hash_bytes(h, &cmd.line, sizeof(cmd.line));
+            h = hash_bytes(h, &cmd.line.p0, sizeof(cmd.line.p0));
+            h = hash_bytes(h, &cmd.line.p1, sizeof(cmd.line.p1));
+            h = hash_bytes(h, &cmd.line.color, sizeof(cmd.line.color));
+            h = hash_bytes(h, &cmd.line.thickness, sizeof(cmd.line.thickness));
             float pad = cmd.line.thickness * dpi_scale + 2.0f;
             float x0 = std::min(cmd.line.p0.x, cmd.line.p1.x) * dpi_scale - pad;
             float y0 = std::min(cmd.line.p0.y, cmd.line.p1.y) * dpi_scale - pad;
@@ -365,7 +415,8 @@ void SoftwareBackend::render(const Scene& scene, Color clear_color, float dpi_sc
     const uint8_t cr = to_u8(clear_color.r);
     const uint8_t cg = to_u8(clear_color.g);
     const uint8_t cb = to_u8(clear_color.b);
-    const uint32_t clear_px = pack_bgra(cr, cg, cb, 255);
+    const uint8_t ca = to_u8(clear_color.a > 0.0f ? clear_color.a : 1.0f);
+    const uint32_t clear_px = pack_bgra(cr, cg, cb, ca);
     const Rect full_rect{0.0f, 0.0f, static_cast<float>(width_), static_cast<float>(height_)};
 
     const auto& cmds = scene.commands();
@@ -402,13 +453,13 @@ void SoftwareBackend::render(const Scene& scene, Color clear_color, float dpi_sc
 
     if (dirty.empty()) return;
 
-    // Clear ONLY the dirty rectangle using SSE2 span fills
     int dx0 = std::max(0, static_cast<int>(std::floor(dirty.x)));
     int dy0 = std::max(0, static_cast<int>(std::floor(dirty.y)));
     int dx1 = std::min(width_, static_cast<int>(std::ceil(dirty.right())));
     int dy1 = std::min(height_, static_cast<int>(std::ceil(dirty.bottom())));
     for (int y = dy0; y < dy1; ++y) {
-        fill_span_u8(pixels_ + static_cast<size_t>(y) * width_, dx0, dx1, cr, cg, cb, 255);
+        uint32_t* row = pixels_ + static_cast<size_t>(y) * width_;
+        std::fill(row + dx0, row + dx1, clear_px);
     }
 
     for (const auto& cmd : cmds) {
@@ -419,28 +470,38 @@ void SoftwareBackend::render(const Scene& scene, Color clear_color, float dpi_sc
         Rect clip_px = orig_clip_px.intersect(dirty);
         if (clip_px.empty()) continue;
 
-        Corners clip_r{
-            cmd.clip_radii.tl * dpi_scale, cmd.clip_radii.tr * dpi_scale,
-            cmd.clip_radii.br * dpi_scale, cmd.clip_radii.bl * dpi_scale
-        };
+        ClipMaskPx cm{};
+        cm.scissor = clip_px;
+        cm.r0_rect = {cmd.clip_rect.x * dpi_scale, cmd.clip_rect.y * dpi_scale,
+                      cmd.clip_rect.w * dpi_scale, cmd.clip_rect.h * dpi_scale};
+        cm.r0_radii = {cmd.clip_radii.tl * dpi_scale, cmd.clip_radii.tr * dpi_scale,
+                       cmd.clip_radii.br * dpi_scale, cmd.clip_radii.bl * dpi_scale};
+        cm.has_r0 = std::max({cm.r0_radii.tl, cm.r0_radii.tr, cm.r0_radii.br, cm.r0_radii.bl}) > 0.25f;
+
+        cm.r1_rect = {cmd.outer_clip_rect.x * dpi_scale, cmd.outer_clip_rect.y * dpi_scale,
+                      cmd.outer_clip_rect.w * dpi_scale, cmd.outer_clip_rect.h * dpi_scale};
+        cm.r1_radii = {cmd.outer_clip_radii.tl * dpi_scale, cmd.outer_clip_radii.tr * dpi_scale,
+                       cmd.outer_clip_radii.br * dpi_scale, cmd.outer_clip_radii.bl * dpi_scale};
+        cm.has_r1 = std::max({cm.r1_radii.tl, cm.r1_radii.tr, cm.r1_radii.br, cm.r1_radii.bl}) > 0.25f;
+
         switch (cmd.kind) {
             case PrimitiveKind::Quad:
-                draw_quad(cmd.quad, clip_px, orig_clip_px, clip_r, dpi_scale);
+                draw_quad(cmd.quad, cm, dpi_scale);
                 break;
             case PrimitiveKind::Shadow:
-                draw_shadow(cmd.shadow, clip_px, dpi_scale);
+                draw_shadow(cmd.shadow, cm, dpi_scale);
                 break;
             case PrimitiveKind::TextureQuad:
-                draw_texture(cmd.tex_quad, clip_px, orig_clip_px, clip_r, dpi_scale);
+                draw_texture(cmd.tex_quad, cm, dpi_scale);
                 break;
             case PrimitiveKind::MsdfIcon:
-                draw_msdf_icon(cmd.msdf_icon, clip_px, dpi_scale);
+                draw_msdf_icon(cmd.msdf_icon, cm, dpi_scale);
                 break;
             case PrimitiveKind::CpuFramebuffer:
-                draw_cpu_fb(cmd.cpu_fb, clip_px, dpi_scale);
+                draw_cpu_fb(cmd.cpu_fb, cm, dpi_scale);
                 break;
             case PrimitiveKind::Line:
-                draw_line(cmd.line, clip_px, dpi_scale);
+                draw_line(cmd.line, cm, dpi_scale);
                 break;
             case PrimitiveKind::CustomGpuDraw:
                 if (cmd.custom_draw) {
@@ -455,7 +516,7 @@ void SoftwareBackend::render(const Scene& scene, Color clear_color, float dpi_sc
     }
 }
 
-void SoftwareBackend::draw_quad(const QuadPrimitive& q, Rect clip, Rect rounded_clip, Corners clip_radii, float scale) {
+void SoftwareBackend::draw_quad(const QuadPrimitive& q, const ClipMaskPx& cm, float scale) {
     float x0 = q.bounds.x * scale;
     float y0 = q.bounds.y * scale;
     float x1 = q.bounds.right() * scale;
@@ -469,10 +530,10 @@ void SoftwareBackend::draw_quad(const QuadPrimitive& q, Rect clip, Rect rounded_
     float w = std::max(0.0f, x1 - x0);
     float h = std::max(0.0f, y1 - y0);
 
-    int ix0 = std::max(0, static_cast<int>(std::floor(std::max(x0, clip.x))));
-    int iy0 = std::max(0, static_cast<int>(std::floor(std::max(y0, clip.y))));
-    int ix1 = std::min(width_, static_cast<int>(std::ceil(std::min(x1, clip.right()))));
-    int iy1 = std::min(height_, static_cast<int>(std::ceil(std::min(y1, clip.bottom()))));
+    int ix0 = std::max(0, static_cast<int>(std::floor(std::max(x0, cm.scissor.x))));
+    int iy0 = std::max(0, static_cast<int>(std::floor(std::max(y0, cm.scissor.y))));
+    int ix1 = std::min(width_, static_cast<int>(std::ceil(std::min(x1, cm.scissor.right()))));
+    int iy1 = std::min(height_, static_cast<int>(std::ceil(std::min(y1, cm.scissor.bottom()))));
     if (ix1 <= ix0 || iy1 <= iy0) return;
 
     float r_tl = q.corner_radii.tl * scale;
@@ -483,13 +544,7 @@ void SoftwareBackend::draw_quad(const QuadPrimitive& q, Rect clip, Rect rounded_
     float bw = q.border_width * scale;
     if (q.snap_to_pixel && bw > 0.0f) bw = std::max(1.0f, std::round(bw));
 
-    const float max_clip_r = std::max({clip_radii.tl, clip_radii.tr, clip_radii.br, clip_radii.bl});
-    const bool has_rounded_clip = (max_clip_r > 0.25f);
-    const float clip_cx = rounded_clip.x + rounded_clip.w * 0.5f;
-    const float clip_cy = rounded_clip.y + rounded_clip.h * 0.5f;
-    const float clip_hx = rounded_clip.w * 0.5f;
-    const float clip_hy = rounded_clip.h * 0.5f;
-
+    const bool has_rounded_clip = cm.has_any_rounded();
     const bool has_border = (bw > 0.0f && !q.border_color.is_transparent());
     const uint8_t br_u8 = to_u8(q.border_color.r);
     const uint8_t bg_u8 = to_u8(q.border_color.g);
@@ -501,7 +556,6 @@ void SoftwareBackend::draw_quad(const QuadPrimitive& q, Rect clip, Rect rounded_
     const uint8_t sb_u8 = to_u8(q.background.b);
     const uint8_t sa_u8 = to_u8(q.background.a);
 
-    // Ultra-fast path 1: unrounded, borderless, non-rounded-clipped solid or vertical gradient rect (SSE2 span fill!)
     if (max_r <= 0.25f && !has_border && !has_rounded_clip && q.gradient != GradientDirection::Horizontal) {
         if (q.gradient == GradientDirection::None) {
             for (int y = iy0; y < iy1; ++y) {
@@ -521,19 +575,20 @@ void SoftwareBackend::draw_quad(const QuadPrimitive& q, Rect clip, Rect rounded_
         return;
     }
 
-    // 3-region fast path for rounded / bordered quads (shrunk by clip_radii if rounded clip active)
     float margin = std::max(max_r, bw) + 1.5f;
     int safe_x0 = std::clamp(static_cast<int>(std::ceil(x0 + margin)), ix0, ix1);
     int safe_x1 = std::clamp(static_cast<int>(std::floor(x1 - margin)), safe_x0, ix1);
     int safe_y0 = std::clamp(static_cast<int>(std::ceil(y0 + margin)), iy0, iy1);
     int safe_y1 = std::clamp(static_cast<int>(std::floor(y1 - margin)), safe_y0, iy1);
-    if (has_rounded_clip) {
-        float cm = max_clip_r + 1.5f;
-        safe_x0 = std::max(safe_x0, std::clamp(static_cast<int>(std::ceil(rounded_clip.x + cm)), ix0, ix1));
-        safe_x1 = std::min(safe_x1, std::clamp(static_cast<int>(std::floor(rounded_clip.right() - cm)), safe_x0, ix1));
-        safe_y0 = std::max(safe_y0, std::clamp(static_cast<int>(std::ceil(rounded_clip.y + cm)), iy0, iy1));
-        safe_y1 = std::min(safe_y1, std::clamp(static_cast<int>(std::floor(rounded_clip.bottom() - cm)), safe_y0, iy1));
-    }
+    auto shrink_safe_for_rclip = [&](Rect rc, Corners cr) {
+        float mr = std::max({cr.tl, cr.tr, cr.br, cr.bl}) + 1.5f;
+        safe_x0 = std::max(safe_x0, std::clamp(static_cast<int>(std::ceil(rc.x + mr)), ix0, ix1));
+        safe_x1 = std::min(safe_x1, std::clamp(static_cast<int>(std::floor(rc.right() - mr)), safe_x0, ix1));
+        safe_y0 = std::max(safe_y0, std::clamp(static_cast<int>(std::ceil(rc.y + mr)), iy0, iy1));
+        safe_y1 = std::min(safe_y1, std::clamp(static_cast<int>(std::floor(rc.bottom() - mr)), safe_y0, iy1));
+    };
+    if (cm.has_r0) shrink_safe_for_rclip(cm.r0_rect, cm.r0_radii);
+    if (cm.has_r1) shrink_safe_for_rclip(cm.r1_rect, cm.r1_radii);
 
     float cx = x0 + w * 0.5f;
     float cy = y0 + h * 0.5f;
@@ -544,19 +599,13 @@ void SoftwareBackend::draw_quad(const QuadPrimitive& q, Rect clip, Rect rounded_
 
     auto draw_sdf_span = [&](uint32_t* row, int sx0, int sx1, int y, float py,
                              uint8_t row_r, uint8_t row_g, uint8_t row_b, uint8_t row_a) {
-        float cpy = (static_cast<float>(y) + 0.5f) - clip_cy;
+        float fy = static_cast<float>(y) + 0.5f;
         for (int x = sx0; x < sx1; ++x) {
-            uint8_t clip_cov = 255u;
-            if (has_rounded_clip) {
-                float cpx = (static_cast<float>(x) + 0.5f) - clip_cx;
-                float cd = sd_rounded_box4(cpx, cpy, clip_hx, clip_hy,
-                                           clip_radii.tr, clip_radii.br, clip_radii.tl, clip_radii.bl);
-                if (cd >= 0.5f) continue;
-                if (cd > -0.5f) clip_cov = static_cast<uint8_t>((0.5f - cd) * 255.0f + 0.5f);
-            }
+            float fx = static_cast<float>(x) + 0.5f;
+            uint8_t clip_cov = has_rounded_clip ? cm.coverage(fx, fy) : 255u;
+            if (clip_cov == 0u) continue;
 
-            float px = (static_cast<float>(x) + 0.5f) - cx;
-            float d = sd_rounded_box4(px, py, hx, hy, r_tr, r_br, r_tl, r_bl);
+            float d = sd_rounded_box4(fx - cx, py, hx, hy, r_tr, r_br, r_tl, r_bl);
             if (d >= 0.5f) continue;
 
             uint8_t cov = (d <= -0.5f) ? 255u : static_cast<uint8_t>((0.5f - d) * 255.0f + 0.5f);
@@ -566,7 +615,7 @@ void SoftwareBackend::draw_quad(const QuadPrimitive& q, Rect clip, Rect rounded_
             } else {
                 uint8_t fr = row_r, fg = row_g, fb = row_b, fa = row_a;
                 if (q.gradient == GradientDirection::Horizontal) {
-                    float gt = std::clamp((static_cast<float>(x) + 0.5f - x0) * inv_w, 0.0f, 1.0f);
+                    float gt = std::clamp((fx - x0) * inv_w, 0.0f, 1.0f);
                     fr = to_u8(q.background.r + (q.background_end.r - q.background.r) * gt);
                     fg = to_u8(q.background.g + (q.background_end.g - q.background.g) * gt);
                     fb = to_u8(q.background.b + (q.background_end.b - q.background.b) * gt);
@@ -602,7 +651,7 @@ void SoftwareBackend::draw_quad(const QuadPrimitive& q, Rect clip, Rect rounded_
     }
 }
 
-void SoftwareBackend::draw_shadow(const ShadowPrimitive& sp, Rect clip, float scale) {
+void SoftwareBackend::draw_shadow(const ShadowPrimitive& sp, const ClipMaskPx& cm, float scale) {
     float blur_px = std::max(0.0f, sp.shadow.blur * scale);
     float spread_px = sp.shadow.spread * scale;
     float sigma = std::max(0.5f, blur_px * 0.5f);
@@ -614,10 +663,10 @@ void SoftwareBackend::draw_shadow(const ShadowPrimitive& sp, Rect clip, float sc
     float bw = std::max(1.0f, sp.bounds.w * scale + spread_px * 2.0f);
     float bh = std::max(1.0f, sp.bounds.h * scale + spread_px * 2.0f);
 
-    int ix0 = std::max(0, static_cast<int>(std::floor(std::max(bx - pad, clip.x))));
-    int iy0 = std::max(0, static_cast<int>(std::floor(std::max(by - pad, clip.y))));
-    int ix1 = std::min(width_, static_cast<int>(std::ceil(std::min(bx + bw + pad, clip.right()))));
-    int iy1 = std::min(height_, static_cast<int>(std::ceil(std::min(by + bh + pad, clip.bottom()))));
+    int ix0 = std::max(0, static_cast<int>(std::floor(std::max(bx - pad, cm.scissor.x))));
+    int iy0 = std::max(0, static_cast<int>(std::floor(std::max(by - pad, cm.scissor.y))));
+    int ix1 = std::min(width_, static_cast<int>(std::ceil(std::min(bx + bw + pad, cm.scissor.right()))));
+    int iy1 = std::min(height_, static_cast<int>(std::ceil(std::min(by + bh + pad, cm.scissor.bottom()))));
     if (ix1 <= ix0 || iy1 <= iy0) return;
 
     float r_tr = std::max(0.0f, sp.corner_radii.tr * scale + spread_px);
@@ -637,22 +686,26 @@ void SoftwareBackend::draw_shadow(const ShadowPrimitive& sp, Rect clip, float sc
     const uint8_t sa = to_u8(sp.shadow.color.a);
     if (sa == 0) return;
 
-    // Safe inner core where shadow falloff is saturated at t = 1.0 (zero SDF/LUT work!)
+    const bool has_rclip = cm.has_any_rounded();
     float core_inset = max_r + sigma * 3.5f;
     int core_x0 = std::clamp(static_cast<int>(std::ceil(bx + core_inset)), ix0, ix1);
     int core_x1 = std::clamp(static_cast<int>(std::floor(bx + bw - core_inset)), core_x0, ix1);
     int core_y0 = std::clamp(static_cast<int>(std::ceil(by + core_inset)), iy0, iy1);
     int core_y1 = std::clamp(static_cast<int>(std::floor(by + bh - core_inset)), core_y0, iy1);
+    if (has_rclip) { core_x1 = core_x0; }
 
     const ShadowLut& lut = shadow_lut();
 
-    auto shadow_span = [&](uint32_t* row, int sx0, int sx1, float py) {
+    auto shadow_span = [&](uint32_t* row, int sx0, int sx1, int y, float py) {
+        float fy = static_cast<float>(y) + 0.5f;
         for (int x = sx0; x < sx1; ++x) {
-            float px = (static_cast<float>(x) + 0.5f) - cx;
-            float d = sd_rounded_box4(px, py, hx, hy, r_tr, r_br, r_tl, r_bl);
+            float fx = static_cast<float>(x) + 0.5f;
+            uint8_t clip_cov = has_rclip ? cm.coverage(fx, fy) : 255u;
+            if (clip_cov == 0u) continue;
+            float d = sd_rounded_box4(fx - cx, py, hx, hy, r_tr, r_br, r_tl, r_bl);
             uint8_t t = lut.lookup(d * inv_sigma);
             if (t == 0) continue;
-            blend_u8(row[x], sr, sg, sb, mul_u8(sa, t));
+            blend_u8(row[x], sr, sg, sb, mul_u8(mul_u8(sa, t), clip_cov));
         }
     };
 
@@ -660,16 +713,17 @@ void SoftwareBackend::draw_shadow(const ShadowPrimitive& sp, Rect clip, float sc
         uint32_t* row = pixels_ + static_cast<size_t>(y) * width_;
         float py = (static_cast<float>(y) + 0.5f) - cy;
         if (y >= core_y0 && y < core_y1 && core_x1 > core_x0) {
-            shadow_span(row, ix0, core_x0, py);
+            shadow_span(row, ix0, core_x0, y, py);
             fill_span_u8(row, core_x0, core_x1, sr, sg, sb, sa);
-            shadow_span(row, core_x1, ix1, py);
+            shadow_span(row, core_x1, ix1, y, py);
         } else {
-            shadow_span(row, ix0, ix1, py);
+            shadow_span(row, ix0, ix1, y, py);
         }
     }
 }
 
-void SoftwareBackend::draw_texture(const TextureQuadPrimitive& tq, Rect clip, Rect rounded_clip, Corners clip_radii, float scale) {
+void SoftwareBackend::draw_texture(const TextureQuadPrimitive& tq, const ClipMaskPx& cm, float scale) {
+    if (!owns_texture(tq.texture)) return;
     auto it = textures_.find(tq.texture.id);
     if (it == textures_.end()) return;
     const SoftTexture& st = it->second;
@@ -681,19 +735,14 @@ void SoftwareBackend::draw_texture(const TextureQuadPrimitive& tq, Rect clip, Re
     float h  = tq.bounds.h * scale;
     if (w <= 0.0f || h <= 0.0f) return;
 
-    int ix0 = std::max(0, static_cast<int>(std::floor(std::max(x0, clip.x))));
-    int iy0 = std::max(0, static_cast<int>(std::floor(std::max(y0, clip.y))));
-    int ix1 = std::min(width_, static_cast<int>(std::ceil(std::min(x0 + w, clip.right()))));
-    int iy1 = std::min(height_, static_cast<int>(std::ceil(std::min(y0 + h, clip.bottom()))));
+    int ix0 = std::max(0, static_cast<int>(std::floor(std::max(x0, cm.scissor.x))));
+    int iy0 = std::max(0, static_cast<int>(std::floor(std::max(y0, cm.scissor.y))));
+    int ix1 = std::min(width_, static_cast<int>(std::ceil(std::min(x0 + w, cm.scissor.right()))));
+    int iy1 = std::min(height_, static_cast<int>(std::ceil(std::min(y0 + h, cm.scissor.bottom()))));
     if (ix1 <= ix0 || iy1 <= iy0) return;
 
-    const float max_clip_r = std::max({clip_radii.tl, clip_radii.tr, clip_radii.br, clip_radii.bl});
-    const bool has_rounded_clip = (max_clip_r > 0.25f);
-    const float clip_cx = rounded_clip.x + rounded_clip.w * 0.5f;
-    const float clip_cy = rounded_clip.y + rounded_clip.h * 0.5f;
-    const float clip_hx = rounded_clip.w * 0.5f;
-    const float clip_hy = rounded_clip.h * 0.5f;
-
+    const bool has_rounded_clip = cm.has_any_rounded();
+    const bool premul = (tq.alpha_mode == AlphaMode::Premultiplied);
     const uint8_t tr = to_u8(tq.tint.r);
     const uint8_t tg = to_u8(tq.tint.g);
     const uint8_t tb = to_u8(tq.tint.b);
@@ -714,9 +763,9 @@ void SoftwareBackend::draw_texture(const TextureQuadPrimitive& tq, Rect clip, Re
         const uint8_t* src_row = st.rgba8.data() + static_cast<size_t>(sy) * st.width * 4;
         uint32_t* dst_row = pixels_ + static_cast<size_t>(y) * width_;
         int64_t u_fp = u_start_fp;
-        float cpy = (static_cast<float>(y) + 0.5f) - clip_cy;
+        float fy = static_cast<float>(y) + 0.5f;
 
-        if (white_tint && !has_rounded_clip) {
+        if (white_tint && !has_rounded_clip && !premul) {
             for (int x = ix0; x < ix1; ++x) {
                 int sx = std::clamp(static_cast<int>(u_fp >> 16), 0, max_sx);
                 u_fp += du_fp;
@@ -733,23 +782,27 @@ void SoftwareBackend::draw_texture(const TextureQuadPrimitive& tq, Rect clip, Re
                 int sx = std::clamp(static_cast<int>(u_fp >> 16), 0, max_sx);
                 u_fp += du_fp;
                 const uint8_t* p = src_row + sx * 4;
-                if (p[3] == 0) continue;
-                uint8_t clip_cov = 255u;
-                if (has_rounded_clip) {
-                    float cpx = (static_cast<float>(x) + 0.5f) - clip_cx;
-                    float cd = sd_rounded_box4(cpx, cpy, clip_hx, clip_hy,
-                                               clip_radii.tr, clip_radii.br, clip_radii.tl, clip_radii.bl);
-                    if (cd >= 0.5f) continue;
-                    if (cd > -0.5f) clip_cov = static_cast<uint8_t>((0.5f - cd) * 255.0f + 0.5f);
+                if (p[3] == 0 && !premul) continue;
+                uint8_t clip_cov = has_rounded_clip ? cm.coverage(static_cast<float>(x) + 0.5f, fy) : 255u;
+                if (clip_cov == 0u) continue;
+                if (premul) {
+                    uint8_t eff_cov = mul_u8(ta, clip_cov);
+                    blend_premul_u8(dst_row[x],
+                                    mul_u8(mul_u8(p[0], tr), eff_cov),
+                                    mul_u8(mul_u8(p[1], tg), eff_cov),
+                                    mul_u8(mul_u8(p[2], tb), eff_cov),
+                                    mul_u8(p[3], eff_cov));
+                } else {
+                    uint8_t a = mul_u8(mul_u8(p[3], ta), clip_cov);
+                    blend_u8(dst_row[x], mul_u8(p[0], tr), mul_u8(p[1], tg), mul_u8(p[2], tb), a);
                 }
-                uint8_t a = mul_u8(mul_u8(p[3], ta), clip_cov);
-                blend_u8(dst_row[x], mul_u8(p[0], tr), mul_u8(p[1], tg), mul_u8(p[2], tb), a);
             }
         }
     }
 }
 
-void SoftwareBackend::draw_msdf_icon(const MsdfIconPrimitive& icon, Rect clip, float scale) {
+void SoftwareBackend::draw_msdf_icon(const MsdfIconPrimitive& icon, const ClipMaskPx& cm, float scale) {
+    if (!owns_texture(icon.texture)) return;
     auto it = textures_.find(icon.texture.id);
     if (it == textures_.end()) return;
     const SoftTexture& st = it->second;
@@ -761,10 +814,10 @@ void SoftwareBackend::draw_msdf_icon(const MsdfIconPrimitive& icon, Rect clip, f
     float h  = icon.bounds.h * scale;
     if (w <= 0.0f || h <= 0.0f) return;
 
-    int ix0 = std::max(0, static_cast<int>(std::floor(std::max(x0, clip.x))));
-    int iy0 = std::max(0, static_cast<int>(std::floor(std::max(y0, clip.y))));
-    int ix1 = std::min(width_, static_cast<int>(std::ceil(std::min(x0 + w, clip.right()))));
-    int iy1 = std::min(height_, static_cast<int>(std::ceil(std::min(y0 + h, clip.bottom()))));
+    int ix0 = std::max(0, static_cast<int>(std::floor(std::max(x0, cm.scissor.x))));
+    int iy0 = std::max(0, static_cast<int>(std::floor(std::max(y0, cm.scissor.y))));
+    int ix1 = std::min(width_, static_cast<int>(std::ceil(std::min(x0 + w, cm.scissor.right()))));
+    int iy1 = std::min(height_, static_cast<int>(std::ceil(std::min(y0 + h, cm.scissor.bottom()))));
     if (ix1 <= ix0 || iy1 <= iy0) return;
 
     float src_w = std::max(1.0f, icon.uv_rect.w * static_cast<float>(st.width));
@@ -775,6 +828,7 @@ void SoftwareBackend::draw_msdf_icon(const MsdfIconPrimitive& icon, Rect clip, f
     const uint8_t tg = to_u8(icon.tint.g);
     const uint8_t tb = to_u8(icon.tint.b);
     const uint8_t ta = to_u8(icon.tint.a);
+    const bool has_rclip = cm.has_any_rounded();
 
     auto sample_bilinear = [&](float u, float v, float& r, float& g, float& b) {
         float fx = std::clamp(u * static_cast<float>(st.width) - 0.5f, 0.0f, static_cast<float>(st.width - 1));
@@ -803,33 +857,37 @@ void SoftwareBackend::draw_msdf_icon(const MsdfIconPrimitive& icon, Rect clip, f
 
     for (int y = iy0; y < iy1; ++y) {
         uint32_t* dst_row = pixels_ + static_cast<size_t>(y) * width_;
-        float lv = (static_cast<float>(y) + 0.5f - y0) / h;
+        float fy = static_cast<float>(y) + 0.5f;
+        float lv = (fy - y0) / h;
         float v = icon.uv_rect.y + lv * icon.uv_rect.h;
         for (int x = ix0; x < ix1; ++x) {
-            float lu = (static_cast<float>(x) + 0.5f - x0) / w;
+            float fx = static_cast<float>(x) + 0.5f;
+            uint8_t clip_cov = has_rclip ? cm.coverage(fx, fy) : 255u;
+            if (clip_cov == 0u) continue;
+            float lu = (fx - x0) / w;
             float u = icon.uv_rect.x + lu * icon.uv_rect.w;
             float r, g, b;
             sample_bilinear(u, v, r, g, b);
             float sd = std::max(std::min(r, g), std::min(std::max(r, g), b));
             float alpha = std::clamp(screen_px_range * (sd - 0.5f) + 0.5f, 0.0f, 1.0f);
             if (alpha > 0.001f) {
-                blend_u8(dst_row[x], tr, tg, tb, mul_u8(ta, to_u8(alpha)));
+                blend_u8(dst_row[x], tr, tg, tb, mul_u8(mul_u8(ta, to_u8(alpha)), clip_cov));
             }
         }
     }
 }
 
-void SoftwareBackend::draw_cpu_fb(const CpuFramebufferPrimitive& fb, Rect clip, float scale) {
+void SoftwareBackend::draw_cpu_fb(const CpuFramebufferPrimitive& fb, const ClipMaskPx& cm, float scale) {
     float x0 = fb.bounds.x * scale;
     float y0 = fb.bounds.y * scale;
     float w  = fb.bounds.w * scale;
     float h  = fb.bounds.h * scale;
     if (w <= 0.0f || h <= 0.0f) return;
 
-    int ix0 = std::max(0, static_cast<int>(std::floor(std::max(x0, clip.x))));
-    int iy0 = std::max(0, static_cast<int>(std::floor(std::max(y0, clip.y))));
-    int ix1 = std::min(width_, static_cast<int>(std::ceil(std::min(x0 + w, clip.right()))));
-    int iy1 = std::min(height_, static_cast<int>(std::ceil(std::min(y0 + h, clip.bottom()))));
+    int ix0 = std::max(0, static_cast<int>(std::floor(std::max(x0, cm.scissor.x))));
+    int iy0 = std::max(0, static_cast<int>(std::floor(std::max(y0, cm.scissor.y))));
+    int ix1 = std::min(width_, static_cast<int>(std::ceil(std::min(x0 + w, cm.scissor.right()))));
+    int iy1 = std::min(height_, static_cast<int>(std::ceil(std::min(y0 + h, cm.scissor.bottom()))));
     if (ix1 <= ix0 || iy1 <= iy0) return;
 
     const double u_scale = static_cast<double>(fb.view.width) / static_cast<double>(w);
@@ -838,8 +896,11 @@ void SoftwareBackend::draw_cpu_fb(const CpuFramebufferPrimitive& fb, Rect clip, 
     const int64_t u_start_fp = static_cast<int64_t>((static_cast<double>(ix0) + 0.5 - x0) * u_scale * 65536.0);
     const int max_sx = fb.view.width - 1;
     const int max_sy = fb.view.height - 1;
+    const bool premul = (fb.view.alpha_mode == AlphaMode::Premultiplied);
+    const bool has_rclip = cm.has_any_rounded();
 
     for (int y = iy0; y < iy1; ++y) {
+        float fy = static_cast<float>(y) + 0.5f;
         int sy = std::clamp(static_cast<int>((static_cast<double>(y) + 0.5 - y0) * v_scale), 0, max_sy);
         const uint8_t* src_row = fb.view.rgba8_pixels + static_cast<size_t>(sy) * fb.view.stride_bytes;
         uint32_t* dst_row = pixels_ + static_cast<size_t>(y) * width_;
@@ -847,30 +908,37 @@ void SoftwareBackend::draw_cpu_fb(const CpuFramebufferPrimitive& fb, Rect clip, 
         for (int x = ix0; x < ix1; ++x) {
             int sx = std::clamp(static_cast<int>(u_fp >> 16), 0, max_sx);
             u_fp += du_fp;
+            uint8_t clip_cov = has_rclip ? cm.coverage(static_cast<float>(x) + 0.5f, fy) : 255u;
+            if (clip_cov == 0u) continue;
             const uint8_t* p = src_row + sx * 4;
-            if (p[3] == 255) {
-                dst_row[x] = pack_bgra(p[0], p[1], p[2], 255);
-            } else if (p[3] > 0) {
-                blend_u8(dst_row[x], p[0], p[1], p[2], p[3]);
+            if (premul) {
+                blend_premul_u8(dst_row[x],
+                                mul_u8(p[0], clip_cov),
+                                mul_u8(p[1], clip_cov),
+                                mul_u8(p[2], clip_cov),
+                                mul_u8(p[3], clip_cov));
+            } else {
+                blend_u8(dst_row[x], p[0], p[1], p[2], mul_u8(p[3], clip_cov));
             }
         }
     }
 }
 
-void SoftwareBackend::draw_line(const LinePrimitive& ln, Rect clip, float scale) {
+void SoftwareBackend::draw_line(const LinePrimitive& ln, const ClipMaskPx& cm, float scale) {
     float x0 = ln.p0.x * scale, y0 = ln.p0.y * scale;
     float x1 = ln.p1.x * scale, y1 = ln.p1.y * scale;
     float half_t = std::max(0.5f, ln.thickness * scale * 0.5f);
 
-    int min_x = std::max(0, static_cast<int>(std::floor(std::max(std::min(x0, x1) - half_t - 1.0f, clip.x))));
-    int min_y = std::max(0, static_cast<int>(std::floor(std::max(std::min(y0, y1) - half_t - 1.0f, clip.y))));
-    int max_x = std::min(width_, static_cast<int>(std::ceil(std::min(std::max(x0, x1) + half_t + 1.0f, clip.right()))));
-    int max_y = std::min(height_, static_cast<int>(std::ceil(std::min(std::max(y0, y1) + half_t + 1.0f, clip.bottom()))));
+    int min_x = std::max(0, static_cast<int>(std::floor(std::max(std::min(x0, x1) - half_t - 1.0f, cm.scissor.x))));
+    int min_y = std::max(0, static_cast<int>(std::floor(std::max(std::min(y0, y1) - half_t - 1.0f, cm.scissor.y))));
+    int max_x = std::min(width_, static_cast<int>(std::ceil(std::min(std::max(x0, x1) + half_t + 1.0f, cm.scissor.right()))));
+    int max_y = std::min(height_, static_cast<int>(std::ceil(std::min(std::max(y0, y1) + half_t + 1.0f, cm.scissor.bottom()))));
 
     const uint8_t lr = to_u8(ln.color.r);
     const uint8_t lg = to_u8(ln.color.g);
     const uint8_t lb = to_u8(ln.color.b);
     const uint8_t la = to_u8(ln.color.a);
+    const bool has_rclip = cm.has_any_rounded();
 
     float dx = x1 - x0, dy = y1 - y0;
     float len2 = dx * dx + dy * dy;
@@ -879,13 +947,15 @@ void SoftwareBackend::draw_line(const LinePrimitive& ln, Rect clip, float scale)
         float py = static_cast<float>(y) + 0.5f;
         for (int x = min_x; x < max_x; ++x) {
             float px = static_cast<float>(x) + 0.5f;
+            uint8_t clip_cov = has_rclip ? cm.coverage(px, py) : 255u;
+            if (clip_cov == 0u) continue;
             float t = len2 > 1e-5f ? std::clamp(((px - x0) * dx + (py - y0) * dy) / len2, 0.0f, 1.0f) : 0.0f;
             float cx = x0 + dx * t - px;
             float cy = y0 + dy * t - py;
             float dist = std::sqrt(cx * cx + cy * cy);
             float cov = std::clamp(half_t + 0.5f - dist, 0.0f, 1.0f);
             if (cov > 0.001f) {
-                blend_u8(dst_row[x], lr, lg, lb, mul_u8(la, to_u8(cov)));
+                blend_u8(dst_row[x], lr, lg, lb, mul_u8(mul_u8(la, to_u8(cov)), clip_cov));
             }
         }
     }
@@ -912,7 +982,6 @@ Status SoftwareBackend::present(bool /*vsync*/) {
     HDC hdc = GetDC(hwnd);
     if (!hdc) return Status::error(StatusCode::PlatformError, "GetDC failed during software present");
     if (mem_dc_) {
-        // Partial GDI BitBlt of ONLY the dirty rectangle from persistent DIBSection!
         BitBlt(hdc, dx0, dy0, dw, dh, static_cast<HDC>(mem_dc_), dx0, dy0, SRCCOPY);
     } else {
         BITMAPINFO bmi{};
@@ -943,7 +1012,7 @@ Status SoftwareBackend::present(bool /*vsync*/) {
                       static_cast<unsigned int>(dw), static_cast<unsigned int>(dh));
             XFreeGC(dpy, gc);
         }
-        img->data = nullptr; // do not let XDestroyImage free our pixel buffer
+        img->data = nullptr;
         XDestroyImage(img);
         XFlush(dpy);
     }
@@ -962,20 +1031,23 @@ TextureHandle SoftwareBackend::create_rgba8_texture(int width, int height, const
         std::memcpy(st.rgba8.data(), initial_rgba8, st.rgba8.size());
     }
     textures_[id] = std::move(st);
-    return TextureHandle{id, reinterpret_cast<void*>(static_cast<uintptr_t>(id)), width, height};
+    return TextureHandle{id, reinterpret_cast<void*>(static_cast<uintptr_t>(id)), width, height, device_epoch()};
 }
 
 bool SoftwareBackend::update_rgba8_texture(TextureHandle tex, int x, int y, int w, int h,
                                            const uint8_t* rgba8, int stride_bytes) {
+    if (!owns_texture(tex) || !rgba8 || w <= 0 || h <= 0) return false;
     auto it = textures_.find(tex.id);
-    if (it == textures_.end() || !rgba8 || w <= 0 || h <= 0) return false;
+    if (it == textures_.end()) return false;
     SoftTexture& st = it->second;
+    int eff_stride = stride_bytes > 0 ? stride_bytes : (w * 4);
     int x0 = std::max(0, x);
     int y0 = std::max(0, y);
     int x1 = std::min(st.width, x + w);
     int y1 = std::min(st.height, y + h);
+    if (x1 <= x0 || y1 <= y0) return false;
     for (int row = y0; row < y1; ++row) {
-        const uint8_t* src = rgba8 + static_cast<size_t>(row - y) * stride_bytes + (x0 - x) * 4;
+        const uint8_t* src = rgba8 + static_cast<size_t>(row - y) * eff_stride + static_cast<size_t>(x0 - x) * 4;
         uint8_t* dst = st.rgba8.data() + (static_cast<size_t>(row) * st.width + x0) * 4;
         std::memcpy(dst, src, static_cast<size_t>(x1 - x0) * 4);
     }
@@ -984,8 +1056,10 @@ bool SoftwareBackend::update_rgba8_texture(TextureHandle tex, int x, int y, int 
 }
 
 void SoftwareBackend::destroy_texture(TextureHandle& tex) {
-    textures_.erase(tex.id);
-    full_dirty_ = true;
+    if (owns_texture(tex)) {
+        textures_.erase(tex.id);
+        full_dirty_ = true;
+    }
     tex = {};
 }
 

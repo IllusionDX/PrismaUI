@@ -14,9 +14,9 @@ namespace {
 pui::Modifiers cocoa_mods(NSEventModifierFlags flags) {
     pui::Modifiers m{};
     m.shift = (flags & NSEventModifierFlagShift) != 0;
-    // Map Command (or Control) to ctrl for cross-platform `secondary-*` shortcuts
-    m.ctrl  = ((flags & NSEventModifierFlagCommand) != 0) || ((flags & NSEventModifierFlagControl) != 0);
+    m.ctrl  = (flags & NSEventModifierFlagControl) != 0;
     m.alt   = (flags & NSEventModifierFlagOption) != 0;
+    m.super = (flags & NSEventModifierFlagCommand) != 0;
     return m;
 }
 
@@ -212,9 +212,11 @@ uint32_t cocoa_pressed_buttons_mask() {
 
 - (void)scrollWheel:(NSEvent*)ev {
     if (!self.owner) return;
+    float dx = ev.hasPreciseScrollingDeltas ? static_cast<float>(ev.scrollingDeltaX * 0.1)
+                                            : static_cast<float>(ev.scrollingDeltaX);
     float dy = ev.hasPreciseScrollingDeltas ? static_cast<float>(ev.scrollingDeltaY * 0.1)
                                             : static_cast<float>(ev.scrollingDeltaY);
-    self.owner->dispatch_wheel([self localPos:ev], dy, cocoa_mods(ev.modifierFlags));
+    self.owner->dispatch_wheel([self localPos:ev], dx, dy, cocoa_mods(ev.modifierFlags));
 }
 
 - (void)keyDown:(NSEvent*)ev {
@@ -420,9 +422,7 @@ void CocoaWindow::set_cursor(CursorKind kind) {
     }
 }
 
-void CocoaWindow::set_capture(bool) {
-    // Cocoa delivers mouseDragged/mouseUp to the initial mouseDown view automatically
-}
+void CocoaWindow::set_capture(bool) {}
 
 void CocoaWindow::invalidate() {
     @autoreleasepool {
@@ -593,7 +593,10 @@ void CocoaWindow::dispatch_mouse_down(Vec2 pos, MouseButton btn, Modifiers mods)
     last_mouse_ = pos;
     has_last_mouse_ = true;
     if (cbs_.on_mouse_down) {
-        MouseDownEvent ev{pos, btn, mods, false};
+        MouseDownEvent ev{};
+        ev.position = pos;
+        ev.button = btn;
+        ev.mods = mods;
         cbs_.on_mouse_down(ev);
     }
 }
@@ -616,14 +619,21 @@ void CocoaWindow::dispatch_mouse_move(Vec2 pos, uint32_t buttons, Modifiers mods
 
 void CocoaWindow::dispatch_mouse_up(Vec2 pos, MouseButton btn, Modifiers mods) {
     if (cbs_.on_mouse_up) {
-        MouseUpEvent ev{pos, btn, mods, false};
+        MouseUpEvent ev{};
+        ev.position = pos;
+        ev.button = btn;
+        ev.mods = mods;
         cbs_.on_mouse_up(ev);
     }
 }
 
-void CocoaWindow::dispatch_wheel(Vec2 pos, float delta_y, Modifiers mods) {
+void CocoaWindow::dispatch_wheel(Vec2 pos, float delta_x, float delta_y, Modifiers mods) {
     if (cbs_.on_mouse_wheel) {
-        MouseWheelEvent ev{pos, delta_y, mods, false};
+        MouseWheelEvent ev{};
+        ev.position = pos;
+        ev.delta_x = delta_x;
+        ev.delta_y = delta_y;
+        ev.mods = mods;
         cbs_.on_mouse_wheel(ev);
     }
 }
@@ -639,15 +649,14 @@ void CocoaWindow::dispatch_key(uint32_t key_code, bool pressed, Modifiers mods, 
         KeyEvent ev{key_code, pressed, mods, false};
         cbs_.on_key(ev);
     }
-    if (pressed && !mods.ctrl && !mods.alt && !text.empty() && cbs_.on_text_input) {
-        // Decode first UTF-8 scalar
+    if (pressed && !mods.ctrl && !mods.alt && !mods.super && !text.empty() && cbs_.on_text_input) {
         const auto* b = reinterpret_cast<const uint8_t*>(text.data());
         uint32_t cp = b[0];
-        if ((cp & 0xE0u) == 0xC0u && text.size() >= 2) {
+        if ((cp & 0xE0u) == 0xC0u && text.size() >= 2 && (b[1] & 0xC0u) == 0x80u) {
             cp = ((b[0] & 0x1Fu) << 6) | (b[1] & 0x3Fu);
-        } else if ((cp & 0xF0u) == 0xE0u && text.size() >= 3) {
+        } else if ((cp & 0xF0u) == 0xE0u && text.size() >= 3 && (b[1] & 0xC0u) == 0x80u && (b[2] & 0xC0u) == 0x80u) {
             cp = ((b[0] & 0x0Fu) << 12) | ((b[1] & 0x3Fu) << 6) | (b[2] & 0x3Fu);
-        } else if ((cp & 0xF8u) == 0xF0u && text.size() >= 4) {
+        } else if ((cp & 0xF8u) == 0xF0u && text.size() >= 4 && (b[1] & 0xC0u) == 0x80u && (b[2] & 0xC0u) == 0x80u && (b[3] & 0xC0u) == 0x80u) {
             cp = ((b[0] & 0x07u) << 18) | ((b[1] & 0x3Fu) << 12) | ((b[2] & 0x3Fu) << 6) | (b[3] & 0x3Fu);
         }
         if (cp >= 0x20u && cp != 0x7Fu) {

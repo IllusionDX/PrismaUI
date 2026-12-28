@@ -41,6 +41,7 @@ struct PaintContext {
     TransitionStore* transitions = nullptr;
     GlyphCache* glyphs = nullptr;
     Vec2 offset{};
+    const HitboxRegistry* hitboxes = nullptr;
 };
 
 /// Base interface for any UI element in PrismaUI (Div, Canvas, or user-defined components).
@@ -48,13 +49,8 @@ class Element {
 public:
     virtual ~Element() = default;
 
-    /// Phase 1: Register Flexbox node(s) into `cx.tree` and return this element's root node id.
     virtual LayoutNodeId request_layout(LayoutNodeId parent, LayoutContext& cx) = 0;
-
-    /// Phase 2: Register hitboxes, cursors, and input handlers using the computed `bounds`.
     virtual void prepaint(Rect bounds, Window& window, PrepaintContext& cx) = 0;
-
-    /// Phase 3: Emit atomic render primitives into `scene` using the shared `cx.gpu` context.
     virtual void paint(Rect bounds, Scene& scene, PaintContext& cx) = 0;
 };
 

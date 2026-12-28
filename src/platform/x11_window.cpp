@@ -1,7 +1,6 @@
 #if defined(__linux__) && defined(PRISMAUI_HAS_X11)
 
-#include "x11_window.h"
-
+#include <X11/Xlib.h>
 #include <X11/Xatom.h>
 #include <X11/Xresource.h>
 #include <X11/Xutil.h>
@@ -10,15 +9,26 @@
 #ifdef PRISMAUI_HAS_XI2
 #include <X11/extensions/XInput2.h>
 #endif
+
+#include "x11_window.h"
+#include "posix_exec.h"
 #include <fcntl.h>
 #include <poll.h>
 #include <unistd.h>
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#ifdef Status
+#undef Status
+#endif
+#ifdef None
+#undef None
+#endif
+constexpr unsigned long kX11None = 0L;
 #include "prismaui/input/actions.h"
 
 namespace pui {
@@ -30,13 +40,15 @@ Modifiers x11_mods(unsigned int state) {
     m.shift = (state & ShiftMask) != 0;
     m.ctrl  = (state & ControlMask) != 0;
     m.alt   = (state & Mod1Mask) != 0;
+    m.super = (state & Mod4Mask) != 0;
     return m;
 }
 
 uint32_t keysym_to_key_code(KeySym ks) {
     switch (ks) {
         case XK_Escape:    return key::Escape;
-        case XK_Return:    return key::Enter;
+        case XK_Return:
+        case XK_KP_Enter:  return key::Enter;
         case XK_Tab:
         case XK_ISO_Left_Tab: return key::Tab;
         case XK_space:     return key::Space;
@@ -57,24 +69,97 @@ uint32_t keysym_to_key_code(KeySym ks) {
     return 0;
 }
 
-std::optional<std::string> run_zenity_dialog(bool save, const FileDialogOptions& opts) {
-    std::string cmd = save ? "zenity --file-selection --save --confirm-overwrite"
-                           : "zenity --file-selection";
-    if (!opts.title.empty()) {
-        cmd += " --title=\"" + opts.title + "\"";
+int hex_nibble(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+    return -1;
+}
+
+std::string decode_file_uri(std::string_view uri) {
+    while (!uri.empty() && (uri.back() == '\r' || uri.back() == '\n' || uri.back() == ' ')) {
+        uri.remove_suffix(1);
     }
-    if (!opts.default_name.empty()) {
-        cmd += " --filename=\"" + opts.default_name + "\"";
+    if (uri.empty() || uri[0] == '#') return {};
+    if (uri.rfind("file://", 0) == 0) {
+        uri.remove_prefix(7);
+        if (uri.rfind("localhost/", 0) == 0) {
+            uri.remove_prefix(9);
+        }
     }
-    FILE* p = popen(cmd.c_str(), "r");
-    if (!p) return std::nullopt;
-    char buf[4096]{};
     std::string out;
-    while (std::fgets(buf, sizeof(buf), p)) out += buf;
-    int rc = pclose(p);
-    if (rc != 0) return std::nullopt;
-    while (!out.empty() && (out.back() == '\n' || out.back() == '\r')) out.pop_back();
-    return out.empty() ? std::nullopt : std::optional<std::string>(std::move(out));
+    out.reserve(uri.size());
+    for (size_t i = 0; i < uri.size(); ++i) {
+        if (uri[i] == '%' && i + 2 < uri.size()) {
+            int hi = hex_nibble(uri[i + 1]);
+            int lo = hex_nibble(uri[i + 2]);
+            if (hi >= 0 && lo >= 0) {
+                out.push_back(static_cast<char>((hi << 4) | lo));
+                i += 2;
+                continue;
+            }
+        }
+        out.push_back(uri[i]);
+    }
+    return out;
+}
+
+std::vector<std::string> parse_uri_list(std::string_view data) {
+    std::vector<std::string> paths;
+    size_t pos = 0;
+    while (pos < data.size()) {
+        size_t nl = data.find('\n', pos);
+        std::string_view line = (nl == std::string_view::npos)
+                                    ? data.substr(pos)
+                                    : data.substr(pos, nl - pos);
+        std::string decoded = decode_file_uri(line);
+        if (!decoded.empty()) paths.push_back(std::move(decoded));
+        if (nl == std::string_view::npos) break;
+        pos = nl + 1;
+    }
+    return paths;
+}
+
+void emit_utf8_text_events(const char* s, int len, const std::function<void(TextInputEvent&)>& cb) {
+    if (!s || len <= 0 || !cb) return;
+    int i = 0;
+    while (i < len) {
+        uint8_t b0 = static_cast<uint8_t>(s[i]);
+        uint32_t cp = 0;
+        int step = 1;
+        if (b0 < 0x80u) {
+            cp = b0;
+        } else if ((b0 & 0xE0u) == 0xC0u && i + 1 < len) {
+            uint8_t b1 = static_cast<uint8_t>(s[i + 1]);
+            if ((b1 & 0xC0u) == 0x80u) {
+                cp = ((static_cast<uint32_t>(b0 & 0x1Fu)) << 6) | (b1 & 0x3Fu);
+                step = 2;
+            }
+        } else if ((b0 & 0xF0u) == 0xE0u && i + 2 < len) {
+            uint8_t b1 = static_cast<uint8_t>(s[i + 1]);
+            uint8_t b2 = static_cast<uint8_t>(s[i + 2]);
+            if ((b1 & 0xC0u) == 0x80u && (b2 & 0xC0u) == 0x80u) {
+                cp = ((static_cast<uint32_t>(b0 & 0x0Fu)) << 12) |
+                     ((static_cast<uint32_t>(b1 & 0x3Fu)) << 6) | (b2 & 0x3Fu);
+                step = 3;
+            }
+        } else if ((b0 & 0xF8u) == 0xF0u && i + 3 < len) {
+            uint8_t b1 = static_cast<uint8_t>(s[i + 1]);
+            uint8_t b2 = static_cast<uint8_t>(s[i + 2]);
+            uint8_t b3 = static_cast<uint8_t>(s[i + 3]);
+            if ((b1 & 0xC0u) == 0x80u && (b2 & 0xC0u) == 0x80u && (b3 & 0xC0u) == 0x80u) {
+                cp = ((static_cast<uint32_t>(b0 & 0x07u)) << 18) |
+                     ((static_cast<uint32_t>(b1 & 0x3Fu)) << 12) |
+                     ((static_cast<uint32_t>(b2 & 0x3Fu)) << 6) | (b3 & 0x3Fu);
+                step = 4;
+            }
+        }
+        i += step;
+        if (cp >= 0x20u && cp != 0x7Fu) {
+            TextInputEvent te{cp, false};
+            cb(te);
+        }
+    }
 }
 
 } // namespace
@@ -82,6 +167,7 @@ std::optional<std::string> run_zenity_dialog(bool save, const FileDialogOptions&
 X11Window::~X11Window() {
     if (display_) {
         if (active_xcursor_) XFreeCursor(display_, active_xcursor_);
+        if (hidden_xcursor_) XFreeCursor(display_, hidden_xcursor_);
         if (window_) XDestroyWindow(display_, window_);
         XCloseDisplay(display_);
         display_ = nullptr;
@@ -135,8 +221,9 @@ bool X11Window::init_common(int dip_w, int dip_h, ::Window parent, bool embedded
 
     XSetWindowAttributes swa{};
     swa.event_mask = ExposureMask | StructureNotifyMask | KeyPressMask | KeyReleaseMask |
-                     ButtonPressMask | ButtonReleaseMask | PointerMotionMask | FocusChangeMask;
-    swa.background_pixmap = None; // Zero background erase flicker
+                     ButtonPressMask | ButtonReleaseMask | PointerMotionMask | FocusChangeMask |
+                     PropertyChangeMask;
+    swa.background_pixmap = kX11None;
 
     window_ = XCreateWindow(
         display_, root, 0, 0,
@@ -145,11 +232,33 @@ bool X11Window::init_common(int dip_w, int dip_h, ::Window parent, bool embedded
         CWEventMask | CWBackPixmap, &swa);
     if (!window_) return false;
 
-    wm_delete_      = XInternAtom(display_, "WM_DELETE_WINDOW", False);
-    atom_clipboard_ = XInternAtom(display_, "CLIPBOARD", False);
-    atom_utf8_      = XInternAtom(display_, "UTF8_STRING", False);
-    atom_targets_   = XInternAtom(display_, "TARGETS", False);
-    atom_xdnd_aware_= XInternAtom(display_, "XdndAware", False);
+    wm_delete_             = XInternAtom(display_, "WM_DELETE_WINDOW", False);
+    atom_clipboard_        = XInternAtom(display_, "CLIPBOARD", False);
+    atom_utf8_             = XInternAtom(display_, "UTF8_STRING", False);
+    atom_targets_          = XInternAtom(display_, "TARGETS", False);
+    atom_clip_prop_        = XInternAtom(display_, "PRISMAUI_CLIP_DATA", False);
+    atom_incr_             = XInternAtom(display_, "INCR", False);
+    atom_xdnd_aware_       = XInternAtom(display_, "XdndAware", False);
+    atom_xdnd_enter_       = XInternAtom(display_, "XdndEnter", False);
+    atom_xdnd_position_    = XInternAtom(display_, "XdndPosition", False);
+    atom_xdnd_status_      = XInternAtom(display_, "XdndStatus", False);
+    atom_xdnd_drop_        = XInternAtom(display_, "XdndDrop", False);
+    atom_xdnd_finished_    = XInternAtom(display_, "XdndFinished", False);
+    atom_xdnd_selection_   = XInternAtom(display_, "XdndSelection", False);
+    atom_xdnd_action_copy_ = XInternAtom(display_, "XdndActionCopy", False);
+    atom_uri_list_         = XInternAtom(display_, "text/uri-list", False);
+    atom_xdnd_prop_        = XInternAtom(display_, "PRISMAUI_XDND_DATA", False);
+
+    // Build 1x1 blank invisible cursor for CursorKind::Hidden
+    {
+        char zero_bits = 0;
+        Pixmap blank = XCreateBitmapFromData(display_, window_, &zero_bits, 1, 1);
+        if (blank != kX11None) {
+            XColor dummy{};
+            hidden_xcursor_ = XCreatePixmapCursor(display_, blank, blank, &dummy, &dummy, 0, 0);
+            XFreePixmap(display_, blank);
+        }
+    }
 
     if (!embedded) {
         XSetWMProtocols(display_, window_, &wm_delete_, 1);
@@ -160,7 +269,7 @@ bool X11Window::init_common(int dip_w, int dip_h, ::Window parent, bool embedded
                         static_cast<int>(title.size()));
     }
 
-    // Advertise XDND v5 support for file drag-and-drop
+    // Advertise XDND v5 support
     unsigned long xdnd_ver = 5;
     XChangeProperty(display_, window_, atom_xdnd_aware_, XA_ATOM, 32, PropModeReplace,
                     reinterpret_cast<const unsigned char*>(&xdnd_ver), 1);
@@ -210,6 +319,13 @@ void X11Window::set_cursor(CursorKind kind) {
         XFreeCursor(display_, active_xcursor_);
         active_xcursor_ = 0;
     }
+    if (kind == CursorKind::Hidden) {
+        if (hidden_xcursor_) {
+            XDefineCursor(display_, window_, hidden_xcursor_);
+            XFlush(display_);
+        }
+        return;
+    }
     unsigned int shape = XC_left_ptr;
     switch (kind) {
         case CursorKind::Hand:      shape = XC_hand2; break;
@@ -228,9 +344,10 @@ void X11Window::set_capture(bool capture) {
     if (!display_ || !window_ || captured_ == capture) return;
     captured_ = capture;
     if (capture) {
+        ::Cursor cur = (cursor_ == CursorKind::Hidden && hidden_xcursor_) ? hidden_xcursor_ : active_xcursor_;
         XGrabPointer(display_, window_, False,
                      ButtonPressMask | ButtonReleaseMask | PointerMotionMask,
-                     GrabModeAsync, GrabModeAsync, None, active_xcursor_, CurrentTime);
+                     GrabModeAsync, GrabModeAsync, kX11None, cur, CurrentTime);
     } else {
         XUngrabPointer(display_, CurrentTime);
     }
@@ -255,7 +372,51 @@ WindowAppearance X11Window::appearance() const {
     return WindowAppearance::Dark;
 }
 
+std::string X11Window::read_selection_property(::Window win, Atom prop) const {
+    if (!display_ || prop == kX11None) return {};
+    Atom actual_type = kX11None;
+    int actual_format = 0;
+    unsigned long nitems = 0;
+    unsigned long bytes_after = 0;
+    unsigned char* data = nullptr;
+    std::string out;
+
+    if (XGetWindowProperty(display_, win, prop, 0, 1024 * 1024, True, AnyPropertyType,
+                           &actual_type, &actual_format, &nitems, &bytes_after, &data) == Success && data) {
+        if (actual_type != atom_incr_ && actual_format == 8 && nitems > 0) {
+            out.assign(reinterpret_cast<const char*>(data), static_cast<size_t>(nitems));
+        }
+        XFree(data);
+    }
+    return out;
+}
+
 std::string X11Window::clipboard_text() const {
+    if (!display_ || !window_) return owned_clipboard_;
+    ::Window owner = XGetSelectionOwner(display_, atom_clipboard_);
+    if (owner == kX11None) return {};
+    if (owner == window_) return owned_clipboard_;
+
+    auto try_target = [&](Atom target) -> std::optional<std::string> {
+        XDeleteProperty(display_, window_, atom_clip_prop_);
+        XConvertSelection(display_, atom_clipboard_, target, atom_clip_prop_, window_, CurrentTime);
+        XFlush(display_);
+
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(120);
+        XEvent ev{};
+        while (std::chrono::steady_clock::now() < deadline) {
+            if (XCheckTypedWindowEvent(display_, window_, SelectionNotify, &ev)) {
+                if (ev.xselection.property == kX11None) return std::nullopt;
+                return read_selection_property(window_, ev.xselection.property);
+            }
+            struct pollfd pfd{ConnectionNumber(display_), POLLIN, 0};
+            poll(&pfd, 1, 10);
+        }
+        return std::nullopt;
+    };
+
+    if (auto utf8 = try_target(atom_utf8_)) return *utf8;
+    if (auto latin = try_target(XA_STRING)) return *latin;
     return owned_clipboard_;
 }
 
@@ -268,11 +429,11 @@ void X11Window::set_clipboard_text(std::string_view text) const {
 }
 
 std::optional<std::string> X11Window::open_file_dialog(const FileDialogOptions& opts) const {
-    return run_zenity_dialog(false, opts);
+    return posix_detail::run_file_dialog_safe(false, opts);
 }
 
 std::optional<std::string> X11Window::save_file_dialog(const FileDialogOptions& opts) const {
-    return run_zenity_dialog(true, opts);
+    return posix_detail::run_file_dialog_safe(true, opts);
 }
 
 void X11Window::wake_event_loop() const {
@@ -282,9 +443,18 @@ void X11Window::wake_event_loop() const {
     }
 }
 
+void X11Window::collect_poll_fds(std::vector<int>& out_fds) const {
+    if (display_) {
+        XFlush(display_);
+        out_fds.push_back(ConnectionNumber(display_));
+    }
+    if (wake_pipe_[0] >= 0) {
+        out_fds.push_back(wake_pipe_[0]);
+    }
+}
+
 void X11Window::pump_events() {
     if (!display_) return;
-    // Drain wakeup pipe
     if (wake_pipe_[0] >= 0) {
         char buf[64];
         bool woke = false;
@@ -300,6 +470,7 @@ void X11Window::pump_events() {
 
 void X11Window::wait_events() {
     if (!display_) return;
+    if (XPending(display_) > 0) return;
     struct pollfd fds[2]{};
     fds[0].fd = ConnectionNumber(display_);
     fds[0].events = POLLIN;
@@ -309,7 +480,6 @@ void X11Window::wait_events() {
         fds[1].events = POLLIN;
         nfds = 2;
     }
-    // Sleep at 0% CPU until X11 event or worker-thread wakeup pipe fires
     poll(fds, static_cast<nfds_t>(nfds), anim_timer_ ? 8 : -1);
 }
 
@@ -347,9 +517,9 @@ void X11Window::init_xinput2() {
     evmask.mask = mask_bytes;
     XISelectEvents(display_, window_, &evmask, 1);
 
-    // Disable legacy core pointer events on this window so XI2 is the single source of truth (no duplicates)
     XSelectInput(display_, window_,
-                 ExposureMask | StructureNotifyMask | KeyPressMask | KeyReleaseMask | FocusChangeMask);
+                 ExposureMask | StructureNotifyMask | KeyPressMask | KeyReleaseMask |
+                 FocusChangeMask | PropertyChangeMask);
     xi2_active_ = true;
 #endif
 }
@@ -393,7 +563,7 @@ void X11Window::scan_xi2_devices() {
 #endif
             if (cls->type == XIValuatorClass) {
                 const auto* v = reinterpret_cast<const XIValuatorClassInfo*>(cls);
-                if (v->label == None) continue;
+                if (v->label == kX11None) continue;
                 char* aname = XGetAtomName(display_, v->label);
                 if (!aname) continue;
                 std::string la = to_lower(aname);
@@ -439,7 +609,6 @@ void X11Window::handle_xi2_event(const void* cookie_data, int evtype) {
              static_cast<float>(xie->event_y) / dpi_scale_};
     Modifiers mods = x11_mods(static_cast<unsigned int>(xie->mods.effective));
 
-    // Handle touch events as PointerType::Touch
 #ifdef XI_TouchBegin
     if (evtype == XI_TouchBegin || evtype == XI_TouchUpdate || evtype == XI_TouchEnd) {
         if (!cbs_.on_pointer) return;
@@ -462,7 +631,6 @@ void X11Window::handle_xi2_event(const void* cookie_data, int evtype) {
     }
 #endif
 
-    // Check if source device is a stylus/eraser
     auto dev_it = xi_devices_.find(xie->sourceid);
     const bool is_stylus = (dev_it != xi_devices_.end() &&
                             (dev_it->second.type == PointerType::Pen || dev_it->second.type == PointerType::Eraser));
@@ -479,7 +647,6 @@ void X11Window::handle_xi2_event(const void* cookie_data, int evtype) {
         pe.button = (xie->detail == 3) ? MouseButton::Right
                   : (xie->detail == 2) ? MouseButton::Middle : MouseButton::Left;
 
-        // Read button bitmask from XI2 state
         if (xie->buttons.mask_len > 0) {
             if (XIMaskIsSet(xie->buttons.mask, 1)) pe.buttons_mask |= pointer_buttons::Left;
             if (XIMaskIsSet(xie->buttons.mask, 2)) pe.buttons_mask |= pointer_buttons::Middle;
@@ -523,13 +690,19 @@ void X11Window::handle_xi2_event(const void* cookie_data, int evtype) {
         return;
     }
 
-    // Standard mouse under XI2
     if (evtype == XI_ButtonPress) {
         last_mouse_ = pos;
         has_last_mouse_ = true;
-        if (xie->detail == 4 || xie->detail == 5) {
+        if (xie->detail >= 4 && xie->detail <= 7) {
             if (cbs_.on_mouse_wheel) {
-                MouseWheelEvent wev{pos, xie->detail == 4 ? 1.0f : -1.0f, mods, false};
+                MouseWheelEvent wev{};
+                wev.position = pos;
+                wev.mods = mods;
+                if (xie->detail == 4 || xie->detail == 5) {
+                    wev.delta_y = (xie->detail == 4) ? 1.0f : -1.0f;
+                } else {
+                    wev.delta_x = (xie->detail == 6) ? 1.0f : -1.0f;
+                }
                 cbs_.on_mouse_wheel(wev);
             }
             return;
@@ -543,7 +716,7 @@ void X11Window::handle_xi2_event(const void* cookie_data, int evtype) {
             cbs_.on_mouse_down(mde);
         }
     } else if (evtype == XI_ButtonRelease) {
-        if (xie->detail == 4 || xie->detail == 5) return;
+        if (xie->detail >= 4 && xie->detail <= 7) return;
         if (cbs_.on_mouse_up) {
             MouseUpEvent mue{};
             mue.position = pos;
@@ -604,8 +777,15 @@ void X11Window::handle_event(XEvent& ev) {
             Vec2 pos{ev.xbutton.x / dpi_scale_, ev.xbutton.y / dpi_scale_};
             last_mouse_ = pos;
             has_last_mouse_ = true;
-            if (ev.xbutton.button == Button4 || ev.xbutton.button == Button5) {
-                MouseWheelEvent wev{pos, ev.xbutton.button == Button4 ? 1.0f : -1.0f, x11_mods(ev.xbutton.state), false};
+            if (ev.xbutton.button >= Button4 && ev.xbutton.button <= 7) {
+                MouseWheelEvent wev{};
+                wev.position = pos;
+                wev.mods = x11_mods(ev.xbutton.state);
+                if (ev.xbutton.button == Button4 || ev.xbutton.button == Button5) {
+                    wev.delta_y = (ev.xbutton.button == Button4) ? 1.0f : -1.0f;
+                } else {
+                    wev.delta_x = (ev.xbutton.button == 6) ? 1.0f : -1.0f;
+                }
                 if (cbs_.on_mouse_wheel) cbs_.on_mouse_wheel(wev);
                 break;
             }
@@ -618,7 +798,7 @@ void X11Window::handle_event(XEvent& ev) {
             break;
         }
         case ButtonRelease: {
-            if (ev.xbutton.button == Button4 || ev.xbutton.button == Button5) break;
+            if (ev.xbutton.button >= Button4 && ev.xbutton.button <= 7) break;
             Vec2 pos{ev.xbutton.x / dpi_scale_, ev.xbutton.y / dpi_scale_};
             MouseUpEvent mue{};
             mue.position = pos;
@@ -645,7 +825,7 @@ void X11Window::handle_event(XEvent& ev) {
         }
         case KeyPress:
         case KeyRelease: {
-            char buf[16]{};
+            char buf[32]{};
             KeySym ks = NoSymbol;
             int n = XLookupString(&ev.xkey, buf, sizeof(buf) - 1, &ks, nullptr);
             KeyEvent ke{};
@@ -653,12 +833,8 @@ void X11Window::handle_event(XEvent& ev) {
             ke.pressed = (ev.type == KeyPress);
             ke.mods = x11_mods(ev.xkey.state);
             if (ke.key_code != 0 && cbs_.on_key) cbs_.on_key(ke);
-            if (ev.type == KeyPress && !ke.mods.ctrl && !ke.mods.alt && n > 0 && cbs_.on_text_input) {
-                unsigned char ch = static_cast<unsigned char>(buf[0]);
-                if (ch >= 0x20u && ch != 0x7Fu) {
-                    TextInputEvent te{ch, false};
-                    cbs_.on_text_input(te);
-                }
+            if (ev.type == KeyPress && !ke.mods.ctrl && !ke.mods.alt && !ke.mods.super && n > 0 && cbs_.on_text_input) {
+                emit_utf8_text_events(buf, n, cbs_.on_text_input);
             }
             break;
         }
@@ -671,28 +847,80 @@ void X11Window::handle_event(XEvent& ev) {
             reply.selection = req->selection;
             reply.target = req->target;
             reply.time = req->time;
-            reply.property = None;
+            reply.property = kX11None;
+            Atom prop = (req->property != kX11None) ? req->property : req->target;
             if (req->target == atom_utf8_ || req->target == XA_STRING) {
-                XChangeProperty(display_, req->requestor, req->property, req->target, 8, PropModeReplace,
+                XChangeProperty(display_, req->requestor, prop, req->target, 8, PropModeReplace,
                                 reinterpret_cast<const unsigned char*>(owned_clipboard_.data()),
                                 static_cast<int>(owned_clipboard_.size()));
-                reply.property = req->property;
+                reply.property = prop;
             } else if (req->target == atom_targets_) {
-                Atom targets[2] = {atom_utf8_, XA_STRING};
-                XChangeProperty(display_, req->requestor, req->property, XA_ATOM, 32, PropModeReplace,
-                                reinterpret_cast<const unsigned char*>(targets), 2);
-                reply.property = req->property;
+                Atom targets[3] = {atom_targets_, atom_utf8_, XA_STRING};
+                XChangeProperty(display_, req->requestor, prop, XA_ATOM, 32, PropModeReplace,
+                                reinterpret_cast<const unsigned char*>(targets), 3);
+                reply.property = prop;
             }
             XSendEvent(display_, req->requestor, False, 0, reinterpret_cast<XEvent*>(&reply));
             XFlush(display_);
             break;
         }
-        case ClientMessage:
+        case SelectionNotify: {
+            // Handle XDND v5 file drop selection payload
+            if (ev.xselection.selection == atom_xdnd_selection_ && ev.xselection.property != kX11None) {
+                std::string raw = read_selection_property(window_, ev.xselection.property);
+                auto paths = parse_uri_list(raw);
+                if (!paths.empty() && cbs_.on_file_drop) {
+                    cbs_.on_file_drop(std::move(paths));
+                }
+                if (xdnd_source_ != 0) {
+                    XEvent fin{};
+                    fin.xclient.type = ClientMessage;
+                    fin.xclient.window = xdnd_source_;
+                    fin.xclient.message_type = atom_xdnd_finished_;
+                    fin.xclient.format = 32;
+                    fin.xclient.data.l[0] = static_cast<long>(window_);
+                    fin.xclient.data.l[1] = 1;
+                    fin.xclient.data.l[2] = static_cast<long>(atom_xdnd_action_copy_);
+                    XSendEvent(display_, xdnd_source_, False, NoEventMask, &fin);
+                    XFlush(display_);
+                    xdnd_source_ = 0;
+                }
+            }
+            break;
+        }
+        case ClientMessage: {
             if (static_cast<Atom>(ev.xclient.data.l[0]) == wm_delete_) {
                 open_ = false;
                 if (cbs_.on_close) cbs_.on_close();
+            } else if (ev.xclient.message_type == atom_xdnd_enter_) {
+                xdnd_source_ = static_cast<::Window>(ev.xclient.data.l[0]);
+                xdnd_version_ = (ev.xclient.data.l[1] >> 24) & 0xFF;
+            } else if (ev.xclient.message_type == atom_xdnd_position_) {
+                ::Window src = static_cast<::Window>(ev.xclient.data.l[0]);
+                xdnd_source_ = src;
+                XEvent status{};
+                status.xclient.type = ClientMessage;
+                status.xclient.window = src;
+                status.xclient.message_type = atom_xdnd_status_;
+                status.xclient.format = 32;
+                status.xclient.data.l[0] = static_cast<long>(window_);
+                status.xclient.data.l[1] = 1; // accept drop
+                status.xclient.data.l[2] = 0;
+                status.xclient.data.l[3] = 0;
+                status.xclient.data.l[4] = static_cast<long>(atom_xdnd_action_copy_);
+                XSendEvent(display_, src, False, NoEventMask, &status);
+                XFlush(display_);
+            } else if (ev.xclient.message_type == atom_xdnd_drop_) {
+                xdnd_source_ = static_cast<::Window>(ev.xclient.data.l[0]);
+                ::Time drop_time = (xdnd_version_ >= 1)
+                                       ? static_cast<::Time>(ev.xclient.data.l[2])
+                                       : CurrentTime;
+                XConvertSelection(display_, atom_xdnd_selection_, atom_uri_list_,
+                                  atom_xdnd_prop_, window_, drop_time);
+                XFlush(display_);
             }
             break;
+        }
         default: break;
     }
 }

@@ -18,29 +18,50 @@ void Div::prepaint(Rect bounds, Window& window, PrepaintContext& cx) {
         on_layout_(bounds, cx.tree.content_height(layout_id_));
     }
 
-    // Intersect with ancestor clip rect so scrolled-out / clipped elements never steal hits or hovers
     Rect visible = cx.clip_rect.empty() ? bounds : bounds.intersect(cx.clip_rect);
     is_hovered_ = !visible.empty() && visible.contains(cx.mouse_pos);
-    is_focused_ = (id_ != 0 && id_ == cx.focused_id && cx.focus_visible);
 
-    const bool interactive = (id_ != 0) || (cursor_ != CursorKind::Default) ||
-                             tab_stop_ || (role_ != Role::None) ||
-                             static_cast<bool>(on_click_) ||
-                             static_cast<bool>(on_key_) ||
-                             static_cast<bool>(on_text_input_) ||
-                             static_cast<bool>(on_dismiss_) ||
-                             static_cast<bool>(on_mouse_down_) ||
-                             static_cast<bool>(on_mouse_move_) ||
-                             static_cast<bool>(on_mouse_up_) ||
-                             static_cast<bool>(on_mouse_wheel_) ||
-                             static_cast<bool>(on_pointer_);
-    if (interactive && !visible.empty()) {
+    const bool has_handlers =
+        (cursor_ != CursorKind::Default) ||
+        tab_stop_ || (role_ != Role::None) || !key_context_.empty() ||
+        hover_style_.any() ||
+        static_cast<bool>(on_click_) ||
+        static_cast<bool>(on_key_) ||
+        static_cast<bool>(on_text_input_) ||
+        static_cast<bool>(on_dismiss_) ||
+        static_cast<bool>(on_mouse_down_) ||
+        static_cast<bool>(on_mouse_move_) ||
+        static_cast<bool>(on_mouse_up_) ||
+        static_cast<bool>(on_mouse_wheel_) ||
+        static_cast<bool>(on_pointer_) ||
+        static_cast<bool>(on_mouse_enter_) ||
+        static_cast<bool>(on_mouse_leave_) ||
+        explicit_behavior_;
+
+    const bool should_emit_hitbox = (id_ != 0) || has_handlers;
+    effective_id_ = id_;
+    if (should_emit_hitbox && effective_id_ == 0) {
+        effective_id_ = cx.hitboxes.allocate_auto_id();
+    }
+
+    is_focused_ = (effective_id_ != 0 && effective_id_ == cx.focused_id && cx.focus_visible);
+
+    if (should_emit_hitbox && !visible.empty()) {
         Hitbox hb{};
-        hb.id = id_;
+        hb.id = effective_id_;
         hb.bounds = visible;
         hb.cursor = cursor_;
+        if (explicit_behavior_) {
+            hb.behavior = hitbox_behavior_;
+        } else if (style_.absolute && (static_cast<bool>(on_dismiss_) || static_cast<bool>(on_mouse_down_))) {
+            // Floating overlays, context menus, and modal backdrops block hover/clicks beneath them by default
+            hb.behavior = HitboxBehavior::BlockMouse;
+        } else {
+            hb.behavior = HitboxBehavior::Normal;
+        }
         hb.role = role_;
         hb.aria_label = aria_label_;
+        hb.key_context = key_context_;
         hb.tab_stop = tab_stop_;
         hb.on_mouse_down = on_mouse_down_;
         hb.on_mouse_move = on_mouse_move_;
@@ -51,10 +72,11 @@ void Div::prepaint(Rect bounds, Window& window, PrepaintContext& cx) {
         hb.on_key = on_key_;
         hb.on_text_input = on_text_input_;
         hb.on_dismiss = on_dismiss_;
+        hb.on_mouse_enter = on_mouse_enter_;
+        hb.on_mouse_leave = on_mouse_leave_;
         cx.hitboxes.insert(std::move(hb));
     }
 
-    // Propagate nested clip rect and accumulated scroll offset to all descendants
     PrepaintContext child_cx = cx;
     if (clip_children_) {
         child_cx.clip_rect = visible;
@@ -72,12 +94,17 @@ void Div::prepaint(Rect bounds, Window& window, PrepaintContext& cx) {
 }
 
 void Div::paint(Rect bounds, Scene& scene, PaintContext& cx) {
-    Color target_bg = (hover_style_.has_bg && is_hovered_) ? hover_style_.bg_color : bg_;
+    // Use true Z-occluded hover resolution from HitboxRegistry when available
+    const bool hovered = (cx.hitboxes && effective_id_ != 0)
+                             ? cx.hitboxes->is_hovered(effective_id_)
+                             : is_hovered_;
+
+    Color target_bg = (hover_style_.has_bg && hovered) ? hover_style_.bg_color : bg_;
     Color target_bg_end = (gradient_ != GradientDirection::None)
-                              ? ((hover_style_.has_bg && is_hovered_) ? hover_style_.bg_color : bg_end_)
+                              ? ((hover_style_.has_bg && hovered) ? hover_style_.bg_color : bg_end_)
                               : target_bg;
-    Color target_border = (hover_style_.has_border && is_hovered_) ? hover_style_.border_col : border_color_;
-    float target_opacity = (hover_style_.has_opacity && is_hovered_) ? hover_style_.opacity_val : opacity_;
+    Color target_border = (hover_style_.has_border && hovered) ? hover_style_.border_col : border_color_;
+    float target_opacity = (hover_style_.has_opacity && hovered) ? hover_style_.opacity_val : opacity_;
     float effective_bw = border_width_;
 
     if (is_focused_ && tab_stop_) {
@@ -138,7 +165,6 @@ void Div::paint(Rect bounds, Scene& scene, PaintContext& cx) {
         Rect cb = cx.tree.bounds(child_layout_ids_[i]);
         cb.x += child_cx.offset.x;
         cb.y += child_cx.offset.y;
-        // Cull children completely outside clipped viewport
         if (clip_children_ && (cb.bottom() < bounds.y || cb.y > bounds.bottom() ||
                                cb.right() < bounds.x || cb.x > bounds.right())) {
             continue;

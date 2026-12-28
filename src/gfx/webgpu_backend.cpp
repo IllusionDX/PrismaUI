@@ -17,6 +17,11 @@ struct Uniforms {
     viewport: vec4<f32>,
     clip_rect: vec4<f32>,
     clip_radii: vec4<f32>,
+    outer_clip_rect: vec4<f32>,
+    outer_clip_radii: vec4<f32>,
+    line_seg: vec4<f32>,
+    line_color: vec4<f32>,
+    line_params: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> u: Uniforms;
 
@@ -71,18 +76,21 @@ fn sdRoundedBox4(p: vec2<f32>, b: vec2<f32>, r: vec4<f32>) -> f32 {
 
 fn ignDither(pixel_pos: vec2<f32>) -> f32 {
     let magic = vec3<f32>(0.06711056, 0.00583715, 52.9829189);
-    return (fract(magic.z * fract(dot(pixel_pos, magic.xy))) - 0.5) / 255.0;
+    return (fract(magic.z * fract(dot(floor(pixel_pos), magic.xy))) - 0.5) / 255.0;
+}
+
+fn singleClipAlpha(screen_px: vec2<f32>, crect: vec4<f32>, cradii: vec4<f32>) -> f32 {
+    let maxR = max(max(cradii.x, cradii.y), max(cradii.z, cradii.w));
+    if (maxR <= 0.25) { return 1.0; }
+    let ch = crect.zw * 0.5;
+    return clamp(0.5 - sdRoundedBox4(screen_px - (crect.xy + ch), ch, cradii) / 0.75, 0.0, 1.0);
 }
 
 @fragment
 fn fs_main(i: VSOut) -> @location(0) vec4<f32> {
-    var clipA: f32 = 1.0;
-    let maxR = max(max(u.clip_radii.x, u.clip_radii.y), max(u.clip_radii.z, u.clip_radii.w));
-    if (maxR > 0.25) {
-        let ch = u.clip_rect.zw * 0.5;
-        clipA = clamp(0.5 - sdRoundedBox4(i.screen_px - (u.clip_rect.xy + ch), ch, u.clip_radii) / 0.75, 0.0, 1.0);
-        if (clipA <= 0.001) { discard; }
-    }
+    let clipA = singleClipAlpha(i.screen_px, u.clip_rect, u.clip_radii) *
+                singleClipAlpha(i.screen_px, u.outer_clip_rect, u.outer_clip_radii);
+    if (clipA <= 0.001) { discard; }
 
     if (i.params.z > 0.5) {
         let hs = i.inner_rect.zw * 0.5;
@@ -123,6 +131,11 @@ struct Uniforms {
     viewport: vec4<f32>,
     clip_rect: vec4<f32>,
     clip_radii: vec4<f32>,
+    outer_clip_rect: vec4<f32>,
+    outer_clip_radii: vec4<f32>,
+    line_seg: vec4<f32>,
+    line_color: vec4<f32>,
+    line_params: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> u: Uniforms;
 @group(1) @binding(0) var uTex: texture_2d<f32>;
@@ -162,20 +175,30 @@ fn sdRoundedBox4(p: vec2<f32>, b: vec2<f32>, r: vec4<f32>) -> f32 {
     return min(max(q.x, q.y), 0.0) + length(max(q, vec2<f32>(0.0))) - rad;
 }
 
+fn singleClipAlpha(screen_px: vec2<f32>, crect: vec4<f32>, cradii: vec4<f32>) -> f32 {
+    let maxR = max(max(cradii.x, cradii.y), max(cradii.z, cradii.w));
+    if (maxR <= 0.25) { return 1.0; }
+    let ch = crect.zw * 0.5;
+    return clamp(0.5 - sdRoundedBox4(screen_px - (crect.xy + ch), ch, cradii) / 0.75, 0.0, 1.0);
+}
+
 fn median3(r: f32, g: f32, b: f32) -> f32 {
     return max(min(r, g), min(max(r, g), b));
 }
 
 @fragment
 fn fs_tex(i: VSOut) -> @location(0) vec4<f32> {
-    var clipA: f32 = 1.0;
-    let maxR = max(max(u.clip_radii.x, u.clip_radii.y), max(u.clip_radii.z, u.clip_radii.w));
-    if (maxR > 0.25) {
-        let ch = u.clip_rect.zw * 0.5;
-        clipA = clamp(0.5 - sdRoundedBox4(i.screen_px - (u.clip_rect.xy + ch), ch, u.clip_radii) / 0.75, 0.0, 1.0);
-        if (clipA <= 0.001) { discard; }
+    let clipA = singleClipAlpha(i.screen_px, u.clip_rect, u.clip_radii) *
+                singleClipAlpha(i.screen_px, u.outer_clip_rect, u.outer_clip_radii);
+    if (clipA <= 0.001) { discard; }
+    let texel = textureSample(uTex, uSamp, i.uv);
+    if (i.params.w > 1.5) {
+        let scale = i.tint.a * clipA;
+        let outC = vec4<f32>(texel.rgb * i.tint.rgb * scale, texel.a * scale);
+        if (outC.a <= 0.001 && dot(outC.rgb, outC.rgb) <= 0.00001) { discard; }
+        return outC;
     }
-    let t = textureSample(uTex, uSamp, i.uv) * i.tint;
+    let t = texel * i.tint;
     let a = t.a * clipA;
     if (a <= 0.001) { discard; }
     return vec4<f32>(t.rgb * a, a);
@@ -183,13 +206,9 @@ fn fs_tex(i: VSOut) -> @location(0) vec4<f32> {
 
 @fragment
 fn fs_msdf(i: VSOut) -> @location(0) vec4<f32> {
-    var clipA: f32 = 1.0;
-    let maxR = max(max(u.clip_radii.x, u.clip_radii.y), max(u.clip_radii.z, u.clip_radii.w));
-    if (maxR > 0.25) {
-        let ch = u.clip_rect.zw * 0.5;
-        clipA = clamp(0.5 - sdRoundedBox4(i.screen_px - (u.clip_rect.xy + ch), ch, u.clip_radii) / 0.75, 0.0, 1.0);
-        if (clipA <= 0.001) { discard; }
-    }
+    let clipA = singleClipAlpha(i.screen_px, u.clip_rect, u.clip_radii) *
+                singleClipAlpha(i.screen_px, u.outer_clip_rect, u.outer_clip_radii);
+    if (clipA <= 0.001) { discard; }
     let msd = textureSample(uTex, uSamp, i.uv).rgb;
     let sd = median3(msd.r, msd.g, msd.b);
     let unitRange = vec2<f32>(i.params.x) / max(i.params.yz, vec2<f32>(1.0));
@@ -200,6 +219,85 @@ fn fs_msdf(i: VSOut) -> @location(0) vec4<f32> {
     return vec4<f32>(i.tint.rgb * alpha, alpha);
 }
 )WGSL";
+
+static const char* kWgslLine = R"WGSL(
+struct Uniforms {
+    viewport: vec4<f32>,
+    clip_rect: vec4<f32>,
+    clip_radii: vec4<f32>,
+    outer_clip_rect: vec4<f32>,
+    outer_clip_radii: vec4<f32>,
+    line_seg: vec4<f32>,
+    line_color: vec4<f32>,
+    line_params: vec4<f32>,
+};
+@group(0) @binding(0) var<uniform> u: Uniforms;
+
+struct VSOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) screen_px: vec2<f32>,
+};
+
+@vertex
+fn vs_main(@location(0) pos: vec2<f32>) -> VSOut {
+    var o: VSOut;
+    let ndc = vec2<f32>((pos.x / u.viewport.x) * 2.0 - 1.0, 1.0 - (pos.y / u.viewport.y) * 2.0);
+    o.clip_pos = vec4<f32>(ndc, 0.0, 1.0);
+    o.screen_px = pos;
+    return o;
+}
+
+fn sdRoundedBox4(p: vec2<f32>, b: vec2<f32>, r: vec4<f32>) -> f32 {
+    let rr = select(r.zw, r.xy, p.x > 0.0);
+    let rad = min(select(rr.x, rr.y, p.y > 0.0), min(b.x, b.y));
+    let q = abs(p) - b + vec2<f32>(rad);
+    return min(max(q.x, q.y), 0.0) + length(max(q, vec2<f32>(0.0))) - rad;
+}
+
+fn singleClipAlpha(screen_px: vec2<f32>, crect: vec4<f32>, cradii: vec4<f32>) -> f32 {
+    let maxR = max(max(cradii.x, cradii.y), max(cradii.z, cradii.w));
+    if (maxR <= 0.25) { return 1.0; }
+    let ch = crect.zw * 0.5;
+    return clamp(0.5 - sdRoundedBox4(screen_px - (crect.xy + ch), ch, cradii) / 0.75, 0.0, 1.0);
+}
+
+@fragment
+fn fs_main(i: VSOut) -> @location(0) vec4<f32> {
+    let clipA = singleClipAlpha(i.screen_px, u.clip_rect, u.clip_radii) *
+                singleClipAlpha(i.screen_px, u.outer_clip_rect, u.outer_clip_radii);
+    if (clipA <= 0.001) { discard; }
+    let a = u.line_seg.xy;
+    let b = u.line_seg.zw;
+    let ab = b - a;
+    let t = clamp(dot(i.screen_px - a, ab) / max(dot(ab, ab), 1e-5), 0.0, 1.0);
+    let dist = length(i.screen_px - (a + ab * t));
+    let cov = clamp(max(0.5, u.line_params.x * 0.5) + 0.5 - dist, 0.0, 1.0) * u.line_color.a * clipA;
+    if (cov <= 0.001) { discard; }
+    return vec4<f32>(u.line_color.rgb * cov, cov);
+}
+)WGSL";
+
+struct ClipStatePx {
+    Rect scissor{};
+    Rect r0_rect{};
+    Corners r0_radii{};
+    Rect r1_rect{};
+    Corners r1_radii{};
+};
+
+inline bool rect_eq(Rect a, Rect b) {
+    return a.x == b.x && a.y == b.y && a.w == b.w && a.h == b.h;
+}
+
+inline bool corners_eq(Corners a, Corners b) {
+    return a.tl == b.tl && a.tr == b.tr && a.br == b.br && a.bl == b.bl;
+}
+
+inline bool clip_eq(const ClipStatePx& a, const ClipStatePx& b) {
+    return rect_eq(a.scissor, b.scissor) &&
+           rect_eq(a.r0_rect, b.r0_rect) && corners_eq(a.r0_radii, b.r0_radii) &&
+           rect_eq(a.r1_rect, b.r1_rect) && corners_eq(a.r1_radii, b.r1_radii);
+}
 
 } // namespace
 
@@ -215,6 +313,7 @@ WebGPUBackend::~WebGPUBackend() {
     if (quad_pipeline_)   wgpuRenderPipelineRelease(quad_pipeline_);
     if (tex_pipeline_)    wgpuRenderPipelineRelease(tex_pipeline_);
     if (msdf_pipeline_)   wgpuRenderPipelineRelease(msdf_pipeline_);
+    if (line_pipeline_)   wgpuRenderPipelineRelease(line_pipeline_);
     if (uniform_bg_)      wgpuBindGroupRelease(uniform_bg_);
     if (uniform_bgl_)     wgpuBindGroupLayoutRelease(uniform_bgl_);
     if (tex_bgl_)         wgpuBindGroupLayoutRelease(tex_bgl_);
@@ -223,6 +322,7 @@ WebGPUBackend::~WebGPUBackend() {
     if (uniform_buf_)     wgpuBufferRelease(uniform_buf_);
     if (quad_vb_)         wgpuBufferRelease(quad_vb_);
     if (tex_vb_)          wgpuBufferRelease(tex_vb_);
+    if (line_vb_)         wgpuBufferRelease(line_vb_);
     if (swapchain_)       wgpuSwapChainRelease(swapchain_);
     if (surface_)         wgpuSurfaceRelease(surface_);
     if (instance_)        wgpuInstanceRelease(instance_);
@@ -269,12 +369,31 @@ bool WebGPUBackend::create_swapchain() {
     return swapchain_ != nullptr;
 }
 
-bool WebGPUBackend::create_pipelines() {
+void WebGPUBackend::ensure_uniform_capacity(size_t slot_count) {
+    size_t needed = std::max<size_t>(16, slot_count);
+    if (needed <= uniform_slot_cap_ && uniform_buf_ && uniform_bg_) return;
+    if (uniform_bg_)  { wgpuBindGroupRelease(uniform_bg_); uniform_bg_ = nullptr; }
+    if (uniform_buf_) { wgpuBufferRelease(uniform_buf_);   uniform_buf_ = nullptr; }
+    uniform_slot_cap_ = std::max(needed, uniform_slot_cap_ * 2);
+
     WGPUBufferDescriptor ubd{};
-    ubd.size = sizeof(Uniforms);
+    ubd.size = uniform_slot_cap_ * kUniformStride;
     ubd.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst;
     uniform_buf_ = wgpuDeviceCreateBuffer(device_, &ubd);
 
+    WGPUBindGroupEntry u_bg_entry{};
+    u_bg_entry.binding = 0;
+    u_bg_entry.buffer = uniform_buf_;
+    u_bg_entry.offset = 0;
+    u_bg_entry.size = sizeof(Uniforms);
+    WGPUBindGroupDescriptor ubg_desc{};
+    ubg_desc.layout = uniform_bgl_;
+    ubg_desc.entryCount = 1;
+    ubg_desc.entries = &u_bg_entry;
+    uniform_bg_ = wgpuDeviceCreateBindGroup(device_, &ubg_desc);
+}
+
+bool WebGPUBackend::create_pipelines() {
     WGPUSamplerDescriptor sd{};
     sd.addressModeU = WGPUAddressMode_ClampToEdge;
     sd.addressModeV = WGPUAddressMode_ClampToEdge;
@@ -291,21 +410,13 @@ bool WebGPUBackend::create_pipelines() {
     u_entry.binding = 0;
     u_entry.visibility = WGPUShaderStage_Vertex | WGPUShaderStage_Fragment;
     u_entry.buffer.type = WGPUBufferBindingType_Uniform;
+    u_entry.buffer.hasDynamicOffset = true;
+    u_entry.buffer.minBindingSize = sizeof(Uniforms);
     WGPUBindGroupLayoutDescriptor ubgl_desc{};
     ubgl_desc.entryCount = 1;
     ubgl_desc.entries = &u_entry;
     uniform_bgl_ = wgpuDeviceCreateBindGroupLayout(device_, &ubgl_desc);
-
-    WGPUBindGroupEntry u_bg_entry{};
-    u_bg_entry.binding = 0;
-    u_bg_entry.buffer = uniform_buf_;
-    u_bg_entry.offset = 0;
-    u_bg_entry.size = sizeof(Uniforms);
-    WGPUBindGroupDescriptor ubg_desc{};
-    ubg_desc.layout = uniform_bgl_;
-    ubg_desc.entryCount = 1;
-    ubg_desc.entries = &u_bg_entry;
-    uniform_bg_ = wgpuDeviceCreateBindGroup(device_, &ubg_desc);
+    ensure_uniform_capacity(64);
 
     WGPUBindGroupLayoutEntry t_entries[2]{};
     t_entries[0].binding = 0;
@@ -431,7 +542,44 @@ bool WebGPUBackend::create_pipelines() {
         wgpuShaderModuleRelease(mod);
     }
 
-    return quad_pipeline_ && tex_pipeline_ && msdf_pipeline_;
+    // Line pipeline
+    {
+        WGPUShaderModule mod = make_module(kWgslLine);
+        WGPUPipelineLayoutDescriptor pld{};
+        pld.bindGroupLayoutCount = 1;
+        pld.bindGroupLayouts = &uniform_bgl_;
+        WGPUPipelineLayout pl = wgpuDeviceCreatePipelineLayout(device_, &pld);
+
+        WGPUVertexAttribute attr{WGPUVertexFormat_Float32x2, 0, 0};
+        WGPUVertexBufferLayout vbl{};
+        vbl.arrayStride = sizeof(float) * 2;
+        vbl.stepMode = WGPUVertexStepMode_Vertex;
+        vbl.attributeCount = 1;
+        vbl.attributes = &attr;
+
+        WGPUFragmentState fs{};
+        fs.module = mod;
+        fs.entryPoint = "fs_main";
+        fs.targetCount = 1;
+        fs.targets = &target;
+
+        WGPURenderPipelineDescriptor rpd{};
+        rpd.layout = pl;
+        rpd.vertex.module = mod;
+        rpd.vertex.entryPoint = "vs_main";
+        rpd.vertex.bufferCount = 1;
+        rpd.vertex.buffers = &vbl;
+        rpd.primitive.topology = WGPUPrimitiveTopology_TriangleList;
+        rpd.multisample.count = 1;
+        rpd.multisample.mask = 0xFFFFFFFFu;
+        rpd.fragment = &fs;
+
+        line_pipeline_ = wgpuDeviceCreateRenderPipeline(device_, &rpd);
+        wgpuPipelineLayoutRelease(pl);
+        wgpuShaderModuleRelease(mod);
+    }
+
+    return quad_pipeline_ && tex_pipeline_ && msdf_pipeline_ && line_pipeline_;
 }
 
 void WebGPUBackend::resize(int phys_w, int phys_h) {
@@ -448,35 +596,78 @@ void WebGPUBackend::render(const Scene& scene, Color clear_color, float dpi_scal
     WGPUTextureView backbuffer = wgpuSwapChainGetCurrentTextureView(swapchain_);
     if (!backbuffer) return;
 
-    // Collect vertex streams for quads/shadows and textured quads
     std::vector<QuadVertex> qverts;
     std::vector<TexVertex> tverts;
+    std::vector<float> lverts;
+
     struct DrawOp {
-        enum Kind { Quad, Tex, Msdf } kind;
+        enum Kind { Quad, Tex, Msdf, Line, Custom } kind;
         uint32_t first_vert = 0;
         uint32_t vert_count = 0;
-        Rect clip_px{};
+        uint32_t uniform_slot = 0;
+        ClipStatePx clip{};
         uint64_t tex_id = 0;
         bool nearest = false;
+        CustomGpuDrawCallback custom_cb;
+        Rect custom_bounds_px{};
     };
     std::vector<DrawOp> ops;
+    std::vector<uint8_t> uniform_staging;
+
+    auto push_uniform_slot = [&](const ClipStatePx& cs, const float* seg, const float* col, float thick) -> uint32_t {
+        uint32_t slot = static_cast<uint32_t>(uniform_staging.size() / kUniformStride);
+        uniform_staging.resize((slot + 1) * kUniformStride, 0);
+        Uniforms u{};
+        u.viewport[0] = static_cast<float>(width_);
+        u.viewport[1] = static_cast<float>(height_);
+        u.clip_rect[0] = cs.r0_rect.x; u.clip_rect[1] = cs.r0_rect.y;
+        u.clip_rect[2] = cs.r0_rect.w; u.clip_rect[3] = cs.r0_rect.h;
+        u.clip_radii[0] = cs.r0_radii.tr; u.clip_radii[1] = cs.r0_radii.br;
+        u.clip_radii[2] = cs.r0_radii.tl; u.clip_radii[3] = cs.r0_radii.bl;
+        u.outer_clip_rect[0] = cs.r1_rect.x; u.outer_clip_rect[1] = cs.r1_rect.y;
+        u.outer_clip_rect[2] = cs.r1_rect.w; u.outer_clip_rect[3] = cs.r1_rect.h;
+        u.outer_clip_radii[0] = cs.r1_radii.tr; u.outer_clip_radii[1] = cs.r1_radii.br;
+        u.outer_clip_radii[2] = cs.r1_radii.tl; u.outer_clip_radii[3] = cs.r1_radii.bl;
+        if (seg) std::memcpy(u.line_seg, seg, sizeof(u.line_seg));
+        if (col) std::memcpy(u.line_color, col, sizeof(u.line_color));
+        u.line_params[0] = thick;
+        std::memcpy(uniform_staging.data() + static_cast<size_t>(slot) * kUniformStride, &u, sizeof(u));
+        return slot;
+    };
 
     for (const auto& cmd : scene.commands()) {
-        Rect clip_px{cmd.clip.x * dpi_scale, cmd.clip.y * dpi_scale, cmd.clip.w * dpi_scale, cmd.clip.h * dpi_scale};
+        ClipStatePx cs{};
+        cs.scissor = {cmd.clip.x * dpi_scale, cmd.clip.y * dpi_scale, cmd.clip.w * dpi_scale, cmd.clip.h * dpi_scale};
+        if (cs.scissor.empty()) continue;
+        cs.r0_rect = {cmd.clip_rect.x * dpi_scale, cmd.clip_rect.y * dpi_scale, cmd.clip_rect.w * dpi_scale, cmd.clip_rect.h * dpi_scale};
+        cs.r0_radii = {cmd.clip_radii.tl * dpi_scale, cmd.clip_radii.tr * dpi_scale, cmd.clip_radii.br * dpi_scale, cmd.clip_radii.bl * dpi_scale};
+        cs.r1_rect = {cmd.outer_clip_rect.x * dpi_scale, cmd.outer_clip_rect.y * dpi_scale, cmd.outer_clip_rect.w * dpi_scale, cmd.outer_clip_rect.h * dpi_scale};
+        cs.r1_radii = {cmd.outer_clip_radii.tl * dpi_scale, cmd.outer_clip_radii.tr * dpi_scale, cmd.outer_clip_radii.br * dpi_scale, cmd.outer_clip_radii.bl * dpi_scale};
+
         if (cmd.kind == PrimitiveKind::Quad || cmd.kind == PrimitiveKind::Shadow) {
             uint32_t start = static_cast<uint32_t>(qverts.size());
             float rect[4]{}, inner[4]{}, bg0[4]{}, bg1[4]{}, border[4]{}, rad[4]{}, prm[4]{};
             if (cmd.kind == PrimitiveKind::Quad) {
                 const auto& q = cmd.quad;
-                rect[0] = q.bounds.x * dpi_scale; rect[1] = q.bounds.y * dpi_scale;
-                rect[2] = q.bounds.w * dpi_scale; rect[3] = q.bounds.h * dpi_scale;
-                std::memcpy(inner, rect, sizeof(inner));
+                float x = q.bounds.x * dpi_scale, y = q.bounds.y * dpi_scale;
+                float w = q.bounds.w * dpi_scale, h = q.bounds.h * dpi_scale;
+                if (q.snap_to_pixel) {
+                    float rx = std::round(x), ry = std::round(y);
+                    w = std::max(0.0f, std::round(x + w) - rx);
+                    h = std::max(0.0f, std::round(y + h) - ry);
+                    x = rx; y = ry;
+                }
+                if (w <= 0.0f || h <= 0.0f) continue;
+                rect[0] = x; rect[1] = y; rect[2] = w; rect[3] = h;
                 bg0[0] = q.background.r; bg0[1] = q.background.g; bg0[2] = q.background.b; bg0[3] = q.background.a;
                 bg1[0] = q.background_end.r; bg1[1] = q.background_end.g; bg1[2] = q.background_end.b; bg1[3] = q.background_end.a;
                 border[0] = q.border_color.r; border[1] = q.border_color.g; border[2] = q.border_color.b; border[3] = q.border_color.a;
                 rad[0] = q.corner_radii.tr * dpi_scale; rad[1] = q.corner_radii.br * dpi_scale;
                 rad[2] = q.corner_radii.tl * dpi_scale; rad[3] = q.corner_radii.bl * dpi_scale;
-                prm[0] = q.border_width > 0.0f ? std::max(1.0f, std::round(q.border_width * dpi_scale)) : 0.0f;
+                prm[0] = q.border_width > 0.0f
+                             ? (q.snap_to_pixel ? std::max(1.0f, std::round(q.border_width * dpi_scale))
+                                                : q.border_width * dpi_scale)
+                             : 0.0f;
                 prm[3] = q.gradient == GradientDirection::Vertical ? 1.0f
                        : (q.gradient == GradientDirection::Horizontal ? 2.0f : 0.0f);
             } else {
@@ -491,8 +682,10 @@ void WebGPUBackend::render(const Scene& scene, Color clear_color, float dpi_scal
                 rect[0] = inner[0] - pad; rect[1] = inner[1] - pad;
                 rect[2] = inner[2] + pad * 2.0f; rect[3] = inner[3] + pad * 2.0f;
                 bg0[0] = s.shadow.color.r; bg0[1] = s.shadow.color.g; bg0[2] = s.shadow.color.b; bg0[3] = s.shadow.color.a;
-                rad[0] = s.corner_radii.tr * dpi_scale; rad[1] = s.corner_radii.br * dpi_scale;
-                rad[2] = s.corner_radii.tl * dpi_scale; rad[3] = s.corner_radii.bl * dpi_scale;
+                rad[0] = std::max(0.0f, s.corner_radii.tr * dpi_scale + spread);
+                rad[1] = std::max(0.0f, s.corner_radii.br * dpi_scale + spread);
+                rad[2] = std::max(0.0f, s.corner_radii.tl * dpi_scale + spread);
+                rad[3] = std::max(0.0f, s.corner_radii.bl * dpi_scale + spread);
                 prm[1] = blur; prm[2] = 1.0f;
             }
             const float x0 = rect[0], y0 = rect[1], x1 = rect[0] + rect[2], y1 = rect[1] + rect[3];
@@ -511,29 +704,30 @@ void WebGPUBackend::render(const Scene& scene, Color clear_color, float dpi_scal
                 std::memcpy(v.params, prm, sizeof(prm));
                 qverts.push_back(v);
             }
-            if (!ops.empty() && ops.back().kind == DrawOp::Quad &&
-                ops.back().clip_px.x == clip_px.x && ops.back().clip_px.y == clip_px.y &&
-                ops.back().clip_px.w == clip_px.w && ops.back().clip_px.h == clip_px.h) {
+            if (!ops.empty() && ops.back().kind == DrawOp::Quad && clip_eq(ops.back().clip, cs)) {
                 ops.back().vert_count += 6;
             } else {
-                ops.push_back({DrawOp::Quad, start, 6, clip_px, 0, false});
+                uint32_t slot = push_uniform_slot(cs, nullptr, nullptr, 0.0f);
+                ops.push_back({DrawOp::Quad, start, 6, slot, cs, 0, false, {}, {}});
             }
         } else if (cmd.kind == PrimitiveKind::TextureQuad || cmd.kind == PrimitiveKind::MsdfIcon) {
             bool is_msdf = (cmd.kind == PrimitiveKind::MsdfIcon);
-            uint64_t tid = is_msdf ? cmd.msdf_icon.texture.id : cmd.texture_quad.texture.id;
-            auto it = textures_.find(tid);
+            const TextureHandle& th = is_msdf ? cmd.msdf_icon.texture : cmd.tex_quad.texture;
+            if (!owns_texture(th)) continue;
+            auto it = textures_.find(th.id);
             if (it == textures_.end()) continue;
             uint32_t start = static_cast<uint32_t>(tverts.size());
-            float x = (is_msdf ? cmd.msdf_icon.bounds.x : cmd.texture_quad.bounds.x) * dpi_scale;
-            float y = (is_msdf ? cmd.msdf_icon.bounds.y : cmd.texture_quad.bounds.y) * dpi_scale;
-            float w = (is_msdf ? cmd.msdf_icon.bounds.w : cmd.texture_quad.bounds.w) * dpi_scale;
-            float h = (is_msdf ? cmd.msdf_icon.bounds.h : cmd.texture_quad.bounds.h) * dpi_scale;
-            Rect uvr = is_msdf ? cmd.msdf_icon.uv_rect : cmd.texture_quad.uv_rect;
-            Color tc = is_msdf ? cmd.msdf_icon.tint : cmd.texture_quad.tint;
+            float x = (is_msdf ? cmd.msdf_icon.bounds.x : cmd.tex_quad.bounds.x) * dpi_scale;
+            float y = (is_msdf ? cmd.msdf_icon.bounds.y : cmd.tex_quad.bounds.y) * dpi_scale;
+            float w = (is_msdf ? cmd.msdf_icon.bounds.w : cmd.tex_quad.bounds.w) * dpi_scale;
+            float h = (is_msdf ? cmd.msdf_icon.bounds.h : cmd.tex_quad.bounds.h) * dpi_scale;
+            Rect uvr = is_msdf ? cmd.msdf_icon.uv_rect : cmd.tex_quad.uv_rect;
+            Color tc = is_msdf ? cmd.msdf_icon.tint : cmd.tex_quad.tint;
             float tint[4] = {tc.r, tc.g, tc.b, tc.a};
+            float mode = is_msdf ? 1.0f : (cmd.tex_quad.alpha_mode == AlphaMode::Premultiplied ? 2.0f : 0.0f);
             float prm[4] = {is_msdf ? cmd.msdf_icon.px_range : 0.0f,
                             static_cast<float>(it->second.width), static_cast<float>(it->second.height),
-                            is_msdf ? 1.0f : 0.0f};
+                            mode};
             const float xy[6][2] = {{x, y}, {x + w, y}, {x, y + h}, {x + w, y}, {x + w, y + h}, {x, y + h}};
             const float uv[6][2] = {{uvr.x, uvr.y}, {uvr.right(), uvr.y}, {uvr.x, uvr.bottom()},
                                     {uvr.right(), uvr.y}, {uvr.right(), uvr.bottom()}, {uvr.x, uvr.bottom()}};
@@ -545,15 +739,60 @@ void WebGPUBackend::render(const Scene& scene, Color clear_color, float dpi_scal
                 std::memcpy(v.params, prm, sizeof(prm));
                 tverts.push_back(v);
             }
-            bool near = is_msdf ? false : cmd.texture_quad.nearest_filter;
+            bool near = is_msdf ? false : cmd.tex_quad.nearest_filter;
             DrawOp::Kind k = is_msdf ? DrawOp::Msdf : DrawOp::Tex;
-            if (!ops.empty() && ops.back().kind == k && ops.back().tex_id == tid && ops.back().nearest == near &&
-                ops.back().clip_px.x == clip_px.x && ops.back().clip_px.y == clip_px.y &&
-                ops.back().clip_px.w == clip_px.w && ops.back().clip_px.h == clip_px.h) {
+            if (!ops.empty() && ops.back().kind == k && ops.back().tex_id == th.id &&
+                ops.back().nearest == near && clip_eq(ops.back().clip, cs)) {
                 ops.back().vert_count += 6;
             } else {
-                ops.push_back({k, start, 6, clip_px, tid, near});
+                uint32_t slot = push_uniform_slot(cs, nullptr, nullptr, 0.0f);
+                ops.push_back({k, start, 6, slot, cs, th.id, near, {}, {}});
             }
+        } else if (cmd.kind == PrimitiveKind::CpuFramebuffer) {
+            const auto& v = cmd.cpu_fb.view;
+            if (!v.valid()) continue;
+            if (!cpu_upload_tex_.valid() || cpu_upload_tex_.width != v.width || cpu_upload_tex_.height != v.height) {
+                destroy_texture(cpu_upload_tex_);
+                cpu_upload_tex_ = create_rgba8_texture(v.width, v.height, nullptr);
+            }
+            if (!cpu_upload_tex_.valid()) continue;
+            update_rgba8_texture(cpu_upload_tex_, 0, 0, v.width, v.height, v.rgba8_pixels, v.stride_bytes);
+            uint32_t start = static_cast<uint32_t>(tverts.size());
+            float x = cmd.cpu_fb.bounds.x * dpi_scale, y = cmd.cpu_fb.bounds.y * dpi_scale;
+            float w = cmd.cpu_fb.bounds.w * dpi_scale, h = cmd.cpu_fb.bounds.h * dpi_scale;
+            float tint[4] = {1, 1, 1, 1};
+            float mode = (v.alpha_mode == AlphaMode::Premultiplied) ? 2.0f : 0.0f;
+            float prm[4] = {0, 0, 0, mode};
+            const float xy[6][2] = {{x, y}, {x + w, y}, {x, y + h}, {x + w, y}, {x + w, y + h}, {x, y + h}};
+            const float uv[6][2] = {{0, 0}, {1, 0}, {0, 1}, {1, 0}, {1, 1}, {0, 1}};
+            for (int i = 0; i < 6; ++i) {
+                TexVertex tv{};
+                tv.pos[0] = xy[i][0]; tv.pos[1] = xy[i][1];
+                tv.uv[0] = uv[i][0]; tv.uv[1] = uv[i][1];
+                std::memcpy(tv.tint, tint, sizeof(tint));
+                std::memcpy(tv.params, prm, sizeof(prm));
+                tverts.push_back(tv);
+            }
+            uint32_t slot = push_uniform_slot(cs, nullptr, nullptr, 0.0f);
+            ops.push_back({DrawOp::Tex, start, 6, slot, cs, cpu_upload_tex_.id, false, {}, {}});
+        } else if (cmd.kind == PrimitiveKind::Line) {
+            uint32_t start = static_cast<uint32_t>(lverts.size() / 2);
+            float ax = cmd.line.p0.x * dpi_scale, ay = cmd.line.p0.y * dpi_scale;
+            float bx = cmd.line.p1.x * dpi_scale, by = cmd.line.p1.y * dpi_scale;
+            float thick = std::max(1.0f, cmd.line.thickness * dpi_scale);
+            float pad = thick + 2.0f;
+            float x0 = std::min(ax, bx) - pad, y0 = std::min(ay, by) - pad;
+            float x1 = std::max(ax, bx) + pad, y1 = std::max(ay, by) + pad;
+            const float v12[12] = {x0, y0, x1, y0, x0, y1, x1, y0, x1, y1, x0, y1};
+            lverts.insert(lverts.end(), v12, v12 + 12);
+            float seg[4] = {ax, ay, bx, by};
+            float col[4] = {cmd.line.color.r, cmd.line.color.g, cmd.line.color.b, cmd.line.color.a};
+            uint32_t slot = push_uniform_slot(cs, seg, col, thick);
+            ops.push_back({DrawOp::Line, start, 6, slot, cs, 0, false, {}, {}});
+        } else if (cmd.kind == PrimitiveKind::CustomGpuDraw && cmd.custom_draw) {
+            Rect b_px{cmd.custom_bounds.x * dpi_scale, cmd.custom_bounds.y * dpi_scale,
+                      cmd.custom_bounds.w * dpi_scale, cmd.custom_bounds.h * dpi_scale};
+            ops.push_back({DrawOp::Custom, 0, 0, 0, cs, 0, false, cmd.custom_draw, b_px});
         }
     }
 
@@ -569,13 +808,10 @@ void WebGPUBackend::render(const Scene& scene, Color clear_color, float dpi_scal
         }
     };
 
-    Uniforms u{};
-    u.viewport[0] = static_cast<float>(width_);
-    u.viewport[1] = static_cast<float>(height_);
-    u.clip_rect[2] = static_cast<float>(width_);
-    u.clip_rect[3] = static_cast<float>(height_);
-    wgpuQueueWriteBuffer(queue_, uniform_buf_, 0, &u, sizeof(u));
-
+    if (!uniform_staging.empty()) {
+        ensure_uniform_capacity(uniform_staging.size() / kUniformStride);
+        wgpuQueueWriteBuffer(queue_, uniform_buf_, 0, uniform_staging.data(), uniform_staging.size());
+    }
     if (!qverts.empty()) {
         size_t bytes = qverts.size() * sizeof(QuadVertex);
         ensure_vb(quad_vb_, quad_vb_cap_, bytes);
@@ -586,7 +822,13 @@ void WebGPUBackend::render(const Scene& scene, Color clear_color, float dpi_scal
         ensure_vb(tex_vb_, tex_vb_cap_, bytes);
         wgpuQueueWriteBuffer(queue_, tex_vb_, 0, tverts.data(), bytes);
     }
+    if (!lverts.empty()) {
+        size_t bytes = lverts.size() * sizeof(float);
+        ensure_vb(line_vb_, line_vb_cap_, bytes);
+        wgpuQueueWriteBuffer(queue_, line_vb_, 0, lverts.data(), bytes);
+    }
 
+    float ca_a = clear_color.a > 0.0f ? clear_color.a : 1.0f;
     WGPUCommandEncoderDescriptor ced{};
     WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(device_, &ced);
 
@@ -594,37 +836,50 @@ void WebGPUBackend::render(const Scene& scene, Color clear_color, float dpi_scal
     ca.view = backbuffer;
     ca.loadOp = WGPULoadOp_Clear;
     ca.storeOp = WGPUStoreOp_Store;
-    ca.clearValue = {clear_color.r, clear_color.g, clear_color.b, 1.0};
+    ca.clearValue = {clear_color.r * ca_a, clear_color.g * ca_a, clear_color.b * ca_a, ca_a};
     WGPURenderPassDescriptor rpd{};
     rpd.colorAttachmentCount = 1;
     rpd.colorAttachments = &ca;
 
     WGPURenderPassEncoder pass = wgpuCommandEncoderBeginRenderPass(enc, &rpd);
+    active_pass_ = pass;
     wgpuRenderPassEncoderSetViewport(pass, 0, 0, static_cast<float>(width_), static_cast<float>(height_), 0.0f, 1.0f);
-    wgpuRenderPassEncoderSetBindGroup(pass, 0, uniform_bg_, 0, nullptr);
 
     for (const auto& op : ops) {
-        int sx = std::max(0, static_cast<int>(std::floor(op.clip_px.x)));
-        int sy = std::max(0, static_cast<int>(std::floor(op.clip_px.y)));
-        int sx2 = std::min(width_, static_cast<int>(std::ceil(op.clip_px.right())));
-        int sy2 = std::min(height_, static_cast<int>(std::ceil(op.clip_px.bottom())));
+        int sx = std::max(0, static_cast<int>(std::floor(op.clip.scissor.x)));
+        int sy = std::max(0, static_cast<int>(std::floor(op.clip.scissor.y)));
+        int sx2 = std::min(width_, static_cast<int>(std::ceil(op.clip.scissor.right())));
+        int sy2 = std::min(height_, static_cast<int>(std::ceil(op.clip.scissor.bottom())));
         if (sx2 <= sx || sy2 <= sy) continue;
         wgpuRenderPassEncoderSetScissorRect(pass, static_cast<uint32_t>(sx), static_cast<uint32_t>(sy),
                                             static_cast<uint32_t>(sx2 - sx), static_cast<uint32_t>(sy2 - sy));
+        if (op.kind == DrawOp::Custom) {
+            op.custom_cb(*this, op.custom_bounds_px, op.clip.scissor);
+            wgpuRenderPassEncoderSetViewport(pass, 0, 0, static_cast<float>(width_), static_cast<float>(height_), 0.0f, 1.0f);
+            continue;
+        }
+        uint32_t dyn_off = op.uniform_slot * static_cast<uint32_t>(kUniformStride);
+        wgpuRenderPassEncoderSetBindGroup(pass, 0, uniform_bg_, 1, &dyn_off);
+
         if (op.kind == DrawOp::Quad && quad_vb_) {
             wgpuRenderPassEncoderSetPipeline(pass, quad_pipeline_);
             wgpuRenderPassEncoderSetVertexBuffer(pass, 0, quad_vb_, 0, qverts.size() * sizeof(QuadVertex));
             wgpuRenderPassEncoderDraw(pass, op.vert_count, 1, op.first_vert, 0);
-        } else if (tex_vb_) {
+        } else if ((op.kind == DrawOp::Tex || op.kind == DrawOp::Msdf) && tex_vb_) {
             auto it = textures_.find(op.tex_id);
             if (it == textures_.end()) continue;
             wgpuRenderPassEncoderSetPipeline(pass, op.kind == DrawOp::Msdf ? msdf_pipeline_ : tex_pipeline_);
             wgpuRenderPassEncoderSetBindGroup(pass, 1, op.nearest ? it->second.bind_nearest : it->second.bind_linear, 0, nullptr);
             wgpuRenderPassEncoderSetVertexBuffer(pass, 0, tex_vb_, 0, tverts.size() * sizeof(TexVertex));
             wgpuRenderPassEncoderDraw(pass, op.vert_count, 1, op.first_vert, 0);
+        } else if (op.kind == DrawOp::Line && line_vb_) {
+            wgpuRenderPassEncoderSetPipeline(pass, line_pipeline_);
+            wgpuRenderPassEncoderSetVertexBuffer(pass, 0, line_vb_, 0, lverts.size() * sizeof(float));
+            wgpuRenderPassEncoderDraw(pass, op.vert_count, 1, op.first_vert, 0);
         }
     }
 
+    active_pass_ = nullptr;
     wgpuRenderPassEncoderEnd(pass);
     wgpuRenderPassEncoderRelease(pass);
 
@@ -637,7 +892,6 @@ void WebGPUBackend::render(const Scene& scene, Color clear_color, float dpi_scal
 }
 
 Status WebGPUBackend::present(bool) {
-    // Browser WebGPU swapchain presents automatically at end of requestAnimationFrame
     return Status::Ok();
 }
 
@@ -675,7 +929,7 @@ TextureHandle WebGPUBackend::create_rgba8_texture(int width, int height, const u
 
     uint64_t id = next_tex_id_++;
     textures_[id] = entry;
-    TextureHandle h{id, entry.view, width, height};
+    TextureHandle h{id, entry.view, width, height, device_epoch()};
     if (initial_rgba8) {
         update_rgba8_texture(h, 0, 0, width, height, initial_rgba8, width * 4);
     }
@@ -684,27 +938,52 @@ TextureHandle WebGPUBackend::create_rgba8_texture(int width, int height, const u
 
 bool WebGPUBackend::update_rgba8_texture(TextureHandle tex, int x, int y, int w, int h,
                                          const uint8_t* rgba8, int stride_bytes) {
+    if (!owns_texture(tex) || !queue_ || !rgba8 || w <= 0 || h <= 0) return false;
     auto it = textures_.find(tex.id);
-    if (it == textures_.end() || !queue_ || !rgba8 || w <= 0 || h <= 0) return false;
+    if (it == textures_.end()) return false;
+
+    int eff_stride = stride_bytes > 0 ? stride_bytes : (w * 4);
+    int x0 = std::max(0, x);
+    int y0 = std::max(0, y);
+    int x1 = std::min(it->second.width, x + w);
+    int y1 = std::min(it->second.height, y + h);
+    if (x1 <= x0 || y1 <= y0) return false;
+    int rw = x1 - x0;
+    int rh = y1 - y0;
+    const uint8_t* src_base = rgba8 + static_cast<size_t>(y0 - y) * eff_stride + static_cast<size_t>(x0 - x) * 4;
+
     WGPUImageCopyTexture dst{};
     dst.texture = it->second.texture;
-    dst.origin = {static_cast<uint32_t>(std::max(0, x)), static_cast<uint32_t>(std::max(0, y)), 0};
+    dst.origin = {static_cast<uint32_t>(x0), static_cast<uint32_t>(y0), 0};
     WGPUTextureDataLayout layout{};
-    layout.bytesPerRow = static_cast<uint32_t>(stride_bytes > 0 ? stride_bytes : w * 4);
-    layout.rowsPerImage = static_cast<uint32_t>(h);
-    WGPUExtent3D extent{static_cast<uint32_t>(w), static_cast<uint32_t>(h), 1};
-    wgpuQueueWriteTexture(queue_, &dst, rgba8, static_cast<size_t>(layout.bytesPerRow) * h, &layout, &extent);
+    layout.bytesPerRow = static_cast<uint32_t>(rw * 4);
+    layout.rowsPerImage = static_cast<uint32_t>(rh);
+    WGPUExtent3D extent{static_cast<uint32_t>(rw), static_cast<uint32_t>(rh), 1};
+
+    if (eff_stride == rw * 4) {
+        wgpuQueueWriteTexture(queue_, &dst, src_base, static_cast<size_t>(rw) * rh * 4, &layout, &extent);
+    } else {
+        std::vector<uint8_t> packed(static_cast<size_t>(rw) * rh * 4);
+        for (int row = 0; row < rh; ++row) {
+            std::memcpy(packed.data() + static_cast<size_t>(row) * rw * 4,
+                        src_base + static_cast<size_t>(row) * eff_stride,
+                        static_cast<size_t>(rw) * 4);
+        }
+        wgpuQueueWriteTexture(queue_, &dst, packed.data(), packed.size(), &layout, &extent);
+    }
     return true;
 }
 
 void WebGPUBackend::destroy_texture(TextureHandle& tex) {
-    auto it = textures_.find(tex.id);
-    if (it != textures_.end()) {
-        if (it->second.bind_linear)  wgpuBindGroupRelease(it->second.bind_linear);
-        if (it->second.bind_nearest) wgpuBindGroupRelease(it->second.bind_nearest);
-        if (it->second.view)         wgpuTextureViewRelease(it->second.view);
-        if (it->second.texture)      wgpuTextureRelease(it->second.texture);
-        textures_.erase(it);
+    if (owns_texture(tex)) {
+        auto it = textures_.find(tex.id);
+        if (it != textures_.end()) {
+            if (it->second.bind_linear)  wgpuBindGroupRelease(it->second.bind_linear);
+            if (it->second.bind_nearest) wgpuBindGroupRelease(it->second.bind_nearest);
+            if (it->second.view)         wgpuTextureViewRelease(it->second.view);
+            if (it->second.texture)      wgpuTextureRelease(it->second.texture);
+            textures_.erase(it);
+        }
     }
     tex = {};
 }

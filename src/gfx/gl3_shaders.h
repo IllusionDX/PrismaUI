@@ -3,7 +3,8 @@
 namespace pui::gl3_shaders {
 
 // Pure GLSL 1.30 (OpenGL 3.0+) shaders shared across Windows (WGL) and Linux (GLX/EGL).
-// Premultiplied Alpha + Rounded SDF Clip + 4-corner SDF + Analytical Shadows + IGN Dither + MSDF.
+// Supports dual nested rounded SDF clip intersection, premultiplied vs straight alpha textures,
+// 4-corner SDF quads, analytical shadows, IGN micro-dither, and median-of-3 MSDF icons.
 
 inline constexpr const char* kQuadVS = R"GLSL(
 #version 130
@@ -61,6 +62,8 @@ flat in vec4 vParams;
 
 uniform vec4 uClipRect;
 uniform vec4 uClipRadii;
+uniform vec4 uOuterClipRect;
+uniform vec4 uOuterClipRadii;
 
 out vec4 oColor;
 
@@ -74,17 +77,22 @@ float sdRoundedBox4(vec2 p, vec2 b, vec4 r) {
 
 float ignDither(vec2 pixelPos) {
     vec3 magic = vec3(0.06711056, 0.00583715, 52.9829189);
-    float n = fract(magic.z * fract(dot(pixelPos, magic.xy)));
+    float n = fract(magic.z * fract(dot(floor(pixelPos), magic.xy)));
     return (n - 0.5) / 255.0;
 }
 
-float roundedClipAlpha(vec2 screenPx) {
-    float maxR = max(max(uClipRadii.x, uClipRadii.y), max(uClipRadii.z, uClipRadii.w));
+float singleClipAlpha(vec2 screenPx, vec4 crect, vec4 cradii) {
+    float maxR = max(max(cradii.x, cradii.y), max(cradii.z, cradii.w));
     if (maxR <= 0.25) return 1.0;
-    vec2 halfSize = uClipRect.zw * 0.5;
-    vec2 center = uClipRect.xy + halfSize;
-    float d = sdRoundedBox4(screenPx - center, halfSize, uClipRadii);
+    vec2 halfSize = crect.zw * 0.5;
+    vec2 center = crect.xy + halfSize;
+    float d = sdRoundedBox4(screenPx - center, halfSize, cradii);
     return clamp(0.5 - d / 0.75, 0.0, 1.0);
+}
+
+float roundedClipAlpha(vec2 screenPx) {
+    return singleClipAlpha(screenPx, uClipRect, uClipRadii) *
+           singleClipAlpha(screenPx, uOuterClipRect, uOuterClipRadii);
 }
 
 void main() {
@@ -168,6 +176,8 @@ flat in vec4 vParams;
 uniform sampler2D uTex;
 uniform vec4 uClipRect;
 uniform vec4 uClipRadii;
+uniform vec4 uOuterClipRect;
+uniform vec4 uOuterClipRadii;
 
 out vec4 oColor;
 
@@ -179,19 +189,29 @@ float sdRoundedBox4(vec2 p, vec2 b, vec4 r) {
     return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - rad;
 }
 
-float roundedClipAlpha(vec2 screenPx) {
-    float maxR = max(max(uClipRadii.x, uClipRadii.y), max(uClipRadii.z, uClipRadii.w));
+float singleClipAlpha(vec2 screenPx, vec4 crect, vec4 cradii) {
+    float maxR = max(max(cradii.x, cradii.y), max(cradii.z, cradii.w));
     if (maxR <= 0.25) return 1.0;
-    vec2 halfSize = uClipRect.zw * 0.5;
-    vec2 center = uClipRect.xy + halfSize;
-    float d = sdRoundedBox4(screenPx - center, halfSize, uClipRadii);
+    vec2 halfSize = crect.zw * 0.5;
+    vec2 center = crect.xy + halfSize;
+    float d = sdRoundedBox4(screenPx - center, halfSize, cradii);
     return clamp(0.5 - d / 0.75, 0.0, 1.0);
 }
 
 void main() {
-    float clipA = roundedClipAlpha(vScreenPx);
+    float clipA = singleClipAlpha(vScreenPx, uClipRect, uClipRadii) *
+                  singleClipAlpha(vScreenPx, uOuterClipRect, uOuterClipRadii);
     if (clipA <= 0.001) discard;
-    vec4 t = texture(uTex, vUv) * vTint;
+    vec4 texel = texture(uTex, vUv);
+    if (vParams.w > 1.5) {
+        // Premultiplied source texture (vParams.w == 2.0): scale by tint.a * clipA without re-multiplying by texel.a
+        float scale = vTint.a * clipA;
+        vec4 outC = vec4(texel.rgb * vTint.rgb * scale, texel.a * scale);
+        if (outC.a <= 0.001 && dot(outC.rgb, outC.rgb) <= 0.00001) discard;
+        oColor = outC;
+        return;
+    }
+    vec4 t = texel * vTint;
     float a = t.a * clipA;
     if (a <= 0.001) discard;
     oColor = vec4(t.rgb * a, a);
@@ -208,6 +228,8 @@ flat in vec4 vParams;
 uniform sampler2D uTex;
 uniform vec4 uClipRect;
 uniform vec4 uClipRadii;
+uniform vec4 uOuterClipRect;
+uniform vec4 uOuterClipRadii;
 
 out vec4 oColor;
 
@@ -219,12 +241,12 @@ float sdRoundedBox4(vec2 p, vec2 b, vec4 r) {
     return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - rad;
 }
 
-float roundedClipAlpha(vec2 screenPx) {
-    float maxR = max(max(uClipRadii.x, uClipRadii.y), max(uClipRadii.z, uClipRadii.w));
+float singleClipAlpha(vec2 screenPx, vec4 crect, vec4 cradii) {
+    float maxR = max(max(cradii.x, cradii.y), max(cradii.z, cradii.w));
     if (maxR <= 0.25) return 1.0;
-    vec2 halfSize = uClipRect.zw * 0.5;
-    vec2 center = uClipRect.xy + halfSize;
-    float d = sdRoundedBox4(screenPx - center, halfSize, uClipRadii);
+    vec2 halfSize = crect.zw * 0.5;
+    vec2 center = crect.xy + halfSize;
+    float d = sdRoundedBox4(screenPx - center, halfSize, cradii);
     return clamp(0.5 - d / 0.75, 0.0, 1.0);
 }
 
@@ -233,7 +255,8 @@ float median3(float r, float g, float b) {
 }
 
 void main() {
-    float clipA = roundedClipAlpha(vScreenPx);
+    float clipA = singleClipAlpha(vScreenPx, uClipRect, uClipRadii) *
+                  singleClipAlpha(vScreenPx, uOuterClipRect, uOuterClipRadii);
     if (clipA <= 0.001) discard;
     vec3 msd = texture(uTex, vUv).rgb;
     float sd = median3(msd.r, msd.g, msd.b);
@@ -266,6 +289,8 @@ uniform vec4 uColor;
 uniform float uThickness;
 uniform vec4 uClipRect;
 uniform vec4 uClipRadii;
+uniform vec4 uOuterClipRect;
+uniform vec4 uOuterClipRadii;
 out vec4 oColor;
 
 float sdRoundedBox4(vec2 p, vec2 b, vec4 r) {
@@ -276,15 +301,19 @@ float sdRoundedBox4(vec2 p, vec2 b, vec4 r) {
     return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - rad;
 }
 
+float singleClipAlpha(vec2 screenPx, vec4 crect, vec4 cradii) {
+    float maxR = max(max(cradii.x, cradii.y), max(cradii.z, cradii.w));
+    if (maxR <= 0.25) return 1.0;
+    vec2 halfSize = crect.zw * 0.5;
+    vec2 center = crect.xy + halfSize;
+    float d = sdRoundedBox4(screenPx - center, halfSize, cradii);
+    return clamp(0.5 - d / 0.75, 0.0, 1.0);
+}
+
 void main() {
-    float clipA = 1.0;
-    float maxR = max(max(uClipRadii.x, uClipRadii.y), max(uClipRadii.z, uClipRadii.w));
-    if (maxR > 0.25) {
-        vec2 halfSize = uClipRect.zw * 0.5;
-        vec2 center = uClipRect.xy + halfSize;
-        clipA = clamp(0.5 - sdRoundedBox4(vScreenPx - center, halfSize, uClipRadii) / 0.75, 0.0, 1.0);
-        if (clipA <= 0.001) discard;
-    }
+    float clipA = singleClipAlpha(vScreenPx, uClipRect, uClipRadii) *
+                  singleClipAlpha(vScreenPx, uOuterClipRect, uOuterClipRadii);
+    if (clipA <= 0.001) discard;
     vec2 a = uSeg.xy, b = uSeg.zw;
     vec2 ab = b - a;
     float t = clamp(dot(vScreenPx - a, ab) / max(dot(ab, ab), 1e-5), 0.0, 1.0);

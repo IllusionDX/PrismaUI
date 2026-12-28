@@ -63,6 +63,7 @@ std::unique_ptr<PlatformWindow> create_platform_window() {
 }
 
 std::unique_ptr<Renderer> create_platform_renderer(PlatformWindow& window, PreferredBackend preferred) {
+    (void)preferred;
 #ifdef PRISMAUI_HAS_WAYLAND
     if (auto* wl = dynamic_cast<WaylandWindow*>(&window)) {
 #ifdef PRISMAUI_HAS_EGL

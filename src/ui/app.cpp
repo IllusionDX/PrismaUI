@@ -2,9 +2,14 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <memory>
 #include <mutex>
+#include <unordered_set>
 #include <vector>
+#if defined(__unix__) || defined(__APPLE__)
+#include <poll.h>
+#endif
 #include "prismaui/core/animation.h"
 #include "prismaui/gfx/scene.h"
 #include "prismaui/input/actions.h"
@@ -25,6 +30,7 @@ struct UiSurface::Impl final : public Window {
     WindowOptions opts{};
     RenderRootFn render_fn;
     FileDropHandler file_drop_fn;
+    DeviceLostHandler device_lost_fn;
 
     LayoutTree layout;
     HitboxRegistry hitboxes;
@@ -35,11 +41,20 @@ struct UiSurface::Impl final : public Window {
     std::mutex task_mutex;
     std::vector<std::function<void()>> pending_tasks;
 
-    Vec2 mouse_pos{};
+    Vec2 mouse_pos{-10000.0f, -10000.0f};
     uint64_t captured_id = 0;
     uint64_t pressed_id = 0;
     uint64_t focused_id_val = 0;
     bool focus_visible_val = false;
+    uint32_t current_device_epoch = 1;
+    std::unordered_set<uint64_t> prev_hovered_ids;
+
+    // Multi-click (double/triple click) tracking
+    std::chrono::steady_clock::time_point last_click_time{};
+    Vec2 last_click_pos{};
+    MouseButton last_click_button = MouseButton::Left;
+    uint32_t click_streak = 0;
+
     float last_dpi_scale = 1.0f;
     bool needs_redraw = true;
     Status last_status = Status::Ok();
@@ -50,7 +65,7 @@ struct UiSurface::Impl final : public Window {
     }
 
     Size viewport_size() const override {
-        float s = plat->dpi_scale();
+        float s = std::max(0.5f, plat->dpi_scale());
         return {static_cast<float>(plat->phys_width()) / s,
                 static_cast<float>(plat->phys_height()) / s};
     }
@@ -111,6 +126,7 @@ struct UiSurface::Impl final : public Window {
     }
 
     void on_file_drop(FileDropHandler handler) override { file_drop_fn = std::move(handler); }
+    void on_device_lost(DeviceLostHandler handler) override { device_lost_fn = std::move(handler); }
     std::string clipboard_text() const override { return plat->clipboard_text(); }
     void set_clipboard_text(std::string_view text) override { plat->set_clipboard_text(text); }
     std::optional<std::string> open_file_dialog(const FileDialogOptions& opts_dlg) const override {
@@ -127,6 +143,7 @@ struct UiSurface::Impl final : public Window {
             log(LogLevel::Error, last_status.message);
             return false;
         }
+        renderer->gpu().set_device_epoch(current_device_epoch);
         log(LogLevel::Info, std::string("Renderer initialized: ") + renderer->gpu().backend_name());
         font_rasterizer = create_platform_font_rasterizer();
         if (font_rasterizer) {
@@ -142,18 +159,55 @@ struct UiSurface::Impl final : public Window {
         last_status = err;
         log(LogLevel::Warning, "GPU device lost; degrading cleanly to Software backend");
         if (renderer && renderer->gpu().backend_kind() == GpuBackendKind::Software) return;
+
+        glyph_cache.reset();
         auto soft = create_platform_renderer(*plat, PreferredBackend::Software);
         if (!soft) {
             last_status = Status::error(StatusCode::GraphicsError, "Fallback to Software backend failed");
             log(LogLevel::Error, last_status.message);
             return;
         }
+        ++current_device_epoch;
+        soft->gpu().set_device_epoch(current_device_epoch);
         renderer = std::move(soft);
         if (font_rasterizer) {
             glyph_cache = std::make_unique<GlyphCache>(*font_rasterizer, renderer->gpu(), 1024);
         }
+        if (device_lost_fn) {
+            device_lost_fn(*this);
+        }
         needs_redraw = true;
         log(LogLevel::Info, std::string("Recovered with backend: ") + renderer->gpu().backend_name());
+    }
+
+    std::string resolve_active_key_context() const {
+        if (focused_id_val != 0) {
+            if (const Hitbox* fhb = hitboxes.find_by_id(focused_id_val)) {
+                if (!fhb->key_context.empty()) return fhb->key_context;
+            }
+        }
+        std::vector<const Hitbox*> stack;
+        hitboxes.hits_at(mouse_pos, stack);
+        for (const Hitbox* hb : stack) {
+            if (!hb->key_context.empty()) return hb->key_context;
+        }
+        return {};
+    }
+
+    uint32_t update_click_streak(Vec2 pos, MouseButton btn) {
+        auto now = std::chrono::steady_clock::now();
+        float dx = pos.x - last_click_pos.x;
+        float dy = pos.y - last_click_pos.y;
+        auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - last_click_time).count();
+        if (click_streak > 0 && btn == last_click_button && elapsed_ms <= 400 && (dx * dx + dy * dy) <= 36.0f) {
+            ++click_streak;
+        } else {
+            click_streak = 1;
+        }
+        last_click_time = now;
+        last_click_pos = pos;
+        last_click_button = btn;
+        return click_streak;
     }
 
     PlatformWindowCallbacks make_callbacks() {
@@ -181,30 +235,47 @@ struct UiSurface::Impl final : public Window {
         cbs.on_mouse_down = [this](MouseDownEvent& ev) {
             mouse_pos = ev.position;
             pressed_id = 0;
-            if (const Hitbox* hb = hitboxes.top_hit(ev.position)) {
+            ev.click_count = update_click_streak(ev.position, ev.button);
+
+            std::vector<const Hitbox*> stack;
+            hitboxes.hits_at(ev.position, stack);
+
+            if (!stack.empty()) {
+                bool focus_set = false;
+                for (const Hitbox* hb : stack) {
+                    if (ev.button == MouseButton::Left && pressed_id == 0 &&
+                        (hb->on_click || hb->on_mouse_down || hb->on_pointer || hb->tab_stop)) {
+                        pressed_id = hb->id;
+                    }
+                    if (ev.button == MouseButton::Left && !focus_set && hb->tab_stop && hb->id != 0) {
+                        focused_id_val = hb->id;
+                        focus_set = true;
+                    }
+                    if (hb->on_pointer) {
+                        PointerEvent pe{};
+                        pe.pointer_id = 0;
+                        pe.pointer_type = PointerType::Mouse;
+                        pe.action = PointerAction::Down;
+                        pe.is_primary = true;
+                        pe.button = ev.button;
+                        pe.buttons_mask = (ev.button == MouseButton::Left) ? pointer_buttons::Left
+                                        : (ev.button == MouseButton::Right) ? pointer_buttons::Right : pointer_buttons::Middle;
+                        pe.sample.position = ev.position;
+                        pe.sample.pressure = 1.0f;
+                        pe.coalesced.push_back(pe.sample);
+                        pe.mods = ev.mods;
+                        hb->on_pointer(pe);
+                        ev.handled = pe.handled;
+                    }
+                    if (!ev.handled && hb->on_mouse_down) {
+                        hb->on_mouse_down(ev);
+                    }
+                    if (ev.handled || hb->on_click) break;
+                }
                 if (ev.button == MouseButton::Left) {
-                    pressed_id = hb->id;
-                    if (hb->tab_stop && hb->id != 0) focused_id_val = hb->id;
-                    else focused_id_val = 0;
-                    focus_visible_val = false; // Mouse clicks never show keyboard focus ring
+                    if (!focus_set) focused_id_val = 0;
+                    focus_visible_val = false;
                 }
-                if (hb->on_pointer) {
-                    PointerEvent pe{};
-                    pe.pointer_id = 0;
-                    pe.pointer_type = PointerType::Mouse;
-                    pe.action = PointerAction::Down;
-                    pe.is_primary = true;
-                    pe.button = ev.button;
-                    pe.buttons_mask = (ev.button == MouseButton::Left) ? pointer_buttons::Left
-                                    : (ev.button == MouseButton::Right) ? pointer_buttons::Right : pointer_buttons::Middle;
-                    pe.sample.position = ev.position;
-                    pe.sample.pressure = 1.0f;
-                    pe.coalesced.push_back(pe.sample);
-                    pe.mods = ev.mods;
-                    hb->on_pointer(pe);
-                    ev.handled = pe.handled;
-                }
-                if (!ev.handled && hb->on_mouse_down) hb->on_mouse_down(ev);
             } else if (ev.button == MouseButton::Left) {
                 focused_id_val = 0;
                 focus_visible_val = false;
@@ -214,28 +285,94 @@ struct UiSurface::Impl final : public Window {
         };
         cbs.on_mouse_move = [this](MouseMoveEvent& ev) {
             mouse_pos = ev.position;
-            const Hitbox* target = captured_id ? hitboxes.find_by_id(captured_id) : hitboxes.top_hit(ev.position);
-            if (target) {
-                if (target->on_pointer) {
-                    PointerEvent pe{};
-                    pe.pointer_id = 0;
-                    pe.pointer_type = PointerType::Mouse;
-                    pe.action = PointerAction::Move;
-                    pe.is_primary = true;
-                    if (ev.left_down)   pe.buttons_mask |= pointer_buttons::Left;
-                    if (ev.right_down)  pe.buttons_mask |= pointer_buttons::Right;
-                    if (ev.middle_down) pe.buttons_mask |= pointer_buttons::Middle;
-                    pe.sample.position = ev.position;
-                    pe.sample.pressure = ev.left_down ? 1.0f : 0.0f;
-                    pe.coalesced.push_back(pe.sample);
-                    pe.mods = ev.mods;
-                    target->on_pointer(pe);
-                    ev.handled = pe.handled;
+            bool handler_fired = false;
+
+            if (captured_id != 0) {
+                if (const Hitbox* target = hitboxes.find_by_id(captured_id)) {
+                    if (target->on_pointer) {
+                        PointerEvent pe{};
+                        pe.pointer_id = 0;
+                        pe.pointer_type = PointerType::Mouse;
+                        pe.action = PointerAction::Move;
+                        pe.is_primary = true;
+                        if (ev.left_down)   pe.buttons_mask |= pointer_buttons::Left;
+                        if (ev.right_down)  pe.buttons_mask |= pointer_buttons::Right;
+                        if (ev.middle_down) pe.buttons_mask |= pointer_buttons::Middle;
+                        pe.sample.position = ev.position;
+                        pe.sample.pressure = ev.left_down ? 1.0f : 0.0f;
+                        pe.coalesced.push_back(pe.sample);
+                        pe.mods = ev.mods;
+                        target->on_pointer(pe);
+                        ev.handled = pe.handled;
+                        handler_fired = true;
+                    }
+                    if (!ev.handled && target->on_mouse_move) {
+                        target->on_mouse_move(ev);
+                        handler_fired = true;
+                    }
                 }
-                if (!ev.handled && target->on_mouse_move) target->on_mouse_move(ev);
+            } else {
+                std::vector<const Hitbox*> stack;
+                hitboxes.hits_at(ev.position, stack);
+                for (const Hitbox* target : stack) {
+                    if (target->on_pointer) {
+                        PointerEvent pe{};
+                        pe.pointer_id = 0;
+                        pe.pointer_type = PointerType::Mouse;
+                        pe.action = PointerAction::Move;
+                        pe.is_primary = true;
+                        if (ev.left_down)   pe.buttons_mask |= pointer_buttons::Left;
+                        if (ev.right_down)  pe.buttons_mask |= pointer_buttons::Right;
+                        if (ev.middle_down) pe.buttons_mask |= pointer_buttons::Middle;
+                        pe.sample.position = ev.position;
+                        pe.sample.pressure = ev.left_down ? 1.0f : 0.0f;
+                        pe.coalesced.push_back(pe.sample);
+                        pe.mods = ev.mods;
+                        target->on_pointer(pe);
+                        ev.handled = pe.handled;
+                        handler_fired = true;
+                    }
+                    if (!ev.handled && target->on_mouse_move) {
+                        target->on_mouse_move(ev);
+                        handler_fired = true;
+                    }
+                    if (ev.handled) break;
+                }
             }
-            needs_redraw = true;
-            if (plat->is_embedded()) plat->invalidate();
+
+            hitboxes.resolve_hover(mouse_pos, captured_id);
+            const auto& curr_hovered = hitboxes.hovered_ids();
+            const bool hover_changed = (curr_hovered != prev_hovered_ids);
+
+            if (hover_changed) {
+                for (uint64_t old_id : prev_hovered_ids) {
+                    if (curr_hovered.find(old_id) == curr_hovered.end()) {
+                        if (const Hitbox* h = hitboxes.find_by_id(old_id)) {
+                            if (h->on_mouse_leave) h->on_mouse_leave();
+                        }
+                    }
+                }
+                for (uint64_t new_id : curr_hovered) {
+                    if (prev_hovered_ids.find(new_id) == prev_hovered_ids.end()) {
+                        if (const Hitbox* h = hitboxes.find_by_id(new_id)) {
+                            if (h->on_mouse_enter) h->on_mouse_enter();
+                        }
+                    }
+                }
+                prev_hovered_ids = curr_hovered;
+            }
+
+            if (const Hitbox* active = captured_id ? hitboxes.find_by_id(captured_id) : hitboxes.top_hit(mouse_pos)) {
+                plat->set_cursor(active->cursor);
+            } else {
+                plat->set_cursor(CursorKind::Default);
+            }
+
+            // Smart mouse-move coalescing: redraw ONLY when hover state changed, capture active, or handler ran!
+            if (hover_changed || captured_id != 0 || handler_fired) {
+                needs_redraw = true;
+                if (plat->is_embedded()) plat->invalidate();
+            }
         };
         cbs.on_mouse_up = [this](MouseUpEvent& ev) {
             mouse_pos = ev.position;
@@ -259,10 +396,14 @@ struct UiSurface::Impl final : public Window {
             }
 
             if (ev.button == MouseButton::Left && pressed_id != 0) {
-                const Hitbox* top = hitboxes.top_hit(ev.position);
-                if (top && top->id == pressed_id && top->on_click) {
-                    ClickEvent ce{ev.position, ev.mods, false};
-                    top->on_click(ce, *this);
+                std::vector<const Hitbox*> stack;
+                hitboxes.hits_at(ev.position, stack);
+                for (const Hitbox* hb : stack) {
+                    if (hb->id == pressed_id && hb->on_click) {
+                        ClickEvent ce{ev.position, ev.mods, false, std::max(1u, click_streak)};
+                        hb->on_click(ce, *this);
+                        break;
+                    }
                 }
             }
             pressed_id = 0;
@@ -276,15 +417,15 @@ struct UiSurface::Impl final : public Window {
             if (target && target->on_pointer) {
                 target->on_pointer(ev);
             }
-            // Fall through to standard mouse/click handlers for primary pen/touch on regular UI controls
             if (!ev.handled && ev.is_primary) {
                 if (ev.action == PointerAction::Down) {
+                    uint32_t streak = update_click_streak(ev.sample.position, ev.button);
                     pressed_id = target ? target->id : 0;
                     if (target && target->tab_stop && target->id != 0) focused_id_val = target->id;
                     else focused_id_val = 0;
                     focus_visible_val = false;
                     if (target && target->on_mouse_down) {
-                        MouseDownEvent me{ev.sample.position, ev.button, ev.mods, false};
+                        MouseDownEvent me{ev.sample.position, ev.button, ev.mods, streak, false};
                         target->on_mouse_down(me);
                     }
                 } else if (ev.action == PointerAction::Move) {
@@ -303,10 +444,14 @@ struct UiSurface::Impl final : public Window {
                         target->on_mouse_up(me);
                     }
                     if (ev.action == PointerAction::Up && ev.button == MouseButton::Left && pressed_id != 0) {
-                        const Hitbox* top = hitboxes.top_hit(ev.sample.position);
-                        if (top && top->id == pressed_id && top->on_click) {
-                            ClickEvent ce{ev.sample.position, ev.mods, false};
-                            top->on_click(ce, *this);
+                        std::vector<const Hitbox*> stack;
+                        hitboxes.hits_at(ev.sample.position, stack);
+                        for (const Hitbox* hb : stack) {
+                            if (hb->id == pressed_id && hb->on_click) {
+                                ClickEvent ce{ev.sample.position, ev.mods, false, std::max(1u, click_streak)};
+                                hb->on_click(ce, *this);
+                                break;
+                            }
                         }
                     }
                     pressed_id = 0;
@@ -322,9 +467,9 @@ struct UiSurface::Impl final : public Window {
             mouse_pos = ev.position;
             if (const Hitbox* hb = hitboxes.top_wheel_hit(ev.position)) {
                 hb->on_mouse_wheel(ev);
+                needs_redraw = true;
+                if (plat->is_embedded()) plat->invalidate();
             }
-            needs_redraw = true;
-            if (plat->is_embedded()) plat->invalidate();
         };
         cbs.on_key = [this](KeyEvent& ev) {
             if (!ev.pressed) return;
@@ -348,7 +493,7 @@ struct UiSurface::Impl final : public Window {
                     }
                 }
             }
-            if (actions.handle_key(ev, *this)) {
+            if (actions.handle_key(ev, *this, resolve_active_key_context())) {
                 needs_redraw = true;
                 if (plat->is_embedded()) plat->invalidate();
                 return;
@@ -363,7 +508,7 @@ struct UiSurface::Impl final : public Window {
             if ((ev.key_code == key::Enter || ev.key_code == key::Space) && focused_id_val != 0) {
                 if (const Hitbox* hb = hitboxes.find_by_id(focused_id_val)) {
                     if (hb->on_click) {
-                        ClickEvent ce{{hb->bounds.x, hb->bounds.y}, ev.mods, true};
+                        ClickEvent ce{{hb->bounds.x, hb->bounds.y}, ev.mods, true, 1};
                         hb->on_click(ce, *this);
                         needs_redraw = true;
                         if (plat->is_embedded()) plat->invalidate();
@@ -387,16 +532,7 @@ struct UiSurface::Impl final : public Window {
         return cbs;
     }
 
-    void render_frame() {
-        if (!render_fn || !renderer || !plat) return;
-        drain_tasks();
-        needs_redraw = false;
-
-        auto now = std::chrono::steady_clock::now();
-        float dt = std::chrono::duration<float>(now - last_frame_time).count();
-        last_frame_time = now;
-        dt = std::clamp(dt, 0.0005f, 0.05f);
-
+    void build_and_record_scene(float dt) {
         Size vp = viewport_size();
         ElementPtr root = render_fn(*this);
         if (!root) return;
@@ -410,6 +546,8 @@ struct UiSurface::Impl final : public Window {
         Rect vp_rect{0.0f, 0.0f, vp.width, vp.height};
         PrepaintContext pcx{layout, hitboxes, mouse_pos, captured_id, focused_id_val, focus_visible_val, vp_rect, {0.0f, 0.0f}, glyph_cache.get(), plat->dpi_scale()};
         root->prepaint(layout.bounds(root_id), *this, pcx);
+        hitboxes.resolve_hover(mouse_pos, captured_id);
+        prev_hovered_ids = hitboxes.hovered_ids();
 
         if (const Hitbox* active = captured_id ? hitboxes.find_by_id(captured_id) : hitboxes.top_hit(mouse_pos)) {
             plat->set_cursor(active->cursor);
@@ -419,15 +557,30 @@ struct UiSurface::Impl final : public Window {
 
         transitions.begin_frame();
         scene.clear(vp_rect);
-        PaintContext paint_cx{layout, renderer->gpu(), plat->dpi_scale(), mouse_pos, dt, &transitions, glyph_cache.get(), {0.0f, 0.0f}};
+        PaintContext paint_cx{layout, renderer->gpu(), plat->dpi_scale(), mouse_pos, dt, &transitions, glyph_cache.get(), {0.0f, 0.0f}, &hitboxes};
         root->paint(layout.bounds(root_id), scene, paint_cx);
         transitions.end_frame();
+    }
+
+    void render_frame() {
+        if (!render_fn || !renderer || !plat) return;
+        drain_tasks();
+        needs_redraw = false;
+
+        auto now = std::chrono::steady_clock::now();
+        float dt = std::chrono::duration<float>(now - last_frame_time).count();
+        last_frame_time = now;
+        dt = std::clamp(dt, 0.0005f, 0.05f);
+
+        build_and_record_scene(dt);
 
         renderer->render(scene, opts.clear_color, plat->dpi_scale());
         Status present_st = renderer->present(opts.vsync);
         if (present_st.code == StatusCode::DeviceLost) {
             handle_device_lost(present_st);
             if (renderer) {
+                // Rebuild scene cleanly against the new fallback backend & epoch (never replay stale D3D11 SRVs!)
+                build_and_record_scene(0.016f);
                 renderer->render(scene, opts.clear_color, plat->dpi_scale());
                 renderer->present(opts.vsync);
             }
@@ -454,6 +607,7 @@ bool UiSurface::create_standalone(const WindowOptions& options, RenderRootFn ren
         impl_->log(LogLevel::Error, impl_->last_status.message);
         return false;
     }
+    impl_->last_dpi_scale = impl_->plat->dpi_scale();
     if (options.enable_wintab) impl_->plat->set_wintab_enabled(true);
     if (!impl_->init_backends()) return false;
     impl_->plat->show();
@@ -470,6 +624,7 @@ bool UiSurface::attach_to_parent(void* native_parent, const WindowOptions& optio
         impl_->log(LogLevel::Error, impl_->last_status.message);
         return false;
     }
+    impl_->last_dpi_scale = impl_->plat->dpi_scale();
     if (options.enable_wintab) impl_->plat->set_wintab_enabled(true);
     if (!impl_->init_backends()) return false;
     impl_->render_frame();
@@ -515,6 +670,12 @@ bool UiSurface::needs_redraw() const { return impl_->needs_redraw; }
 bool UiSurface::has_active_animations() const { return impl_->transitions.has_active_animations(); }
 void UiSurface::pump_events() { if (impl_->plat) impl_->plat->pump_events(); }
 void UiSurface::wait_events() { if (impl_->plat) impl_->plat->wait_events(); }
+void UiSurface::collect_poll_fds(std::vector<int>& out_fds) const {
+    if (impl_->plat) impl_->plat->collect_poll_fds(out_fds);
+}
+bool UiSurface::run_custom_loop(std::function<void()> tick) {
+    return impl_->plat ? impl_->plat->run_custom_loop(std::move(tick)) : false;
+}
 Status UiSurface::last_status() const { return impl_->last_status; }
 Window* UiSurface::window() { return impl_.get(); }
 
@@ -529,16 +690,19 @@ UiSurface* App::open_window(const WindowOptions& options, RenderRootFn render_ro
 }
 
 int App::run() {
-    while (!surfaces_.empty()) {
-        // Pump thread message queue once via the first open surface
-        surfaces_.front()->pump_events();
+    if (surfaces_.empty()) return 0;
 
-        // Remove closed windows
+    auto step_all = [this]() -> bool {
+        // Pump events across ALL open surfaces (essential on Linux where each window owns an X11/Wayland socket)
+        for (auto& s : surfaces_) {
+            if (s && s->is_open()) s->pump_events();
+        }
+
         surfaces_.erase(
             std::remove_if(surfaces_.begin(), surfaces_.end(),
                            [](const std::unique_ptr<UiSurface>& s) { return !s || !s->is_open(); }),
             surfaces_.end());
-        if (surfaces_.empty()) break;
+        if (surfaces_.empty()) return false;
 
         bool any_active = false;
         for (auto& s : surfaces_) {
@@ -548,7 +712,37 @@ int App::run() {
                 if (s->has_active_animations() || s->needs_redraw()) any_active = true;
             }
         }
-        if (!any_active && !surfaces_.empty()) {
+        return any_active;
+    };
+
+    // WebAssembly / platform-owned event loop (prevents blocking the browser main thread!)
+    if (surfaces_.front()->run_custom_loop([&]() { (void)step_all(); })) {
+        return 0;
+    }
+
+    std::vector<int> fds;
+    while (!surfaces_.empty()) {
+        bool any_active = step_all();
+        if (surfaces_.empty()) break;
+
+        if (!any_active) {
+            fds.clear();
+            for (const auto& s : surfaces_) {
+                s->collect_poll_fds(fds);
+            }
+#if defined(__unix__) || defined(__APPLE__)
+            if (!fds.empty()) {
+                std::vector<struct pollfd> pfds;
+                pfds.reserve(fds.size());
+                for (int fd : fds) {
+                    if (fd >= 0) pfds.push_back({fd, POLLIN, 0});
+                }
+                if (!pfds.empty()) {
+                    ::poll(pfds.data(), static_cast<nfds_t>(pfds.size()), -1);
+                    continue;
+                }
+            }
+#endif
             surfaces_.front()->wait_events();
         }
     }

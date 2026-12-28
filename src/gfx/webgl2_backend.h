@@ -14,7 +14,7 @@ namespace pui {
 
 /// WebAssembly WebGL 2.0 (GLSL ES 3.00) atomic single-pass renderer.
 /// Full feature parity with D3D11/OpenGL3: 4-corner SDF quads, analytical drop shadows,
-/// IGN micro-dithered gradients, median-of-3 MSDF icons, premultiplied alpha, and rounded SDF clipping.
+/// IGN micro-dithered gradients, median-of-3 MSDF icons, premultiplied alpha, and dual rounded SDF clipping.
 class WebGL2Backend final : public Renderer, public GpuContext {
 public:
     WebGL2Backend() = default;
@@ -40,6 +40,14 @@ public:
     void destroy_texture(TextureHandle& tex) override;
 
 private:
+    struct ClipStatePx {
+        Rect scissor{};
+        Rect r0_rect{};
+        Corners r0_radii{};
+        Rect r1_rect{};
+        Corners r1_radii{};
+    };
+
     struct QuadVertex {
         float pos[2];
         float uv[2];
@@ -68,8 +76,8 @@ private:
     bool create_pipelines();
     void make_current() const;
     void bind_ui_state();
-    void flush_quad_batch(Rect clip_px, Corners clip_radii_px);
-    void flush_tex_batch(Rect clip_px, Corners clip_radii_px, GLuint tex_id, bool nearest, bool is_msdf);
+    void flush_quad_batch(const ClipStatePx& cs);
+    void flush_tex_batch(const ClipStatePx& cs, GLuint tex_id, bool nearest, bool is_msdf);
     void emit_quad_verts(const float rect[4], const float inner_rect[4],
                          const float bg0[4], const float bg1[4],
                          const float border[4], const float radii[4], const float params[4]);
@@ -91,9 +99,13 @@ private:
     GLuint line_vao_ = 0, line_vbo_ = 0;
 
     GLint u_quad_viewport_ = -1, u_quad_clip_rect_ = -1, u_quad_clip_radii_ = -1;
-    GLint u_tex_viewport_ = -1, u_tex_clip_rect_ = -1, u_tex_clip_radii_ = -1, u_tex_sampler_ = -1;
-    GLint u_msdf_viewport_ = -1, u_msdf_clip_rect_ = -1, u_msdf_clip_radii_ = -1, u_msdf_sampler_ = -1;
+    GLint u_quad_outer_rect_ = -1, u_quad_outer_radii_ = -1;
+    GLint u_tex_viewport_ = -1, u_tex_clip_rect_ = -1, u_tex_clip_radii_ = -1;
+    GLint u_tex_outer_rect_ = -1, u_tex_outer_radii_ = -1, u_tex_sampler_ = -1;
+    GLint u_msdf_viewport_ = -1, u_msdf_clip_rect_ = -1, u_msdf_clip_radii_ = -1;
+    GLint u_msdf_outer_rect_ = -1, u_msdf_outer_radii_ = -1, u_msdf_sampler_ = -1;
     GLint u_line_viewport_ = -1, u_line_clip_rect_ = -1, u_line_clip_radii_ = -1;
+    GLint u_line_outer_rect_ = -1, u_line_outer_radii_ = -1;
     GLint u_line_seg_ = -1, u_line_color_ = -1, u_line_thickness_ = -1;
 
     std::vector<QuadVertex> quad_verts_;

@@ -37,8 +37,7 @@ struct PlatformWindowCallbacks {
     std::function<void()> on_close;
 };
 
-/// Cross-platform window & OS integration abstraction (implemented by Win32, Cocoa, Wayland/X11).
-/// Keeps PrismaUI core (`UiSurface`, `Div`, `Scene`, `LayoutTree`) 100% OS-agnostic.
+/// Cross-platform window & OS integration abstraction (implemented by Win32, Cocoa, Wayland/X11, Wasm).
 class PlatformWindow {
 public:
     virtual ~PlatformWindow() = default;
@@ -70,17 +69,15 @@ public:
     virtual std::optional<std::string> open_file_dialog(const FileDialogOptions& opts) const = 0;
     virtual std::optional<std::string> save_file_dialog(const FileDialogOptions& opts) const = 0;
 
-    /// Thread-safe wakeup signal to interrupt `wait_events()` from background/audio threads.
     virtual void wake_event_loop() const = 0;
-
-    /// Drains all pending OS events without blocking.
     virtual void pump_events() = 0;
-
-    /// Sleeps the current thread at 0% CPU until the next OS event arrives.
     virtual void wait_events() = 0;
 
+    /// Appends pollable POSIX file descriptors (e.g. X11 socket, Wayland fd, wakeup pipe)
+    /// so `App::run()` can multiplex N windows simultaneously without starving windows 2..N.
+    virtual void collect_poll_fds(std::vector<int>& /*out_fds*/) const {}
+
     /// Optional platform-owned event loop (e.g. WebAssembly requestAnimationFrame).
-    /// Returns true if the platform drives `tick`, or false to use the default pull loop.
     virtual bool run_custom_loop(std::function<void()> /*tick*/) { return false; }
 };
 

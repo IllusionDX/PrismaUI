@@ -13,7 +13,6 @@
 
 namespace pui {
 
-/// Hover/focus style patch builder used in `.hover([](StyleRef& s) { s.bg(...); })`.
 struct StyleRef {
     bool has_bg = false;
     Color bg_color{};
@@ -22,20 +21,15 @@ struct StyleRef {
     bool has_opacity = false;
     float opacity_val = 1.0f;
 
+    bool any() const { return has_bg || has_border || has_opacity; }
+
     StyleRef& bg(Color c) { bg_color = c; has_bg = true; return *this; }
     StyleRef& border_color(Color c) { border_col = c; has_border = true; return *this; }
     StyleRef& opacity(float a) { opacity_val = a; has_opacity = true; return *this; }
 };
 
-/// Pixel unit helper: `rounded(px(6.f))`
 constexpr float px(float v) { return v; }
 
-/// Chainable declarative Flexbox container element:
-///   div().id("counter").role(Role::Button).tab_stop(true).cursor_pointer()
-///        .rounded(px(6)).px_5().py_3().bg(theme.accent)
-///        .hover([&](StyleRef& s) { s.bg(theme.accent_hover); })
-///        .text_color(theme.text_on_accent).child("Count: 0")
-///        .on_click([&](ClickEvent&, Window& w) { ++count; w.notify(); })
 class Div : public Element {
 public:
     Div() = default;
@@ -46,12 +40,21 @@ public:
     Div&  name params &  { __VA_ARGS__ return *this; } \
     Div&& name params && { __VA_ARGS__ return std::move(*this); }
 
-    // ---- Identification, Accessibility & Interaction ----
+    // ---- Identification, Accessibility, Hitbox Behavior & Interaction ----
     PUI_DIV_METHOD(id, (uint64_t stable_id), { id_ = stable_id; })
     PUI_DIV_METHOD(id, (std::string_view stable_name), { id_ = element_id(stable_name); })
     PUI_DIV_METHOD(role, (Role r), { role_ = r; })
     PUI_DIV_METHOD(aria_label, (std::string label), { aria_label_ = std::move(label); })
+    PUI_DIV_METHOD(key_context, (std::string ctx), { key_context_ = std::move(ctx); })
     PUI_DIV_METHOD(tab_stop, (bool focusable = true), { tab_stop_ = focusable; })
+    PUI_DIV_METHOD(block_mouse, (bool block = true), {
+        explicit_behavior_ = true;
+        hitbox_behavior_ = block ? HitboxBehavior::BlockMouse : HitboxBehavior::Normal;
+    })
+    PUI_DIV_METHOD(passthrough, (bool pass = true), {
+        explicit_behavior_ = true;
+        hitbox_behavior_ = pass ? HitboxBehavior::Passthrough : HitboxBehavior::Normal;
+    })
 
     PUI_DIV_METHOD(cursor, (CursorKind c), { cursor_ = c; })
     PUI_DIV_METHOD(cursor_pointer, (), { cursor_ = CursorKind::Hand; })
@@ -68,9 +71,11 @@ public:
     PUI_DIV_METHOD(on_key, (KeyHandler h), { on_key_ = std::move(h); })
     PUI_DIV_METHOD(on_text_input, (TextInputHandler h), { on_text_input_ = std::move(h); })
     PUI_DIV_METHOD(on_dismiss, (std::function<void()> h), { on_dismiss_ = std::move(h); })
+    PUI_DIV_METHOD(on_mouse_enter, (std::function<void()> h), { on_mouse_enter_ = std::move(h); })
+    PUI_DIV_METHOD(on_mouse_leave, (std::function<void()> h), { on_mouse_leave_ = std::move(h); })
     PUI_DIV_METHOD(on_layout, (std::function<void(Rect bounds, float content_height)> h), { on_layout_ = std::move(h); })
 
-    // ---- Positioning (in-flow vs out-of-flow absolute overlays) ----
+    // ---- Positioning ----
     PUI_DIV_METHOD(absolute, (), { style_.absolute = true; })
     PUI_DIV_METHOD(left, (float px_val), { style_.abs_left = px_val; })
     PUI_DIV_METHOD(top, (float px_val), { style_.abs_top = px_val; })
@@ -118,7 +123,7 @@ public:
     PUI_DIV_METHOD(max_w, (float px_val), { style_.max_width = px_val; })
     PUI_DIV_METHOD(max_h, (float px_val), { style_.max_height = px_val; })
 
-    // ---- Spacing (explicit px + 4px scale shortcuts) ----
+    // ---- Spacing ----
     PUI_DIV_METHOD(gap, (float px_val), { style_.gap = px_val; })
     PUI_DIV_METHOD(gap_1, (), { style_.gap = 4.0f; })
     PUI_DIV_METHOD(gap_2, (), { style_.gap = 8.0f; })
@@ -207,7 +212,6 @@ public:
 
 #undef PUI_DIV_METHOD
 
-    // ---- Children (accepts Element subclasses, ElementPtr, or string shorthand) ----
     template <typename TElement,
               std::enable_if_t<std::is_base_of_v<Element, std::decay_t<TElement>>, int> = 0>
     Div& child(TElement&& elem) & {
@@ -248,16 +252,19 @@ public:
         return std::make_unique<Div>(std::move(*this));
     }
 
-    // ---- Element lifecycle ----
     LayoutNodeId request_layout(LayoutNodeId parent, LayoutContext& cx) override;
     void prepaint(Rect bounds, Window& window, PrepaintContext& cx) override;
     void paint(Rect bounds, Scene& scene, PaintContext& cx) override;
 
 private:
     uint64_t id_ = 0;
+    uint64_t effective_id_ = 0;
     Role role_ = Role::None;
     std::string aria_label_;
+    std::string key_context_;
     bool tab_stop_ = false;
+    bool explicit_behavior_ = false;
+    HitboxBehavior hitbox_behavior_ = HitboxBehavior::Normal;
 
     FlexStyle style_{};
     Color bg_ = Color::transparent();
@@ -292,6 +299,8 @@ private:
     KeyHandler on_key_;
     TextInputHandler on_text_input_;
     std::function<void()> on_dismiss_;
+    std::function<void()> on_mouse_enter_;
+    std::function<void()> on_mouse_leave_;
     std::function<void(Rect, float)> on_layout_;
 
     LayoutNodeId layout_id_ = kInvalidLayoutNode;
@@ -299,7 +308,6 @@ private:
     std::vector<ElementPtr> children_;
 };
 
-/// Constructor helper: `div().flex()...`
 inline Div div() { return Div{}; }
 
 } // namespace pui

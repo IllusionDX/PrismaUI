@@ -4,6 +4,7 @@
 #include <functional>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <vector>
 #include "prismaui/core/types.h"
 
@@ -44,6 +45,7 @@ struct Modifiers {
     bool shift = false;
     bool ctrl = false;
     bool alt = false;
+    bool super = false; // Cmd on macOS, Win/Super on Windows/Linux
 };
 
 enum class PointerType : uint8_t {
@@ -68,18 +70,15 @@ constexpr uint32_t Barrel = 1u << 3;
 constexpr uint32_t Eraser = 1u << 4;
 } // namespace pointer_buttons
 
-/// Single high-frequency pointer sample (mouse, stylus pen/eraser, or touch).
 struct PointerSample {
-    Vec2 position{};            // logical DIPs
-    float pressure = 1.0f;      // 0.0..1.0 (0.0 for hover, 1.0 default for pressed mouse)
-    float tilt_x = 0.0f;        // degrees (-90..90)
-    float tilt_y = 0.0f;        // degrees (-90..90)
-    float twist = 0.0f;         // degrees (0..360)
-    uint64_t timestamp_us = 0;  // monotonic microseconds
+    Vec2 position{};
+    float pressure = 1.0f;
+    float tilt_x = 0.0f;
+    float tilt_y = 0.0f;
+    float twist = 0.0f;
+    uint64_t timestamp_us = 0;
 };
 
-/// Unified cross-platform pointer event carrying optional coalesced high-frequency samples
-/// so 240Hz+ drawing tablets never lose intermediate points between rendered frames.
 struct PointerEvent {
     uint32_t pointer_id = 0;
     PointerType pointer_type = PointerType::Mouse;
@@ -88,7 +87,7 @@ struct PointerEvent {
     MouseButton button = MouseButton::Left;
     uint32_t buttons_mask = 0;
     PointerSample sample{};
-    std::vector<PointerSample> coalesced; // chronological samples (oldest -> newest)
+    std::vector<PointerSample> coalesced;
     Modifiers mods{};
     bool handled = false;
 };
@@ -103,10 +102,17 @@ enum class CursorKind : uint8_t {
     Hidden
 };
 
+enum class HitboxBehavior : uint8_t {
+    Normal = 0,      // Receives events and bubbles unhandled mouse/wheel events to deeper hitboxes
+    BlockMouse = 1,  // Blocks all hit-testing and hover occlusion beneath this hitbox (e.g. modal backdrop, popup card)
+    Passthrough = 2  // Non-interactive for pointer hit-testing (pointer-events: none)
+};
+
 struct MouseDownEvent {
     Vec2 position{};
     MouseButton button = MouseButton::Left;
     Modifiers mods{};
+    uint32_t click_count = 1;
     bool handled = false;
 };
 
@@ -131,24 +137,26 @@ struct ClickEvent {
     Vec2 position{};
     Modifiers mods{};
     bool from_keyboard = false;
+    uint32_t click_count = 1;
 };
 
 struct MouseWheelEvent {
     Vec2 position{};
     float delta_y = 0.0f;
+    float delta_x = 0.0f;
     Modifiers mods{};
     bool handled = false;
 };
 
 struct KeyEvent {
-    uint32_t key_code = 0; // uppercase ASCII or pui::key::*
+    uint32_t key_code = 0;
     bool pressed = false;
     Modifiers mods{};
     bool handled = false;
 };
 
 struct TextInputEvent {
-    uint32_t codepoint = 0; // full Unicode scalar value (decoded from WM_CHAR / IME)
+    uint32_t codepoint = 0;
     bool handled = false;
 };
 
@@ -165,11 +173,12 @@ struct Hitbox {
     uint64_t id = 0;
     Rect bounds{};
     CursorKind cursor = CursorKind::Default;
+    HitboxBehavior behavior = HitboxBehavior::Normal;
     bool opaque = true;
 
-    // Accessibility & keyboard focus metadata
     Role role = Role::None;
     std::string aria_label;
+    std::string key_context;
     bool tab_stop = false;
 
     MouseDownHandler on_mouse_down;
@@ -181,42 +190,77 @@ struct Hitbox {
     KeyHandler on_key;
     TextInputHandler on_text_input;
     std::function<void()> on_dismiss;
+    std::function<void()> on_mouse_enter;
+    std::function<void()> on_mouse_leave;
+
+    bool has_pointer_handlers() const {
+        return static_cast<bool>(on_click) ||
+               static_cast<bool>(on_mouse_down) ||
+               static_cast<bool>(on_mouse_move) ||
+               static_cast<bool>(on_mouse_up) ||
+               static_cast<bool>(on_pointer) ||
+               cursor != CursorKind::Default;
+    }
 };
 
 /// Per-frame Z-ordered hitbox list populated during `prepaint()`.
-/// Events hit-test in reverse paint order (topmost element wins cleanly, zero airspace).
+/// Resolves Z-ordered hover occlusion, pointer passthrough, and event bubbling cleanly.
 class HitboxRegistry {
 public:
-    void clear() { hitboxes_.clear(); }
+    void clear() {
+        hitboxes_.clear();
+        hovered_ids_.clear();
+        next_auto_id_ = 1;
+    }
+
+    uint64_t allocate_auto_id() {
+        return 0x8000000000000000ull | (next_auto_id_++);
+    }
 
     void insert(Hitbox hb) {
-        if (!hb.bounds.empty())
+        if (!hb.bounds.empty()) {
+            if (!hb.opaque && hb.behavior == HitboxBehavior::Normal) {
+                hb.behavior = HitboxBehavior::Passthrough;
+            }
             hitboxes_.push_back(std::move(hb));
+        }
     }
 
     const Hitbox* top_hit(Vec2 pos) const {
         for (int i = static_cast<int>(hitboxes_.size()) - 1; i >= 0; --i) {
-            if (hitboxes_[i].bounds.contains(pos))
-                return &hitboxes_[i];
+            const auto& hb = hitboxes_[i];
+            if (hb.behavior == HitboxBehavior::Passthrough) continue;
+            if (hb.bounds.contains(pos)) return &hb;
         }
         return nullptr;
     }
 
-    /// Walks reverse Z-order to find the topmost hitbox containing `pos` that handles mouse wheel.
-    /// Allows wheel events over buttons/rows inside a scroll container to bubble to the container.
+    /// Collects Z-ordered hitboxes at `pos` from topmost down to the first `BlockMouse` barrier.
+    void hits_at(Vec2 pos, std::vector<const Hitbox*>& out) const {
+        out.clear();
+        for (int i = static_cast<int>(hitboxes_.size()) - 1; i >= 0; --i) {
+            const auto& hb = hitboxes_[i];
+            if (hb.behavior == HitboxBehavior::Passthrough) continue;
+            if (!hb.bounds.contains(pos)) continue;
+            out.push_back(&hb);
+            if (hb.behavior == HitboxBehavior::BlockMouse) break;
+        }
+    }
+
     const Hitbox* top_wheel_hit(Vec2 pos) const {
         for (int i = static_cast<int>(hitboxes_.size()) - 1; i >= 0; --i) {
-            if (hitboxes_[i].on_mouse_wheel && hitboxes_[i].bounds.contains(pos))
-                return &hitboxes_[i];
+            const auto& hb = hitboxes_[i];
+            if (hb.behavior == HitboxBehavior::Passthrough) continue;
+            if (!hb.bounds.contains(pos)) continue;
+            if (hb.on_mouse_wheel) return &hb;
+            if (hb.behavior == HitboxBehavior::BlockMouse) break;
         }
         return nullptr;
     }
 
-    /// Finds the topmost dismissible overlay hitbox (used when pressing Escape).
     const Hitbox* top_dismiss_hit() const {
         for (int i = static_cast<int>(hitboxes_.size()) - 1; i >= 0; --i) {
-            if (hitboxes_[i].on_dismiss)
-                return &hitboxes_[i];
+            if (hitboxes_[i].on_dismiss) return &hitboxes_[i];
         }
         return nullptr;
     }
@@ -229,7 +273,36 @@ public:
         return nullptr;
     }
 
-    /// Computes next or previous focusable (`tab_stop == true`) hitbox ID for Tab / Shift+Tab navigation.
+    /// Computes true Z-occluded hover set after `prepaint()` completes and before `paint()` runs.
+    /// Elements covered by a `BlockMouse` overlay or another interactive sibling do NOT hover!
+    void resolve_hover(Vec2 mouse_pos, uint64_t captured_id) {
+        hovered_ids_.clear();
+        if (captured_id != 0) {
+            if (const Hitbox* cap = find_by_id(captured_id)) {
+                if (cap->bounds.contains(mouse_pos)) {
+                    hovered_ids_.insert(captured_id);
+                }
+            }
+            return;
+        }
+        for (int i = static_cast<int>(hitboxes_.size()) - 1; i >= 0; --i) {
+            const auto& hb = hitboxes_[i];
+            if (hb.behavior == HitboxBehavior::Passthrough) continue;
+            if (!hb.bounds.contains(mouse_pos)) continue;
+            if (hb.id != 0) hovered_ids_.insert(hb.id);
+            // Stop hover propagation once an opaque interactive control or BlockMouse barrier is hit
+            if (hb.behavior == HitboxBehavior::BlockMouse || hb.has_pointer_handlers()) {
+                break;
+            }
+        }
+    }
+
+    bool is_hovered(uint64_t id) const {
+        return id != 0 && hovered_ids_.find(id) != hovered_ids_.end();
+    }
+
+    const std::unordered_set<uint64_t>& hovered_ids() const { return hovered_ids_; }
+
     uint64_t next_focus_id(uint64_t current_id, bool backwards = false) const {
         std::vector<uint64_t> stops;
         for (const auto& hb : hitboxes_) {
@@ -249,6 +322,8 @@ public:
 
 private:
     std::vector<Hitbox> hitboxes_;
+    std::unordered_set<uint64_t> hovered_ids_;
+    uint64_t next_auto_id_ = 1;
 };
 
 } // namespace pui

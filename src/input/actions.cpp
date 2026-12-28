@@ -1,6 +1,7 @@
 #include "prismaui/input/actions.h"
 
 #include <cctype>
+#include <cstdlib>
 
 namespace pui {
 
@@ -25,8 +26,16 @@ KeyChord KeyChord::parse(std::string_view spec) {
                                     : spec.substr(start, dash - start);
         std::string low = to_lower_ascii(part);
 
-        if (low == "ctrl" || low == "control" || low == "secondary" || low == "cmd") {
+        if (low == "ctrl" || low == "control") {
             out.mods.ctrl = true;
+        } else if (low == "secondary") {
+#ifdef __APPLE__
+            out.mods.super = true;
+#else
+            out.mods.ctrl = true;
+#endif
+        } else if (low == "super" || low == "meta" || low == "win" || low == "cmd" || low == "command") {
+            out.mods.super = true;
         } else if (low == "shift") {
             out.mods.shift = true;
         } else if (low == "alt" || low == "option") {
@@ -43,6 +52,10 @@ KeyChord KeyChord::parse(std::string_view spec) {
             out.key_code = key::Backspace;
         } else if (low == "delete" || low == "del") {
             out.key_code = key::Delete;
+        } else if (low == "home") {
+            out.key_code = key::Home;
+        } else if (low == "end") {
+            out.key_code = key::End;
         } else if (low == "left") {
             out.key_code = key::Left;
         } else if (low == "up") {
@@ -56,7 +69,7 @@ KeyChord KeyChord::parse(std::string_view spec) {
         } else if (low.size() >= 2 && low[0] == 'f') {
             int fnum = std::atoi(low.c_str() + 1);
             if (fnum >= 1 && fnum <= 12) {
-                out.key_code = 0x70u + static_cast<uint32_t>(fnum - 1); // VK_F1..VK_F12
+                out.key_code = 0x70u + static_cast<uint32_t>(fnum - 1);
             }
         }
 
@@ -85,14 +98,21 @@ bool ActionRegistry::handle_key(const KeyEvent& ev, Window& window, std::string_
     if (!ev.pressed) return false;
     KeyChord pressed{ev.key_code, ev.mods};
 
-    // Match most-recently-registered bindings first
+    // Pass 1: Context-specific bindings matching `active_context` take precedence over global bindings
+    if (!active_context.empty()) {
+        for (int i = static_cast<int>(bindings_.size()) - 1; i >= 0; --i) {
+            const auto& b = bindings_[i];
+            if (b.context == active_context && b.chord == pressed) {
+                if (dispatch_action(b.action, window)) return true;
+            }
+        }
+    }
+
+    // Pass 2: Global bindings (empty context)
     for (int i = static_cast<int>(bindings_.size()) - 1; i >= 0; --i) {
         const auto& b = bindings_[i];
-        if (!b.context.empty() && b.context != active_context) continue;
-        if (b.chord == pressed) {
-            if (dispatch_action(b.action, window)) {
-                return true;
-            }
+        if (b.context.empty() && b.chord == pressed) {
+            if (dispatch_action(b.action, window)) return true;
         }
     }
     return false;

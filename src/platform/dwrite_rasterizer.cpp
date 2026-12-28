@@ -21,8 +21,8 @@ std::wstring utf8_to_wide_dw(const std::string& s) {
 } // namespace
 
 DWriteFontRasterizer::DWriteFontRasterizer() {
-    // DWRITE_FACTORY_TYPE_ISOLATED avoids cross-instance shared cache coupling in VST3 hosts.
-    if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
+    // DWRITE_FACTORY_TYPE_ISOLATED guarantees zero cross-instance shared cache coupling in VST3 hosts.
+    if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_ISOLATED, __uuidof(IDWriteFactory),
                                    reinterpret_cast<IUnknown**>(factory_.GetAddressOf())))) {
         return;
     }
@@ -92,7 +92,6 @@ RasterizedGlyph DWriteFontRasterizer::rasterize_glyph(const FontKey& font, uint3
     UINT16 glyph_index = 0;
     if (FAILED(face->GetGlyphIndices(&cp, 1, &glyph_index))) return out;
 
-    // Real font fallback chain when the primary font lacks a glyph (symbols, emoji, CJK)
     if (glyph_index == 0 && codepoint > 0x20u) {
         static constexpr const char* kFallbacks[] = {
             "Segoe UI", "Segoe UI Symbol", "Segoe UI Emoji", "Yu Gothic UI", "Consolas"
@@ -124,7 +123,6 @@ RasterizedGlyph DWriteFontRasterizer::rasterize_glyph(const FontKey& font, uint3
         out.metrics.advance_x = font.size_px * 0.5f;
     }
 
-    // Whitespace has advance but no bitmap
     if (codepoint <= 0x20u) return out;
 
     FLOAT advance_px = out.metrics.advance_x * clamped_dpi;
@@ -142,7 +140,7 @@ RasterizedGlyph DWriteFontRasterizer::rasterize_glyph(const FontKey& font, uint3
     Microsoft::WRL::ComPtr<IDWriteGlyphRunAnalysis> analysis;
     HRESULT hr = factory_->CreateGlyphRunAnalysis(
         &run,
-        1.0f, // pixelsPerDip = 1.0 because fontEmSize is already in exact physical pixels!
+        1.0f,
         nullptr,
         DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC,
         DWRITE_MEASURING_MODE_NATURAL,
@@ -163,7 +161,6 @@ RasterizedGlyph DWriteFontRasterizer::rasterize_glyph(const FontKey& font, uint3
                                       rgb3.data(), static_cast<UINT32>(rgb3.size()));
     if (FAILED(hr)) return out;
 
-    // Collapse ClearType 3x1 RGB subpixel coverage into crisp grayscale A8 with gentle stem contrast
     out.metrics.width_px = w;
     out.metrics.height_px = h;
     out.metrics.bearing_x_px = static_cast<float>(bounds.left);

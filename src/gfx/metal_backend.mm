@@ -19,9 +19,14 @@ static NSString* const kMetalShaders = @R"MSL(
 using namespace metal;
 
 struct Uniforms {
-    float4 viewport;   // w, h, 0, 0
-    float4 clip_rect;  // x, y, w, h
-    float4 clip_radii; // tr, br, tl, bl
+    float4 viewport;         // w, h, 0, 0
+    float4 clip_rect;        // x, y, w, h
+    float4 clip_radii;       // tr, br, tl, bl
+    float4 outer_clip_rect;  // x, y, w, h
+    float4 outer_clip_radii; // tr, br, tl, bl
+    float4 line_seg;         // x0, y0, x1, y1
+    float4 line_color;       // r, g, b, a
+    float4 line_params;      // thickness, 0, 0, 0
 };
 
 struct QuadVertex {
@@ -58,15 +63,20 @@ inline float sdRoundedBox4(float2 p, float2 b, float4 r) {
 
 inline float ignDither(float2 pixelPos) {
     float3 magic = float3(0.06711056, 0.00583715, 52.9829189);
-    return (fract(magic.z * fract(dot(pixelPos, magic.xy))) - 0.5) / 255.0;
+    return (fract(magic.z * fract(dot(floor(pixelPos), magic.xy))) - 0.5) / 255.0;
 }
 
-inline float roundedClipAlpha(float2 screenPx, float4 clipRect, float4 clipRadii) {
+inline float singleClipAlpha(float2 screenPx, float4 clipRect, float4 clipRadii) {
     float maxR = max(max(clipRadii.x, clipRadii.y), max(clipRadii.z, clipRadii.w));
     if (maxR <= 0.25) return 1.0;
     float2 hs = clipRect.zw * 0.5;
     float d = sdRoundedBox4(screenPx - (clipRect.xy + hs), hs, clipRadii);
     return clamp(0.5 - d / 0.75, 0.0, 1.0);
+}
+
+inline float dualRoundedClipAlpha(float2 screenPx, constant Uniforms& u) {
+    return singleClipAlpha(screenPx, u.clip_rect, u.clip_radii) *
+           singleClipAlpha(screenPx, u.outer_clip_rect, u.outer_clip_radii);
 }
 
 vertex QuadOut quad_vs(const device QuadVertex* verts [[buffer(0)]],
@@ -90,7 +100,7 @@ vertex QuadOut quad_vs(const device QuadVertex* verts [[buffer(0)]],
 }
 
 fragment float4 quad_fs(QuadOut i [[stage_in]], constant Uniforms& u [[buffer(1)]]) {
-    float clipA = roundedClipAlpha(i.screen_px, u.clip_rect, u.clip_radii);
+    float clipA = dualRoundedClipAlpha(i.screen_px, u);
     if (clipA <= 0.001) discard_fragment();
 
     if (i.params.z > 0.5) {
@@ -160,9 +170,16 @@ fragment float4 tex_fs(TexOut i [[stage_in]],
                        constant Uniforms& u [[buffer(1)]],
                        texture2d<float> tex [[texture(0)]],
                        sampler samp [[sampler(0)]]) {
-    float clipA = roundedClipAlpha(i.screen_px, u.clip_rect, u.clip_radii);
+    float clipA = dualRoundedClipAlpha(i.screen_px, u);
     if (clipA <= 0.001) discard_fragment();
-    float4 t = tex.sample(samp, i.uv) * i.tint;
+    float4 texel = tex.sample(samp, i.uv);
+    if (i.params.w > 1.5) {
+        float scale = i.tint.a * clipA;
+        float4 outC = float4(texel.rgb * i.tint.rgb * scale, texel.a * scale);
+        if (outC.a <= 0.001 && dot(outC.rgb, outC.rgb) <= 0.00001) discard_fragment();
+        return outC;
+    }
+    float4 t = texel * i.tint;
     float a = t.a * clipA;
     if (a <= 0.001) discard_fragment();
     return float4(t.rgb * a, a);
@@ -176,7 +193,7 @@ fragment float4 msdf_fs(TexOut i [[stage_in]],
                         constant Uniforms& u [[buffer(1)]],
                         texture2d<float> tex [[texture(0)]],
                         sampler samp [[sampler(0)]]) {
-    float clipA = roundedClipAlpha(i.screen_px, u.clip_rect, u.clip_radii);
+    float clipA = dualRoundedClipAlpha(i.screen_px, u);
     if (clipA <= 0.001) discard_fragment();
     float3 msd = tex.sample(samp, i.uv).rgb;
     float sd = median3(msd.r, msd.g, msd.b);
@@ -187,13 +204,69 @@ fragment float4 msdf_fs(TexOut i [[stage_in]],
     if (alpha <= 0.001) discard_fragment();
     return float4(i.tint.rgb * alpha, alpha);
 }
+
+struct LineOut {
+    float4 clip_pos [[position]];
+    float2 screen_px;
+};
+
+vertex LineOut line_vs(const device float2* verts [[buffer(0)]],
+                       constant Uniforms& u [[buffer(1)]],
+                       uint vid [[vertex_id]]) {
+    float2 p = verts[vid];
+    LineOut o;
+    float2 ndc = float2((p.x / u.viewport.x) * 2.0 - 1.0,
+                        1.0 - (p.y / u.viewport.y) * 2.0);
+    o.clip_pos = float4(ndc, 0.0, 1.0);
+    o.screen_px = p;
+    return o;
+}
+
+fragment float4 line_fs(LineOut i [[stage_in]], constant Uniforms& u [[buffer(1)]]) {
+    float clipA = dualRoundedClipAlpha(i.screen_px, u);
+    if (clipA <= 0.001) discard_fragment();
+    float2 a = u.line_seg.xy, b = u.line_seg.zw;
+    float2 ab = b - a;
+    float t = clamp(dot(i.screen_px - a, ab) / max(dot(ab, ab), 1e-5), 0.0, 1.0);
+    float dist = length(i.screen_px - (a + ab * t));
+    float cov = clamp(max(0.5, u.line_params.x * 0.5) + 0.5 - dist, 0.0, 1.0) * u.line_color.a * clipA;
+    if (cov <= 0.001) discard_fragment();
+    return float4(u.line_color.rgb * cov, cov);
+}
 )MSL";
 
 struct MtlUniforms {
     float viewport[4];
     float clip_rect[4];
     float clip_radii[4];
+    float outer_clip_rect[4];
+    float outer_clip_radii[4];
+    float line_seg[4];
+    float line_color[4];
+    float line_params[4];
 };
+
+struct MtlClipState {
+    Rect scissor{};
+    Rect r0_rect{};
+    Corners r0_radii{};
+    Rect r1_rect{};
+    Corners r1_radii{};
+};
+
+inline bool rect_eq(Rect a, Rect b) {
+    return a.x == b.x && a.y == b.y && a.w == b.w && a.h == b.h;
+}
+
+inline bool corners_eq(Corners a, Corners b) {
+    return a.tl == b.tl && a.tr == b.tr && a.br == b.br && a.bl == b.bl;
+}
+
+inline bool clip_eq(const MtlClipState& a, const MtlClipState& b) {
+    return rect_eq(a.scissor, b.scissor) &&
+           rect_eq(a.r0_rect, b.r0_rect) && corners_eq(a.r0_radii, b.r0_radii) &&
+           rect_eq(a.r1_rect, b.r1_rect) && corners_eq(a.r1_radii, b.r1_radii);
+}
 
 struct MtlQuadVertex {
     float pos[2];
@@ -223,10 +296,12 @@ struct MetalBackend::MetalState {
     id<MTLRenderPipelineState> quad_pso = nil;
     id<MTLRenderPipelineState> tex_pso = nil;
     id<MTLRenderPipelineState> msdf_pso = nil;
+    id<MTLRenderPipelineState> line_pso = nil;
     id<MTLSamplerState> linear_samp = nil;
     id<MTLSamplerState> nearest_samp = nil;
     id<CAMetalDrawable> pending_drawable = nil;
     id<MTLCommandBuffer> pending_cmd = nil;
+    id<MTLRenderCommandEncoder> active_enc = nil;
 
     struct TexEntry {
         id<MTLTexture> tex = nil;
@@ -249,6 +324,10 @@ void* MetalBackend::native_device() const {
 
 void* MetalBackend::native_context() const {
     return (__bridge void*)mtl_->queue;
+}
+
+void* MetalBackend::active_render_encoder() const {
+    return mtl_->active_enc ? (__bridge void*)mtl_->active_enc : (__bridge void*)mtl_->queue;
 }
 
 bool MetalBackend::initialize(void* ca_metal_layer, int phys_w, int phys_h) {
@@ -290,7 +369,8 @@ bool MetalBackend::initialize(void* ca_metal_layer, int phys_w, int phys_h) {
         mtl_->quad_pso = make_pso(@"quad_vs", @"quad_fs");
         mtl_->tex_pso  = make_pso(@"tex_vs", @"tex_fs");
         mtl_->msdf_pso = make_pso(@"tex_vs", @"msdf_fs");
-        if (!mtl_->quad_pso || !mtl_->tex_pso || !mtl_->msdf_pso) return false;
+        mtl_->line_pso = make_pso(@"line_vs", @"line_fs");
+        if (!mtl_->quad_pso || !mtl_->tex_pso || !mtl_->msdf_pso || !mtl_->line_pso) return false;
 
         MTLSamplerDescriptor* sd = [[MTLSamplerDescriptor alloc] init];
         sd.sAddressMode = MTLSamplerAddressModeClampToEdge;
@@ -322,41 +402,45 @@ void MetalBackend::render(const Scene& scene, Color clear_color, float dpi_scale
         id<CAMetalDrawable> drawable = [mtl_->layer nextDrawable];
         if (!drawable) return;
 
+        float ca = clear_color.a > 0.0f ? clear_color.a : 1.0f;
         id<MTLCommandBuffer> cmd = [mtl_->queue commandBuffer];
         MTLRenderPassDescriptor* rpd = [MTLRenderPassDescriptor renderPassDescriptor];
         rpd.colorAttachments[0].texture = drawable.texture;
         rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
         rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
-        rpd.colorAttachments[0].clearColor = MTLClearColorMake(clear_color.r, clear_color.g, clear_color.b, 1.0);
+        rpd.colorAttachments[0].clearColor = MTLClearColorMake(
+            clear_color.r * ca, clear_color.g * ca, clear_color.b * ca, ca);
 
         id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:rpd];
+        mtl_->active_enc = enc;
         MTLViewport vp{0.0, 0.0, static_cast<double>(width_), static_cast<double>(height_), 0.0, 1.0};
         [enc setViewport:vp];
 
         std::vector<MtlQuadVertex> qverts;
         std::vector<MtlTexVertex> tverts;
-        Rect q_clip{0, 0, static_cast<float>(width_), static_cast<float>(height_)};
-        Corners q_radii{};
-        Rect t_clip = q_clip;
-        Corners t_radii{};
+        MtlClipState q_cs{};
+        MtlClipState t_cs{};
         uint64_t t_id = 0;
         bool t_near = false, t_msdf = false;
 
-        auto set_scissor_and_uniforms = [&](Rect clip_px, Corners clip_r) -> bool {
-            int sx = std::max(0, static_cast<int>(std::floor(clip_px.x)));
-            int sy = std::max(0, static_cast<int>(std::floor(clip_px.y)));
-            int sx2 = std::min(width_, static_cast<int>(std::ceil(clip_px.right())));
-            int sy2 = std::min(height_, static_cast<int>(std::ceil(clip_px.bottom())));
+        auto set_scissor_and_uniforms = [&](const MtlClipState& cs, MtlUniforms& u) -> bool {
+            int sx = std::max(0, static_cast<int>(std::floor(cs.scissor.x)));
+            int sy = std::max(0, static_cast<int>(std::floor(cs.scissor.y)));
+            int sx2 = std::min(width_, static_cast<int>(std::ceil(cs.scissor.right())));
+            int sy2 = std::min(height_, static_cast<int>(std::ceil(cs.scissor.bottom())));
             if (sx2 <= sx || sy2 <= sy) return false;
             MTLScissorRect sc{static_cast<NSUInteger>(sx), static_cast<NSUInteger>(sy),
                               static_cast<NSUInteger>(sx2 - sx), static_cast<NSUInteger>(sy2 - sy)};
             [enc setScissorRect:sc];
-            MtlUniforms u{};
             u.viewport[0] = static_cast<float>(width_); u.viewport[1] = static_cast<float>(height_);
-            u.clip_rect[0] = clip_px.x; u.clip_rect[1] = clip_px.y;
-            u.clip_rect[2] = clip_px.w; u.clip_rect[3] = clip_px.h;
-            u.clip_radii[0] = clip_r.tr; u.clip_radii[1] = clip_r.br;
-            u.clip_radii[2] = clip_r.tl; u.clip_radii[3] = clip_r.bl;
+            u.clip_rect[0] = cs.r0_rect.x; u.clip_rect[1] = cs.r0_rect.y;
+            u.clip_rect[2] = cs.r0_rect.w; u.clip_rect[3] = cs.r0_rect.h;
+            u.clip_radii[0] = cs.r0_radii.tr; u.clip_radii[1] = cs.r0_radii.br;
+            u.clip_radii[2] = cs.r0_radii.tl; u.clip_radii[3] = cs.r0_radii.bl;
+            u.outer_clip_rect[0] = cs.r1_rect.x; u.outer_clip_rect[1] = cs.r1_rect.y;
+            u.outer_clip_rect[2] = cs.r1_rect.w; u.outer_clip_rect[3] = cs.r1_rect.h;
+            u.outer_clip_radii[0] = cs.r1_radii.tr; u.outer_clip_radii[1] = cs.r1_radii.br;
+            u.outer_clip_radii[2] = cs.r1_radii.tl; u.outer_clip_radii[3] = cs.r1_radii.bl;
             [enc setVertexBytes:&u length:sizeof(u) atIndex:1];
             [enc setFragmentBytes:&u length:sizeof(u) atIndex:1];
             return true;
@@ -364,7 +448,8 @@ void MetalBackend::render(const Scene& scene, Color clear_color, float dpi_scale
 
         auto flush_quads = [&]() {
             if (qverts.empty()) return;
-            if (set_scissor_and_uniforms(q_clip, q_radii)) {
+            MtlUniforms u{};
+            if (set_scissor_and_uniforms(q_cs, u)) {
                 id<MTLBuffer> vb = [mtl_->device newBufferWithBytes:qverts.data()
                                                              length:qverts.size() * sizeof(MtlQuadVertex)
                                                             options:MTLResourceStorageModeShared];
@@ -378,7 +463,8 @@ void MetalBackend::render(const Scene& scene, Color clear_color, float dpi_scale
         auto flush_tex = [&]() {
             if (tverts.empty() || t_id == 0) { tverts.clear(); return; }
             auto it = mtl_->textures.find(t_id);
-            if (it != mtl_->textures.end() && set_scissor_and_uniforms(t_clip, t_radii)) {
+            MtlUniforms u{};
+            if (it != mtl_->textures.end() && set_scissor_and_uniforms(t_cs, u)) {
                 id<MTLBuffer> vb = [mtl_->device newBufferWithBytes:tverts.data()
                                                              length:tverts.size() * sizeof(MtlTexVertex)
                                                             options:MTLResourceStorageModeShared];
@@ -392,18 +478,20 @@ void MetalBackend::render(const Scene& scene, Color clear_color, float dpi_scale
         };
 
         for (const auto& c : scene.commands()) {
-            Rect clip_px{c.clip.x * dpi_scale, c.clip.y * dpi_scale, c.clip.w * dpi_scale, c.clip.h * dpi_scale};
-            Corners clip_r{c.clip_radii.tl * dpi_scale, c.clip_radii.tr * dpi_scale,
-                           c.clip_radii.br * dpi_scale, c.clip_radii.bl * dpi_scale};
+            MtlClipState cs{};
+            cs.scissor = {c.clip.x * dpi_scale, c.clip.y * dpi_scale, c.clip.w * dpi_scale, c.clip.h * dpi_scale};
+            if (cs.scissor.empty()) continue;
+            cs.r0_rect = {c.clip_rect.x * dpi_scale, c.clip_rect.y * dpi_scale, c.clip_rect.w * dpi_scale, c.clip_rect.h * dpi_scale};
+            cs.r0_radii = {c.clip_radii.tl * dpi_scale, c.clip_radii.tr * dpi_scale, c.clip_radii.br * dpi_scale, c.clip_radii.bl * dpi_scale};
+            cs.r1_rect = {c.outer_clip_rect.x * dpi_scale, c.outer_clip_rect.y * dpi_scale, c.outer_clip_rect.w * dpi_scale, c.outer_clip_rect.h * dpi_scale};
+            cs.r1_radii = {c.outer_clip_radii.tl * dpi_scale, c.outer_clip_radii.tr * dpi_scale, c.outer_clip_radii.br * dpi_scale, c.outer_clip_radii.bl * dpi_scale};
 
             if (c.kind == PrimitiveKind::Quad || c.kind == PrimitiveKind::Shadow) {
                 flush_tex();
-                if (!qverts.empty() &&
-                    (clip_px.x != q_clip.x || clip_px.y != q_clip.y || clip_px.w != q_clip.w || clip_px.h != q_clip.h ||
-                     clip_r.tl != q_radii.tl || clip_r.tr != q_radii.tr || clip_r.br != q_radii.br || clip_r.bl != q_radii.bl)) {
+                if (!qverts.empty() && !clip_eq(q_cs, cs)) {
                     flush_quads();
                 }
-                q_clip = clip_px; q_radii = clip_r;
+                q_cs = cs;
 
                 float rect[4]{}, inner[4]{}, bg0[4]{}, bg1[4]{}, border[4]{}, rad[4]{}, prm[4]{};
                 if (c.kind == PrimitiveKind::Quad) {
@@ -412,18 +500,21 @@ void MetalBackend::render(const Scene& scene, Color clear_color, float dpi_scale
                     float w = q.bounds.w * dpi_scale, h = q.bounds.h * dpi_scale;
                     if (q.snap_to_pixel) {
                         float rx = std::round(x), ry = std::round(y);
-                        w = std::max(1.0f, std::round(x + w) - rx);
-                        h = std::max(1.0f, std::round(y + h) - ry);
+                        w = std::max(0.0f, std::round(x + w) - rx);
+                        h = std::max(0.0f, std::round(y + h) - ry);
                         x = rx; y = ry;
                     }
+                    if (w <= 0.0f || h <= 0.0f) continue;
                     rect[0] = x; rect[1] = y; rect[2] = w; rect[3] = h;
-                    std::memcpy(inner, rect, sizeof(inner));
                     bg0[0] = q.background.r; bg0[1] = q.background.g; bg0[2] = q.background.b; bg0[3] = q.background.a;
                     bg1[0] = q.background_end.r; bg1[1] = q.background_end.g; bg1[2] = q.background_end.b; bg1[3] = q.background_end.a;
                     border[0] = q.border_color.r; border[1] = q.border_color.g; border[2] = q.border_color.b; border[3] = q.border_color.a;
                     rad[0] = q.corner_radii.tr * dpi_scale; rad[1] = q.corner_radii.br * dpi_scale;
                     rad[2] = q.corner_radii.tl * dpi_scale; rad[3] = q.corner_radii.bl * dpi_scale;
-                    prm[0] = q.border_width > 0.0f ? std::max(1.0f, std::round(q.border_width * dpi_scale)) : 0.0f;
+                    prm[0] = q.border_width > 0.0f
+                                 ? (q.snap_to_pixel ? std::max(1.0f, std::round(q.border_width * dpi_scale))
+                                                    : q.border_width * dpi_scale)
+                                 : 0.0f;
                     prm[3] = q.gradient == GradientDirection::Vertical ? 1.0f
                            : (q.gradient == GradientDirection::Horizontal ? 2.0f : 0.0f);
                 } else {
@@ -438,8 +529,10 @@ void MetalBackend::render(const Scene& scene, Color clear_color, float dpi_scale
                     rect[0] = inner[0] - pad; rect[1] = inner[1] - pad;
                     rect[2] = inner[2] + pad * 2.0f; rect[3] = inner[3] + pad * 2.0f;
                     bg0[0] = s.shadow.color.r; bg0[1] = s.shadow.color.g; bg0[2] = s.shadow.color.b; bg0[3] = s.shadow.color.a;
-                    rad[0] = s.corner_radii.tr * dpi_scale; rad[1] = s.corner_radii.br * dpi_scale;
-                    rad[2] = s.corner_radii.tl * dpi_scale; rad[3] = s.corner_radii.bl * dpi_scale;
+                    rad[0] = std::max(0.0f, s.corner_radii.tr * dpi_scale + spread);
+                    rad[1] = std::max(0.0f, s.corner_radii.br * dpi_scale + spread);
+                    rad[2] = std::max(0.0f, s.corner_radii.tl * dpi_scale + spread);
+                    rad[3] = std::max(0.0f, s.corner_radii.bl * dpi_scale + spread);
                     prm[1] = blur; prm[2] = 1.0f;
                 }
                 const float x0 = rect[0], y0 = rect[1], x1 = rect[0] + rect[2], y1 = rect[1] + rect[3];
@@ -461,28 +554,27 @@ void MetalBackend::render(const Scene& scene, Color clear_color, float dpi_scale
             } else if (c.kind == PrimitiveKind::TextureQuad || c.kind == PrimitiveKind::MsdfIcon) {
                 flush_quads();
                 bool is_msdf = (c.kind == PrimitiveKind::MsdfIcon);
-                uint64_t tid = is_msdf ? c.msdf_icon.texture.id : c.texture_quad.texture.id;
-                auto it = mtl_->textures.find(tid);
+                const TextureHandle& th = is_msdf ? c.msdf_icon.texture : c.tex_quad.texture;
+                if (!owns_texture(th)) continue;
+                auto it = mtl_->textures.find(th.id);
                 if (it == mtl_->textures.end()) continue;
-                bool near = is_msdf ? false : c.texture_quad.nearest_filter;
-                if (!tverts.empty() &&
-                    (tid != t_id || near != t_near || is_msdf != t_msdf ||
-                     clip_px.x != t_clip.x || clip_px.y != t_clip.y || clip_px.w != t_clip.w || clip_px.h != t_clip.h ||
-                     clip_r.tl != t_radii.tl || clip_r.tr != t_radii.tr || clip_r.br != t_radii.br || clip_r.bl != t_radii.bl)) {
+                bool near = is_msdf ? false : c.tex_quad.nearest_filter;
+                if (!tverts.empty() && (th.id != t_id || near != t_near || is_msdf != t_msdf || !clip_eq(t_cs, cs))) {
                     flush_tex();
                 }
-                t_clip = clip_px; t_radii = clip_r; t_id = tid; t_near = near; t_msdf = is_msdf;
+                t_cs = cs; t_id = th.id; t_near = near; t_msdf = is_msdf;
 
-                float x = (is_msdf ? c.msdf_icon.bounds.x : c.texture_quad.bounds.x) * dpi_scale;
-                float y = (is_msdf ? c.msdf_icon.bounds.y : c.texture_quad.bounds.y) * dpi_scale;
-                float w = (is_msdf ? c.msdf_icon.bounds.w : c.texture_quad.bounds.w) * dpi_scale;
-                float h = (is_msdf ? c.msdf_icon.bounds.h : c.texture_quad.bounds.h) * dpi_scale;
-                Rect uvr = is_msdf ? c.msdf_icon.uv_rect : c.texture_quad.uv_rect;
-                Color tc = is_msdf ? c.msdf_icon.tint : c.texture_quad.tint;
+                float x = (is_msdf ? c.msdf_icon.bounds.x : c.tex_quad.bounds.x) * dpi_scale;
+                float y = (is_msdf ? c.msdf_icon.bounds.y : c.tex_quad.bounds.y) * dpi_scale;
+                float w = (is_msdf ? c.msdf_icon.bounds.w : c.tex_quad.bounds.w) * dpi_scale;
+                float h = (is_msdf ? c.msdf_icon.bounds.h : c.tex_quad.bounds.h) * dpi_scale;
+                Rect uvr = is_msdf ? c.msdf_icon.uv_rect : c.tex_quad.uv_rect;
+                Color tc = is_msdf ? c.msdf_icon.tint : c.tex_quad.tint;
                 float tint[4] = {tc.r, tc.g, tc.b, tc.a};
+                float mode = is_msdf ? 1.0f : (c.tex_quad.alpha_mode == AlphaMode::Premultiplied ? 2.0f : 0.0f);
                 float prm[4] = {is_msdf ? c.msdf_icon.px_range : 0.0f,
                                 static_cast<float>(it->second.width), static_cast<float>(it->second.height),
-                                is_msdf ? 1.0f : 0.0f};
+                                mode};
                 const float xy[6][2] = {{x, y}, {x + w, y}, {x, y + h}, {x + w, y}, {x + w, y + h}, {x, y + h}};
                 const float uv[6][2] = {{uvr.x, uvr.y}, {uvr.right(), uvr.y}, {uvr.x, uvr.bottom()},
                                         {uvr.right(), uvr.y}, {uvr.right(), uvr.bottom()}, {uvr.x, uvr.bottom()}};
@@ -494,19 +586,69 @@ void MetalBackend::render(const Scene& scene, Color clear_color, float dpi_scale
                     std::memcpy(v.params, prm, sizeof(prm));
                     tverts.push_back(v);
                 }
+            } else if (c.kind == PrimitiveKind::CpuFramebuffer) {
+                flush_quads();
+                flush_tex();
+                const auto& v = c.cpu_fb.view;
+                if (!v.valid()) continue;
+                if (!cpu_upload_tex_.valid() || cpu_upload_tex_.width != v.width || cpu_upload_tex_.height != v.height) {
+                    destroy_texture(cpu_upload_tex_);
+                    cpu_upload_tex_ = create_rgba8_texture(v.width, v.height, nullptr);
+                }
+                if (!cpu_upload_tex_.valid()) continue;
+                update_rgba8_texture(cpu_upload_tex_, 0, 0, v.width, v.height, v.rgba8_pixels, v.stride_bytes);
+                t_cs = cs; t_id = cpu_upload_tex_.id; t_near = false; t_msdf = false;
+                float x = c.cpu_fb.bounds.x * dpi_scale, y = c.cpu_fb.bounds.y * dpi_scale;
+                float w = c.cpu_fb.bounds.w * dpi_scale, h = c.cpu_fb.bounds.h * dpi_scale;
+                float tint[4] = {1, 1, 1, 1};
+                float mode = (v.alpha_mode == AlphaMode::Premultiplied) ? 2.0f : 0.0f;
+                float prm[4] = {0, 0, 0, mode};
+                const float xy[6][2] = {{x, y}, {x + w, y}, {x, y + h}, {x + w, y}, {x + w, y + h}, {x, y + h}};
+                const float uv[6][2] = {{0, 0}, {1, 0}, {0, 1}, {1, 0}, {1, 1}, {0, 1}};
+                for (int i = 0; i < 6; ++i) {
+                    MtlTexVertex tv{};
+                    tv.pos[0] = xy[i][0]; tv.pos[1] = xy[i][1];
+                    tv.uv[0] = uv[i][0]; tv.uv[1] = uv[i][1];
+                    std::memcpy(tv.tint, tint, sizeof(tint));
+                    std::memcpy(tv.params, prm, sizeof(prm));
+                    tverts.push_back(tv);
+                }
+                flush_tex();
+            } else if (c.kind == PrimitiveKind::Line) {
+                flush_quads();
+                flush_tex();
+                float ax = c.line.p0.x * dpi_scale, ay = c.line.p0.y * dpi_scale;
+                float bx = c.line.p1.x * dpi_scale, by = c.line.p1.y * dpi_scale;
+                float thick = std::max(1.0f, c.line.thickness * dpi_scale);
+                float pad = thick + 2.0f;
+                float x0 = std::min(ax, bx) - pad, y0 = std::min(ay, by) - pad;
+                float x1 = std::max(ax, bx) + pad, y1 = std::max(ay, by) + pad;
+                MtlUniforms u{};
+                u.line_seg[0] = ax; u.line_seg[1] = ay; u.line_seg[2] = bx; u.line_seg[3] = by;
+                u.line_color[0] = c.line.color.r; u.line_color[1] = c.line.color.g;
+                u.line_color[2] = c.line.color.b; u.line_color[3] = c.line.color.a;
+                u.line_params[0] = thick;
+                if (set_scissor_and_uniforms(cs, u)) {
+                    const float verts[12] = {x0, y0, x1, y0, x0, y1, x1, y0, x1, y1, x0, y1};
+                    [enc setRenderPipelineState:mtl_->line_pso];
+                    [enc setVertexBytes:verts length:sizeof(verts) atIndex:0];
+                    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+                }
             } else if (c.kind == PrimitiveKind::CustomGpuDraw) {
                 flush_quads();
                 flush_tex();
                 if (c.custom_draw) {
                     Rect b_px{c.custom_bounds.x * dpi_scale, c.custom_bounds.y * dpi_scale,
                               c.custom_bounds.w * dpi_scale, c.custom_bounds.h * dpi_scale};
-                    c.custom_draw(*this, b_px, clip_px);
+                    c.custom_draw(*this, b_px, cs.scissor);
+                    [enc setViewport:vp];
                 }
             }
         }
 
         flush_quads();
         flush_tex();
+        mtl_->active_enc = nil;
         [enc endEncoding];
 
         mtl_->pending_drawable = drawable;
@@ -547,27 +689,50 @@ TextureHandle MetalBackend::create_rgba8_texture(int width, int height, const ui
         }
         uint64_t id = next_tex_id_++;
         mtl_->textures[id] = MetalState::TexEntry{tex, width, height};
-        return TextureHandle{id, (__bridge void*)tex, width, height};
+        return TextureHandle{id, (__bridge void*)tex, width, height, device_epoch()};
     }
 }
 
 bool MetalBackend::update_rgba8_texture(TextureHandle tex, int x, int y, int w, int h,
                                         const uint8_t* rgba8, int stride_bytes) {
+    if (!owns_texture(tex) || !rgba8 || w <= 0 || h <= 0) return false;
     auto it = mtl_->textures.find(tex.id);
-    if (it == mtl_->textures.end() || !rgba8 || w <= 0 || h <= 0) return false;
+    if (it == mtl_->textures.end()) return false;
+
+    int eff_stride = stride_bytes > 0 ? stride_bytes : (w * 4);
+    int x0 = std::max(0, x);
+    int y0 = std::max(0, y);
+    int x1 = std::min(it->second.width, x + w);
+    int y1 = std::min(it->second.height, y + h);
+    if (x1 <= x0 || y1 <= y0) return false;
+    int rw = x1 - x0;
+    int rh = y1 - y0;
+    const uint8_t* src_base = rgba8 + static_cast<size_t>(y0 - y) * eff_stride + static_cast<size_t>(x0 - x) * 4;
+
     @autoreleasepool {
-        MTLRegion r = MTLRegionMake2D(static_cast<NSUInteger>(std::max(0, x)),
-                                      static_cast<NSUInteger>(std::max(0, y)),
-                                      static_cast<NSUInteger>(w),
-                                      static_cast<NSUInteger>(h));
-        NSUInteger bpr = static_cast<NSUInteger>(stride_bytes > 0 ? stride_bytes : w * 4);
-        [it->second.tex replaceRegion:r mipmapLevel:0 withBytes:rgba8 bytesPerRow:bpr];
+        MTLRegion r = MTLRegionMake2D(static_cast<NSUInteger>(x0),
+                                      static_cast<NSUInteger>(y0),
+                                      static_cast<NSUInteger>(rw),
+                                      static_cast<NSUInteger>(rh));
+        if (eff_stride == rw * 4) {
+            [it->second.tex replaceRegion:r mipmapLevel:0 withBytes:src_base bytesPerRow:static_cast<NSUInteger>(rw * 4)];
+        } else {
+            std::vector<uint8_t> packed(static_cast<size_t>(rw) * rh * 4);
+            for (int row = 0; row < rh; ++row) {
+                std::memcpy(packed.data() + static_cast<size_t>(row) * rw * 4,
+                            src_base + static_cast<size_t>(row) * eff_stride,
+                            static_cast<size_t>(rw) * 4);
+            }
+            [it->second.tex replaceRegion:r mipmapLevel:0 withBytes:packed.data() bytesPerRow:static_cast<NSUInteger>(rw * 4)];
+        }
         return true;
     }
 }
 
 void MetalBackend::destroy_texture(TextureHandle& tex) {
-    mtl_->textures.erase(tex.id);
+    if (owns_texture(tex)) {
+        mtl_->textures.erase(tex.id);
+    }
     tex = {};
 }
 
