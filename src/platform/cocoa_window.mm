@@ -265,19 +265,7 @@ uint32_t cocoa_pressed_buttons_mask() {
 
     const BOOL zeroPressure = isUpOrCancel || ((pe.buttons_mask & prismaui::pointer_buttons::Left) == 0);
     pe.sample = [self sampleFromTabletEvent:ev forceZeroPressure:zeroPressure];
-
-    if (action == prismaui::PointerAction::Move) {
-        NSArray<NSEvent*>* coalesced = [NSEvent coalescedEventsForEvent:ev];
-        if (coalesced.count > 1) {
-            pe.coalesced.reserve(coalesced.count);
-            for (NSEvent* ce in coalesced) {
-                pe.coalesced.push_back([self sampleFromTabletEvent:ce forceZeroPressure:zeroPressure]);
-            }
-        }
-    }
-    if (pe.coalesced.empty()) {
-        pe.coalesced.push_back(pe.sample);
-    }
+    pe.coalesced.push_back(pe.sample);
     pe.mods = cocoa_mods(ev.modifierFlags);
     self.owner->dispatch_pointer(pe);
     return YES;
