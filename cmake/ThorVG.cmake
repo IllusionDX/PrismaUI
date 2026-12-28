@@ -1,5 +1,6 @@
-# Fetches and builds ThorVG v1.1.4 as a minimal static C++ library (CPU rasterizer + SVG + Lottie loaders)
-# via CPM.cmake, with zero git submodules in the repository.
+# Fetches and builds ThorVG v1.1.4 as a minimal static C++ library
+# (CPU rasterizer + SVG + Lottie + static PNG/JPEG/WebP codecs) via CPM.cmake,
+# with zero git submodules in the repository.
 
 include(${CMAKE_CURRENT_LIST_DIR}/CPM.cmake)
 
@@ -21,16 +22,29 @@ if (thorvg_ADDED)
 #define THORVG_CPU_ENGINE_SUPPORT 1
 #define THORVG_SVG_LOADER_SUPPORT 1
 #define THORVG_LOTTIE_LOADER_SUPPORT 1
+#define THORVG_PNG_LOADER_SUPPORT 1
+#define THORVG_JPG_LOADER_SUPPORT 1
+#define THORVG_WEBP_LOADER_SUPPORT 1
 #define THORVG_FILE_IO_SUPPORT 1
 ")
 
     set(TVG_SRC "${thorvg_SOURCE_DIR}/src")
+    set(PRISMAUI_THORVG_SRC_DIR "${TVG_SRC}")
+
     file(GLOB TVG_COMMON_SRCS     "${TVG_SRC}/common/*.cpp")
     file(GLOB TVG_RENDERER_SRCS   "${TVG_SRC}/renderer/*.cpp")
     file(GLOB TVG_CPU_ENGINE_SRCS "${TVG_SRC}/renderer/cpu_engine/*.cpp")
     file(GLOB TVG_RAW_SRCS        "${TVG_SRC}/modules/raw/*.cpp")
     file(GLOB TVG_SVG_SRCS        "${TVG_SRC}/modules/svg/*.cpp")
     file(GLOB TVG_LOTTIE_SRCS     "${TVG_SRC}/modules/lottie/*.cpp")
+    file(GLOB TVG_PNG_SRCS        "${TVG_SRC}/modules/png/static/*.cpp")
+    file(GLOB TVG_JPG_SRCS        "${TVG_SRC}/modules/jpg/static/*.cpp")
+    file(GLOB TVG_WEBP_SRCS
+        "${TVG_SRC}/modules/webp/static/*.cpp"
+        "${TVG_SRC}/modules/webp/static/dec/*.cpp"
+        "${TVG_SRC}/modules/webp/static/dsp/*.cpp"
+        "${TVG_SRC}/modules/webp/static/utils/*.cpp"
+    )
 
     # ThorVG v1.1.4 defines unsized global `operator new` / `operator delete` at the bottom of
     # `tvgInitializer.cpp` without C++14/C++20 sized `operator delete(void*, size_t)` or aligned overloads,
@@ -50,6 +64,9 @@ if (thorvg_ADDED)
         ${TVG_RAW_SRCS}
         ${TVG_SVG_SRCS}
         ${TVG_LOTTIE_SRCS}
+        ${TVG_PNG_SRCS}
+        ${TVG_JPG_SRCS}
+        ${TVG_WEBP_SRCS}
     )
 
     target_include_directories(thorvg_static
@@ -67,6 +84,9 @@ if (thorvg_ADDED)
             "${TVG_SRC}/modules/svg"
             "${TVG_SRC}/modules/lottie"
             "${TVG_SRC}/modules/lottie/rapidjson"
+            "${TVG_SRC}/modules/png/static"
+            "${TVG_SRC}/modules/jpg/static"
+            "${TVG_SRC}/modules/webp/static"
     )
 
     target_compile_definitions(thorvg_static

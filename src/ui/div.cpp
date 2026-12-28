@@ -163,18 +163,38 @@ void Div::paint(Rect bounds, Scene& scene, PaintContext& cx) {
         effective_bws = {};
     }
 
-    if (transition_speed_ > 0.0f && effective_id_ != 0 && cx.transitions) {
+    if (transition_mode_ != TransitionMode::None && effective_id_ != 0 && cx.transitions) {
         const uint64_t kBgKey = effective_id_ * 0x9E3779B97F4A7C15ull ^ 1ull;
         const uint64_t kEndKey = effective_id_ * 0x9E3779B97F4A7C15ull ^ 2ull;
         const uint64_t kBorderKey = effective_id_ * 0x9E3779B97F4A7C15ull ^ 3ull;
-        target_bg = cx.transitions->damp_color(kBgKey, target_bg, transition_speed_, cx.dt);
+        const uint64_t kOpacityKey = effective_id_ * 0x9E3779B97F4A7C15ull ^ 4ull;
+        auto step_col = [&](uint64_t key, Color col) -> Color {
+            if (transition_mode_ == TransitionMode::ExpDamp && transition_speed_ > 0.0f) {
+                return cx.transitions->damp_color(key, col, transition_speed_, cx.dt);
+            }
+            if (transition_mode_ == TransitionMode::EasingTween) {
+                return cx.transitions->tween_color(key, col, transition_duration_, transition_curve_, cx.dt);
+            }
+            if (transition_mode_ == TransitionMode::Spring) {
+                return cx.transitions->spring_color(key, col, transition_spring_cfg_, cx.dt);
+            }
+            return col;
+        };
+        target_bg = step_col(kBgKey, target_bg);
         if (gradient_ != GradientDirection::None && !drag_targeted) {
-            target_bg_end = cx.transitions->damp_color(kEndKey, target_bg_end, transition_speed_, cx.dt);
+            target_bg_end = step_col(kEndKey, target_bg_end);
         } else {
             target_bg_end = target_bg;
         }
         if (effective_bw > 0.0f || effective_bws.any_positive()) {
-            target_border = cx.transitions->damp_color(kBorderKey, target_border, transition_speed_, cx.dt);
+            target_border = step_col(kBorderKey, target_border);
+        }
+        if (transition_mode_ == TransitionMode::ExpDamp && transition_speed_ > 0.0f) {
+            target_opacity = std::clamp(cx.transitions->damp_float(kOpacityKey, target_opacity, transition_speed_, cx.dt), 0.0f, 1.0f);
+        } else if (transition_mode_ == TransitionMode::EasingTween) {
+            target_opacity = std::clamp(cx.transitions->tween_float(kOpacityKey, target_opacity, transition_duration_, transition_curve_, cx.dt), 0.0f, 1.0f);
+        } else if (transition_mode_ == TransitionMode::Spring) {
+            target_opacity = std::clamp(cx.transitions->spring_float(kOpacityKey, target_opacity, transition_spring_cfg_, cx.dt), 0.0f, 1.0f);
         }
     }
 

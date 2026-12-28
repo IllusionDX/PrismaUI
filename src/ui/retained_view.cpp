@@ -122,7 +122,7 @@ LayoutNodeId RetainedViewElement::request_layout(LayoutNodeId parent, LayoutCont
                         (rec->measured_intrinsic.width <= 0.0f && rec->measured_intrinsic.height <= 0.0f)) {
                         if (rec->cached_root) {
                             LayoutTree measure_tree;
-                            LayoutContext mcx{measure_tree, cx.glyphs, cx.dpi_scale};
+                            LayoutContext mcx{measure_tree, cx.glyphs, cx.dpi_scale, cx.images};
                             LayoutNodeId mroot = rec->cached_root->request_layout(kInvalidLayoutNode, mcx);
                             measure_tree.compute(mroot, {1e6f, 1e6f});
                             Rect mb = measure_tree.bounds(mroot);
@@ -154,7 +154,7 @@ void RetainedViewElement::prepaint(Rect bounds, Window& window, PrepaintContext&
 
     if (!rec->layout_valid || size_changed) {
         rec->local_layout.clear();
-        LayoutContext lcx{rec->local_layout, cx.glyphs, cx.dpi_scale};
+        LayoutContext lcx{rec->local_layout, cx.glyphs, cx.dpi_scale, window.image_cache()};
         rec->local_root_id = rec->cached_root->request_layout(kInvalidLayoutNode, lcx);
         rec->local_layout.compute(rec->local_root_id, {bounds.w, bounds.h});
         rec->last_allocated_size = {bounds.w, bounds.h};
@@ -263,7 +263,9 @@ void RetainedViewElement::paint(Rect bounds, Scene& scene, PaintContext& cx) {
         bounds.origin(),
         cx.hitboxes,
         cx.deferred_queue,
-        cx.active_drop_target_id
+        cx.active_drop_target_id,
+        cx.vectors,
+        cx.images
     };
 
     Rect root_bounds = rec->local_layout.bounds(rec->local_root_id);

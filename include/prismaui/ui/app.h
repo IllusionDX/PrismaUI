@@ -72,6 +72,8 @@ using TimerCallback = std::function<void(Window&)>;
 // Builds a hierarchical semantic accessibility tree from a frame's `HitboxRegistry` snapshot.
 std::vector<AccessibilityNode> build_accessibility_tree(const HitboxRegistry& hitboxes, uint64_t focused_id = 0);
 
+class ImageCache;
+
 class Window {
 public:
     Window() : liveness_(std::make_shared<detail::WindowLiveness>(this)) {
@@ -85,6 +87,7 @@ public:
     virtual float dpi_scale() const = 0;
     virtual WindowAppearance appearance() const { return WindowAppearance::Dark; }
     virtual GpuContext& gpu() = 0;
+    virtual ImageCache* image_cache() { return nullptr; }
     virtual Vec2 mouse_position() const = 0;
 
     virtual void* native_window_handle() const { return nullptr; }

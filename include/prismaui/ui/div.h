@@ -234,6 +234,7 @@ public:
     PUI_DIV_METHOD(w, (float px_val), { style_.width = Length::px(px_val); })
     PUI_DIV_METHOD(h, (float px_val), { style_.height = Length::px(px_val); })
     PUI_DIV_METHOD(size, (float px_val), { style_.width = Length::px(px_val); style_.height = Length::px(px_val); })
+    PUI_DIV_METHOD(size, (float w_px, float h_px), { style_.width = Length::px(w_px); style_.height = Length::px(h_px); })
     PUI_DIV_METHOD(w_pct, (float pct), { style_.width = Length::percent(pct); })
     PUI_DIV_METHOD(h_pct, (float pct), { style_.height = Length::percent(pct); })
     PUI_DIV_METHOD(w_full, (), { style_.width = Length::percent(100.0f); })
@@ -353,9 +354,32 @@ public:
     PUI_DIV_METHOD(scroll_x, (float x), { scroll_offset_.x = x; })
     PUI_DIV_METHOD(scroll_y, (float y), { scroll_offset_.y = y; })
     PUI_DIV_METHOD(snap_pixels, (bool enabled = true), { snap_to_pixel_ = enabled; })
-    PUI_DIV_METHOD(transition, (float speed = 18.0f), { transition_speed_ = speed; })
-    PUI_DIV_METHOD(transition_fast, (), { transition_speed_ = 28.0f; })
-    PUI_DIV_METHOD(transition_slow, (), { transition_speed_ = 10.0f; })
+    PUI_DIV_METHOD(transition, (float speed = 18.0f), {
+        transition_mode_ = TransitionMode::ExpDamp;
+        transition_speed_ = speed;
+    })
+    PUI_DIV_METHOD(transition_fast, (), {
+        transition_mode_ = TransitionMode::ExpDamp;
+        transition_speed_ = 28.0f;
+    })
+    PUI_DIV_METHOD(transition_slow, (), {
+        transition_mode_ = TransitionMode::ExpDamp;
+        transition_speed_ = 10.0f;
+    })
+    PUI_DIV_METHOD(transition_ease, (float duration_sec, EasingCurve curve = EasingCurve::ease_out()), {
+        transition_mode_ = TransitionMode::EasingTween;
+        transition_duration_ = duration_sec;
+        transition_curve_ = curve;
+    })
+    PUI_DIV_METHOD(transition_bezier, (float duration_sec, CubicBezier bezier), {
+        transition_mode_ = TransitionMode::EasingTween;
+        transition_duration_ = duration_sec;
+        transition_curve_ = EasingCurve(bezier);
+    })
+    PUI_DIV_METHOD(transition_spring, (SpringConfig cfg = SpringConfig::snappy()), {
+        transition_mode_ = TransitionMode::Spring;
+        transition_spring_cfg_ = cfg;
+    })
 
 #undef PUI_DIV_METHOD
 
@@ -558,7 +582,17 @@ private:
     bool has_transform_ = false;
     float rotation_rad_ = 0.0f;
     bool has_rotation_ = false;
+    enum class TransitionMode : uint8_t {
+        None = 0,
+        ExpDamp = 1,
+        EasingTween = 2,
+        Spring = 3
+    };
+    TransitionMode transition_mode_ = TransitionMode::None;
     float transition_speed_ = 0.0f;
+    float transition_duration_ = 0.2f;
+    EasingCurve transition_curve_ = EasingCurve::ease_out();
+    SpringConfig transition_spring_cfg_ = SpringConfig::snappy();
     bool clip_children_ = false;
     Vec2 scroll_offset_{};
     bool snap_to_pixel_ = true;

@@ -43,6 +43,7 @@ public:
     Size viewport_size() const override { return {800, 600}; }
     float dpi_scale() const override { return 1.0f; }
     GpuContext& gpu() override { return gpu_; }
+    ImageCache* image_cache() override { return &image_cache_; }
     Vec2 mouse_position() const override { return mouse_; }
     void set_cursor(CursorKind c) override { cursor_ = c; }
     void capture_mouse(uint64_t id) override { captured_ = id; }
@@ -115,6 +116,7 @@ private:
         TimerCallback cb;
     };
     GpuContext& gpu_;
+    ImageCache image_cache_{gpu_};
     std::mutex ui_task_mtx_;
     std::vector<std::function<void()>> ui_tasks_;
     TimerId next_timer_id_ = 1;

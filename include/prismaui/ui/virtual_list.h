@@ -196,7 +196,7 @@ public:
         if (end_idx <= first_idx || visible.empty()) return;
 
         mounted_.reserve(end_idx - first_idx);
-        LayoutContext slice_lcx{slice_tree_, cx.glyphs, cx.dpi_scale};
+        LayoutContext slice_lcx{slice_tree_, cx.glyphs, cx.dpi_scale, window.image_cache()};
 
         for (size_t idx = first_idx; idx < end_idx; ++idx) {
             ElementPtr item_elem = builder_(idx, window);
@@ -273,7 +273,9 @@ public:
                 m.slot_origin,
                 cx.hitboxes,
                 cx.deferred_queue,
-                cx.active_drop_target_id
+                cx.active_drop_target_id,
+                cx.vectors,
+                cx.images
             };
             m.element->paint(m.bounds, scene, item_cx);
         }
