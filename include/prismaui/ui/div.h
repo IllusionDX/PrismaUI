@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -10,6 +11,7 @@
 #include <vector>
 #include "prismaui/core/arena.h"
 #include "prismaui/core/state.h"
+#include "prismaui/input/dnd.h"
 #include "prismaui/ui/element.h"
 #include "prismaui/ui/text.h"
 
@@ -90,15 +92,29 @@ public:
     PUI_DIV_METHOD(on_mouse_enter, (std::function<void()> h), { on_mouse_enter_ = std::move(h); })
     PUI_DIV_METHOD(on_mouse_leave, (std::function<void()> h), { on_mouse_leave_ = std::move(h); })
     PUI_DIV_METHOD(on_layout, (std::function<void(Rect bounds, float content_height)> h), { on_layout_ = std::move(h); })
+    PUI_DIV_METHOD(on_layout_2d, (std::function<void(Rect bounds, Size content_size)> h), { on_layout_2d_ = std::move(h); })
+
+    // Typed internal Drag & Drop
+    PUI_DIV_METHOD(on_drag, (DragStartHandler h), { on_drag_ = std::move(h); })
+    PUI_DIV_METHOD(on_drag_over, (DragOverHandler h), { on_drag_over_ = std::move(h); })
+    PUI_DIV_METHOD(on_drop, (DropHandler h), { on_drop_ = std::move(h); })
+    PUI_DIV_METHOD(drag_over_bg, (Color c), { drag_over_style_.bg(c); })
+    PUI_DIV_METHOD(drag_over_border, (Color c), { drag_over_style_.border_color(c); })
 
     // ---- Positioning ----
     PUI_DIV_METHOD(absolute, (), { style_.absolute = true; })
-    PUI_DIV_METHOD(left, (float px_val), { style_.abs_left = px_val; })
-    PUI_DIV_METHOD(top, (float px_val), { style_.abs_top = px_val; })
+    PUI_DIV_METHOD(left, (float px_val), { style_.abs_left = px_val; style_.has_abs_left = true; })
+    PUI_DIV_METHOD(top, (float px_val), { style_.abs_top = px_val; style_.has_abs_top = true; })
+    PUI_DIV_METHOD(right, (float px_val), { style_.abs_right = px_val; })
+    PUI_DIV_METHOD(bottom, (float px_val), { style_.abs_bottom = px_val; })
     PUI_DIV_METHOD(inset_0, (), {
         style_.absolute = true;
         style_.abs_left = 0.0f;
         style_.abs_top = 0.0f;
+        style_.has_abs_left = true;
+        style_.has_abs_top = true;
+        style_.abs_right = 0.0f;
+        style_.abs_bottom = 0.0f;
         style_.width = Length::percent(100.0f);
         style_.height = Length::percent(100.0f);
     })
@@ -108,22 +124,45 @@ public:
     PUI_DIV_METHOD(flex, (), {})
     PUI_DIV_METHOD(flex_row, (), { style_.direction = FlexDirection::Row; })
     PUI_DIV_METHOD(flex_col, (), { style_.direction = FlexDirection::Column; })
+    PUI_DIV_METHOD(flex_wrap, (), { style_.flex_wrap = FlexWrap::Wrap; })
+    PUI_DIV_METHOD(flex_nowrap, (), { style_.flex_wrap = FlexWrap::NoWrap; })
     PUI_DIV_METHOD(flex_1, (), { style_.flex_grow = 1.0f; style_.flex_shrink = 1.0f; })
-    PUI_DIV_METHOD(flex_auto, (), { style_.flex_grow = 1.0f; style_.flex_shrink = 1.0f; })
+    PUI_DIV_METHOD(flex_auto, (), {
+        style_.flex_grow = 1.0f;
+        style_.flex_shrink = 1.0f;
+        style_.flex_basis = Length::content();
+    })
     PUI_DIV_METHOD(flex_grow, (float v = 1.0f), { style_.flex_grow = v; })
     PUI_DIV_METHOD(flex_shrink, (float v = 1.0f), { style_.flex_shrink = v; })
     PUI_DIV_METHOD(flex_none, (), { style_.flex_grow = 0.0f; style_.flex_shrink = 0.0f; })
+    PUI_DIV_METHOD(basis, (float px_val), { style_.flex_basis = Length::px(px_val); })
+    PUI_DIV_METHOD(basis_pct, (float pct), { style_.flex_basis = Length::percent(pct); })
+    PUI_DIV_METHOD(basis_auto, (), { style_.flex_basis = Length::auto_size(); })
+    PUI_DIV_METHOD(basis_content, (), { style_.flex_basis = Length::content(); })
 
     PUI_DIV_METHOD(items_stretch, (), { style_.align_items = AlignItems::Stretch; })
     PUI_DIV_METHOD(items_start, (), { style_.align_items = AlignItems::Start; })
     PUI_DIV_METHOD(items_center, (), { style_.align_items = AlignItems::Center; })
     PUI_DIV_METHOD(items_end, (), { style_.align_items = AlignItems::End; })
 
+    PUI_DIV_METHOD(self_auto, (), { style_.align_self = AlignSelf::Auto; })
+    PUI_DIV_METHOD(self_stretch, (), { style_.align_self = AlignSelf::Stretch; })
+    PUI_DIV_METHOD(self_start, (), { style_.align_self = AlignSelf::Start; })
+    PUI_DIV_METHOD(self_center, (), { style_.align_self = AlignSelf::Center; })
+    PUI_DIV_METHOD(self_end, (), { style_.align_self = AlignSelf::End; })
+
     PUI_DIV_METHOD(justify_start, (), { style_.justify_content = JustifyContent::Start; })
     PUI_DIV_METHOD(justify_center, (), { style_.justify_content = JustifyContent::Center; })
     PUI_DIV_METHOD(justify_end, (), { style_.justify_content = JustifyContent::End; })
     PUI_DIV_METHOD(justify_between, (), { style_.justify_content = JustifyContent::SpaceBetween; })
     PUI_DIV_METHOD(justify_around, (), { style_.justify_content = JustifyContent::SpaceAround; })
+
+    PUI_DIV_METHOD(content_stretch, (), { style_.align_content = AlignContent::Stretch; })
+    PUI_DIV_METHOD(content_start, (), { style_.align_content = AlignContent::Start; })
+    PUI_DIV_METHOD(content_center, (), { style_.align_content = AlignContent::Center; })
+    PUI_DIV_METHOD(content_end, (), { style_.align_content = AlignContent::End; })
+    PUI_DIV_METHOD(content_between, (), { style_.align_content = AlignContent::SpaceBetween; })
+    PUI_DIV_METHOD(content_around, (), { style_.align_content = AlignContent::SpaceAround; })
 
     // ---- Sizing ----
     PUI_DIV_METHOD(w, (float px_val), { style_.width = Length::px(px_val); })
@@ -138,9 +177,12 @@ public:
     PUI_DIV_METHOD(min_h, (float px_val), { style_.min_height = px_val; })
     PUI_DIV_METHOD(max_w, (float px_val), { style_.max_width = px_val; })
     PUI_DIV_METHOD(max_h, (float px_val), { style_.max_height = px_val; })
+    PUI_DIV_METHOD(aspect_ratio, (float ratio), { style_.aspect_ratio = ratio; })
 
     // ---- Spacing ----
     PUI_DIV_METHOD(gap, (float px_val), { style_.gap = px_val; })
+    PUI_DIV_METHOD(row_gap, (float px_val), { style_.row_gap = px_val; })
+    PUI_DIV_METHOD(col_gap, (float px_val), { style_.column_gap = px_val; })
     PUI_DIV_METHOD(gap_1, (), { style_.gap = 4.0f; })
     PUI_DIV_METHOD(gap_2, (), { style_.gap = 8.0f; })
     PUI_DIV_METHOD(gap_3, (), { style_.gap = 12.0f; })
@@ -214,12 +256,19 @@ public:
     PUI_DIV_METHOD(shadow_lg, (), { shadow_ = {{0.0f, 8.0f}, 20.0f, -2.0f, {0, 0, 0, 0.48f}}; })
     PUI_DIV_METHOD(shadow_xl, (), { shadow_ = {{0.0f, 14.0f}, 32.0f, -4.0f, {0, 0, 0, 0.55f}}; })
 
-    // ---- Opacity, clipping, low-level scroll offset, pixel-snapping & damping transitions ----
+    // ---- Opacity, clipping, low-level 2D scroll offset, pixel-snapping & damping transitions ----
     PUI_DIV_METHOD(opacity, (float a), { opacity_ = a; })
     PUI_DIV_METHOD(clip, (), { clip_children_ = true; })
     PUI_DIV_METHOD(overflow_hidden, (), { clip_children_ = true; })
+    PUI_DIV_METHOD(overflow_x_scroll, (), { style_.overflow_x_scroll = true; clip_children_ = true; })
     PUI_DIV_METHOD(overflow_y_scroll, (), { style_.overflow_y_scroll = true; clip_children_ = true; })
+    PUI_DIV_METHOD(overflow_scroll, (), {
+        style_.overflow_x_scroll = true;
+        style_.overflow_y_scroll = true;
+        clip_children_ = true;
+    })
     PUI_DIV_METHOD(scroll_offset, (Vec2 off), { scroll_offset_ = off; })
+    PUI_DIV_METHOD(scroll_x, (float x), { scroll_offset_.x = x; })
     PUI_DIV_METHOD(scroll_y, (float y), { scroll_offset_.y = y; })
     PUI_DIV_METHOD(snap_pixels, (bool enabled = true), { snap_to_pixel_ = enabled; })
     PUI_DIV_METHOD(transition, (float speed = 18.0f), { transition_speed_ = speed; })
@@ -227,6 +276,23 @@ public:
     PUI_DIV_METHOD(transition_slow, (), { transition_speed_ = 10.0f; })
 
 #undef PUI_DIV_METHOD
+
+    template <typename T>
+    Div& draggable(std::string type_tag, T payload_val, std::string label = {},
+                   Color accent = rgb(0x3B82F6)) & {
+        DragPayload proto = DragPayload::make(std::move(type_tag), std::move(payload_val), std::move(label), accent);
+        on_drag_ = [p = std::move(proto)](const DragStartEvent&, Window&) -> std::optional<DragPayload> {
+            return p;
+        };
+        return *this;
+    }
+
+    template <typename T>
+    Div&& draggable(std::string type_tag, T payload_val, std::string label = {},
+                    Color accent = rgb(0x3B82F6)) && {
+        draggable(std::move(type_tag), std::move(payload_val), std::move(label), accent);
+        return std::move(*this);
+    }
 
     template <typename TElement,
               std::enable_if_t<std::is_base_of_v<Element, std::decay_t<TElement>>, int> = 0>
@@ -318,6 +384,7 @@ private:
     Color bg_end_ = Color::transparent();
     GradientDirection gradient_ = GradientDirection::None;
     StyleRef hover_style_{};
+    StyleRef drag_over_style_{};
     bool is_hovered_ = false;
     bool is_focused_ = false;
 
@@ -354,6 +421,10 @@ private:
     std::function<void()> on_mouse_enter_;
     std::function<void()> on_mouse_leave_;
     std::function<void(Rect, float)> on_layout_;
+    std::function<void(Rect, Size)> on_layout_2d_;
+    DragStartHandler on_drag_;
+    DragOverHandler on_drag_over_;
+    DropHandler on_drop_;
 
     LayoutNodeId layout_id_ = kInvalidLayoutNode;
     std::vector<LayoutNodeId> child_layout_ids_;

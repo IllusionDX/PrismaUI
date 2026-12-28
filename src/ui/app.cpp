@@ -34,6 +34,7 @@ struct UiSurface::Impl final : public Window {
 
     LayoutTree layout;
     HitboxRegistry hitboxes;
+    DeferredOverlayQueue deferred_queue;
     Scene scene;
     TransitionStore transitions;
     ActionRegistry actions;
@@ -265,6 +266,10 @@ struct UiSurface::Impl final : public Window {
             pressed_id = 0;
             ev.click_count = update_click_streak(ev.position, ev.button);
 
+            if (ev.button == MouseButton::Left) {
+                drag_controller_.handle_mouse_down(ev.position, ev.mods, hitboxes);
+            }
+
             std::vector<const Hitbox*> stack;
             hitboxes.hits_at(ev.position, stack); // [0] = innermost/topmost .. [N-1] = outermost
 
@@ -330,6 +335,14 @@ struct UiSurface::Impl final : public Window {
         cbs.on_mouse_move = [this](MouseMoveEvent& ev) {
             mouse_pos = ev.position;
             bool handler_fired = false;
+
+            if (drag_controller_.handle_mouse_move(ev.position, ev.left_down, ev.mods, hitboxes, *this)) {
+                pressed_id = 0;
+                plat->set_cursor(drag_controller_.hovered_drop_target_id() != 0 ? CursorKind::Hand : CursorKind::Default);
+                needs_redraw = true;
+                if (plat->is_embedded()) plat->invalidate();
+                return;
+            }
 
             if (captured_id != 0) {
                 if (const Hitbox* target = hitboxes.find_by_id(captured_id)) {
@@ -419,6 +432,15 @@ struct UiSurface::Impl final : public Window {
         };
         cbs.on_mouse_up = [this](MouseUpEvent& ev) {
             mouse_pos = ev.position;
+            if (ev.button == MouseButton::Left &&
+                drag_controller_.handle_mouse_up(ev.position, ev.mods, hitboxes, *this)) {
+                pressed_id = 0;
+                if (captured_id != 0) release_mouse();
+                needs_redraw = true;
+                if (plat->is_embedded()) plat->invalidate();
+                return;
+            }
+
             const Hitbox* target = captured_id ? hitboxes.find_by_id(captured_id) : hitboxes.top_hit(ev.position);
             if (target) {
                 if (target->on_pointer) {
@@ -538,6 +560,12 @@ struct UiSurface::Impl final : public Window {
         cbs.on_key = [this](KeyEvent& ev) {
             if (!ev.pressed) return;
             if (ev.key_code == key::Escape) {
+                if (drag_controller_.is_dragging()) {
+                    drag_controller_.cancel();
+                    needs_redraw = true;
+                    if (plat->is_embedded()) plat->invalidate();
+                    return;
+                }
                 if (const Hitbox* dh = hitboxes.top_dismiss_hit()) {
                     dh->on_dismiss();
                     needs_redraw = true;
@@ -630,13 +658,33 @@ struct UiSurface::Impl final : public Window {
             layout.compute(root_id, vp);
 
             hitboxes.clear();
+            deferred_queue.clear();
             Rect vp_rect{0.0f, 0.0f, vp.width, vp.height};
-            PrepaintContext pcx{layout, hitboxes, mouse_pos, captured_id, focused_id_val, focus_visible_val, vp_rect, {0.0f, 0.0f}, glyph_cache.get(), plat->dpi_scale()};
+            PrepaintContext pcx{
+                layout,
+                hitboxes,
+                mouse_pos,
+                captured_id,
+                focused_id_val,
+                focus_visible_val,
+                vp_rect,
+                {0.0f, 0.0f},
+                glyph_cache.get(),
+                plat->dpi_scale(),
+                0,
+                {},
+                &deferred_queue,
+                vp_rect
+            };
             root->prepaint(layout.bounds(root_id), *this, pcx);
+            pcx.flush_deferred(*this);
+
             hitboxes.resolve_hover(mouse_pos, captured_id);
             prev_hovered_ids = hitboxes.hovered_ids();
 
-            if (const Hitbox* active = captured_id ? hitboxes.find_by_id(captured_id) : hitboxes.top_hit(mouse_pos)) {
+            if (drag_controller_.is_dragging()) {
+                plat->set_cursor(drag_controller_.hovered_drop_target_id() != 0 ? CursorKind::Hand : CursorKind::Default);
+            } else if (const Hitbox* active = captured_id ? hitboxes.find_by_id(captured_id) : hitboxes.top_hit(mouse_pos)) {
                 plat->set_cursor(active->cursor);
             } else {
                 plat->set_cursor(CursorKind::Default);
@@ -644,10 +692,23 @@ struct UiSurface::Impl final : public Window {
 
             transitions.begin_frame();
             scene.clear(vp_rect);
-            PaintContext paint_cx{layout, renderer->gpu(), plat->dpi_scale(), mouse_pos, dt, &transitions, glyph_cache.get(), {0.0f, 0.0f}, &hitboxes};
+            PaintContext paint_cx{
+                layout,
+                renderer->gpu(),
+                plat->dpi_scale(),
+                mouse_pos,
+                dt,
+                &transitions,
+                glyph_cache.get(),
+                {0.0f, 0.0f},
+                &hitboxes,
+                &deferred_queue,
+                drag_controller_.hovered_drop_target_id()
+            };
             root->paint(layout.bounds(root_id), scene, paint_cx);
+            paint_cx.flush_deferred(scene);
+            drag_controller_.paint_ghost(scene, glyph_cache.get(), plat->dpi_scale());
             transitions.end_frame();
-            // `root` destroys here cleanly BEFORE `frame_arena_.reset()` runs on next frame!
         }
 
         state_store_.end_frame();

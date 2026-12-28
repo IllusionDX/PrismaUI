@@ -6,6 +6,13 @@
 
 namespace pui {
 
+struct Modifiers {
+    bool shift = false;
+    bool ctrl = false;
+    bool alt = false;
+    bool super = false; // Win key on Windows/Linux, Command key on macOS, Meta on Web
+};
+
 struct Vec2 {
     float x = 0.0f;
     float y = 0.0f;
@@ -110,7 +117,6 @@ constexpr Color rgba(uint32_t hex) {
 }
 
 constexpr Color hsla(float h_deg, float s, float l, float a = 1.0f) {
-    // Simple non-constexpr fallback if needed; keep rgba/rgb primary in headers.
     float c = (1.0f - (l * 2.0f - 1.0f < 0 ? -(l * 2.0f - 1.0f) : (l * 2.0f - 1.0f))) * s;
     float hp = h_deg / 60.0f;
     while (hp < 0.0f) hp += 6.0f;

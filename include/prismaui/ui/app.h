@@ -15,6 +15,7 @@
 #include "prismaui/gfx/gpu_context.h"
 #include "prismaui/gfx/scene.h"
 #include "prismaui/input/actions.h"
+#include "prismaui/input/dnd.h"
 #include "prismaui/input/events.h"
 #include "prismaui/platform/platform_window.h"
 #include "prismaui/ui/element.h"
@@ -76,6 +77,9 @@ public:
     virtual StateStore& state_store() { return state_store_; }
     virtual EntityStore& entity_store() { return entity_store_; }
     virtual const EntityStore& entity_store() const { return entity_store_; }
+    virtual DragController& drag_controller() { return drag_controller_; }
+    virtual const DragController& drag_controller() const { return drag_controller_; }
+    const DragPayload* active_drag() const { return drag_controller().active_payload(); }
 
     // ---- Retained per-element state (`use_state<T>`) ----
     template <typename T>
@@ -170,6 +174,7 @@ protected:
     FrameArena frame_arena_{64 * 1024};
     StateStore state_store_{};
     EntityStore entity_store_{};
+    DragController drag_controller_{};
     uint64_t next_focus_handle_id_ = 1;
     uint64_t local_focused_id_ = 0;
 };

@@ -8,6 +8,7 @@
 #include <unordered_set>
 #include <vector>
 #include "prismaui/core/types.h"
+#include "prismaui/input/dnd.h"
 
 namespace pui {
 
@@ -43,13 +44,6 @@ enum class Role : uint8_t {
     Toolbar,
     Dialog,
     ListItem
-};
-
-struct Modifiers {
-    bool shift = false;
-    bool ctrl = false;
-    bool alt = false;
-    bool super = false; // Win key on Windows/Linux, Command key on macOS, Meta on Web
 };
 
 enum class MouseButton : uint8_t {
@@ -235,6 +229,10 @@ struct Hitbox {
     std::function<void()> on_mouse_enter;
     std::function<void()> on_mouse_leave;
 
+    DragStartHandler on_drag;
+    DragOverHandler on_drag_over;
+    DropHandler on_drop;
+
     bool has_pointer_handlers() const {
         return static_cast<bool>(on_click) ||
                static_cast<bool>(on_mouse_down_capture) ||
@@ -242,6 +240,9 @@ struct Hitbox {
                static_cast<bool>(on_mouse_move) ||
                static_cast<bool>(on_mouse_up) ||
                static_cast<bool>(on_pointer) ||
+               static_cast<bool>(on_drag) ||
+               static_cast<bool>(on_drag_over) ||
+               static_cast<bool>(on_drop) ||
                cursor != CursorKind::Default;
     }
 };

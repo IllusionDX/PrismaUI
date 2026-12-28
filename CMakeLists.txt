@@ -9,6 +9,7 @@ option(PRISMAUI_HEADLESS_ONLY "Build PrismaUI with headless Software backend onl
 
 add_library(prismaui STATIC
     src/input/actions.cpp
+    src/input/dnd.cpp
     src/layout/flexbox.cpp
     src/gfx/msdf_atlas.cpp
     src/gfx/software_backend.cpp
