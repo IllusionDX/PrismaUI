@@ -1165,9 +1165,11 @@ void X11Window::handle_event(XEvent& ev) {
         }
         case FocusIn:
             if (xic_) XSetICFocus(xic_);
+            if (cbs_.on_window_focus) cbs_.on_window_focus(true);
             break;
         case FocusOut:
             if (xic_) XUnsetICFocus(xic_);
+            if (cbs_.on_window_focus) cbs_.on_window_focus(false);
             break;
         case KeyPress:
         case KeyRelease: {
@@ -1250,12 +1252,6 @@ void X11Window::handle_event(XEvent& ev) {
             }
             break;
         }
-        case FocusIn:
-            if (cbs_.on_window_focus) cbs_.on_window_focus(true);
-            break;
-        case FocusOut:
-            if (cbs_.on_window_focus) cbs_.on_window_focus(false);
-            break;
         case ClientMessage: {
             if (static_cast<Atom>(ev.xclient.data.l[0]) == wm_delete_) {
                 if (cbs_.on_close_requested && !cbs_.on_close_requested()) {
