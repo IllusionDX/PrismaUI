@@ -728,66 +728,85 @@ TextLayout GlyphCache::layout_text(std::string_view utf8, const FontKey& font, f
     const float clamped_dpi = std::max(0.5f, dpi_scale);
     const bool use_subpx = subpixel_positioning_ && rasterizer_.supports_subpixel_positioning();
     auto adv_fn = [&](uint32_t cp) { return get_glyph(font, cp, clamped_dpi, 0).metrics.advance_x; };
-    ShapedRun shaped = shape_text(rasterizer_, utf8, font, clamped_dpi, adv_fn);
-    const FontMetrics& fm = shaped.metrics;
+    const FontMetrics fm = rasterizer_.measure_font(font, clamped_dpi);
 
     out.line_height = fm.line_height;
     out.ascent = fm.ascent;
     out.descent = fm.descent;
 
     const float half_leading = std::max(0.0f, (fm.line_height - (fm.ascent + fm.descent)) * 0.5f);
-    const float baseline_y = half_leading + fm.ascent;
-    float pen_x = 0.0f;
+    float max_line_w = 0.0f;
+    int line_idx = 0;
+    size_t line_start = 0;
 
-    size_t idx = 0;
-    while (idx < shaped.glyphs.size()) {
-        const uint32_t cluster_b = shaped.glyphs[idx].cluster_byte;
-        size_t next_idx = idx + 1;
-        while (next_idx < shaped.glyphs.size() && shaped.glyphs[next_idx].cluster_byte == cluster_b) {
-            ++next_idx;
-        }
-        const size_t next_byte = (next_idx < shaped.glyphs.size())
-            ? static_cast<size_t>(shaped.glyphs[next_idx].cluster_byte)
-            : utf8.size();
+    for (;;) {
+        const size_t nl_pos = utf8.find('\n', line_start);
+        const size_t raw_end = (nl_pos == std::string_view::npos) ? utf8.size() : nl_pos;
+        const size_t slice_end = (raw_end > line_start && utf8[raw_end - 1] == '\r') ? (raw_end - 1) : raw_end;
+        const std::string_view slice = utf8.substr(line_start, slice_end - line_start);
 
-        const float cluster_x0 = pen_x;
-        for (size_t k = idx; k < next_idx; ++k) {
-            const ShapedGlyph& sg = shaped.glyphs[k];
-            const float target_phys_x = (pen_x + sg.x_offset) * clamped_dpi;
-            const uint8_t phase = quantize_subpixel_phase(target_phys_x, use_subpx);
-            const CachedGlyph& cg = get_shaped_glyph(font, sg.glyph_id, sg.is_glyph_index, sg.codepoint,
-                                                     clamped_dpi, phase);
-            if (cg.metrics.width_px > 0 && cg.metrics.height_px > 0) {
-                const float snapped_origin_x = snap_subpixel_origin(target_phys_x, use_subpx);
-                const float phys_x = snapped_origin_x + cg.metrics.bearing_x_px;
-                const float phys_y = std::round((baseline_y - sg.y_offset) * clamped_dpi - cg.metrics.bearing_y_px);
-                PositionedGlyph pg{};
-                pg.bounds = {
-                    phys_x / clamped_dpi,
-                    phys_y / clamped_dpi,
-                    static_cast<float>(cg.metrics.width_px) / clamped_dpi,
-                    static_cast<float>(cg.metrics.height_px) / clamped_dpi
-                };
-                pg.uv_rect = cg.uv_rect;
-                pg.page_index = cg.page_index;
-                pg.is_color = cg.is_color;
-                out.glyphs.push_back(pg);
+        ShapedRun shaped = shape_text(rasterizer_, slice, font, clamped_dpi, adv_fn);
+        const float top_y = static_cast<float>(line_idx) * fm.line_height;
+        const float baseline_y = top_y + half_leading + fm.ascent;
+        float pen_x = 0.0f;
+
+        size_t idx = 0;
+        while (idx < shaped.glyphs.size()) {
+            const uint32_t cluster_b = shaped.glyphs[idx].cluster_byte;
+            size_t next_idx = idx + 1;
+            while (next_idx < shaped.glyphs.size() && shaped.glyphs[next_idx].cluster_byte == cluster_b) {
+                ++next_idx;
             }
-            pen_x += sg.x_advance;
+            const size_t next_local_byte = (next_idx < shaped.glyphs.size())
+                ? static_cast<size_t>(shaped.glyphs[next_idx].cluster_byte)
+                : slice.size();
+
+            const float cluster_x0 = pen_x;
+            for (size_t k = idx; k < next_idx; ++k) {
+                const ShapedGlyph& sg = shaped.glyphs[k];
+                const float target_phys_x = (pen_x + sg.x_offset) * clamped_dpi;
+                const uint8_t phase = quantize_subpixel_phase(target_phys_x, use_subpx);
+                const CachedGlyph& cg = get_shaped_glyph(font, sg.glyph_id, sg.is_glyph_index, sg.codepoint,
+                                                         clamped_dpi, phase);
+                if (cg.metrics.width_px > 0 && cg.metrics.height_px > 0) {
+                    const float snapped_origin_x = snap_subpixel_origin(target_phys_x, use_subpx);
+                    const float phys_x = snapped_origin_x + cg.metrics.bearing_x_px;
+                    const float phys_y = std::round((baseline_y - sg.y_offset) * clamped_dpi - cg.metrics.bearing_y_px);
+                    PositionedGlyph pg{};
+                    pg.bounds = {
+                        phys_x / clamped_dpi,
+                        phys_y / clamped_dpi,
+                        static_cast<float>(cg.metrics.width_px) / clamped_dpi,
+                        static_cast<float>(cg.metrics.height_px) / clamped_dpi
+                    };
+                    pg.uv_rect = cg.uv_rect;
+                    pg.page_index = cg.page_index;
+                    pg.is_color = cg.is_color;
+                    out.glyphs.push_back(pg);
+                }
+                pen_x += sg.x_advance;
+            }
+
+            const size_t abs_b0 = line_start + static_cast<size_t>(cluster_b);
+            const size_t abs_b1 = line_start + std::max(static_cast<size_t>(cluster_b), next_local_byte);
+            out.clusters.push_back({abs_b0, abs_b1, cluster_x0, pen_x, line_idx});
+            idx = next_idx;
         }
 
-        out.clusters.push_back({static_cast<size_t>(cluster_b),
-                                std::max(static_cast<size_t>(cluster_b), next_byte),
-                                cluster_x0, pen_x, 0});
-        idx = next_idx;
+        append_line_decorations(font, 0.0f, top_y + half_leading, fm.ascent, pen_x,
+                                Color{1.0f, 1.0f, 1.0f, 1.0f}, false,
+                                out.decoration_rects, out.styled_decorations);
+        out.lines.push_back({line_idx, top_y, fm.line_height, fm.ascent, fm.descent,
+                             baseline_y, pen_x, line_start, raw_end});
+        max_line_w = std::max(max_line_w, pen_x);
+        ++line_idx;
+
+        if (nl_pos == std::string_view::npos) break;
+        line_start = nl_pos + 1;
     }
 
-    append_line_decorations(font, 0.0f, half_leading, fm.ascent, pen_x,
-                            Color{1.0f, 1.0f, 1.0f, 1.0f}, false,
-                            out.decoration_rects, out.styled_decorations);
-    out.line_count = 1;
-    out.lines.push_back({0, 0.0f, fm.line_height, fm.ascent, fm.descent, baseline_y, pen_x, 0, utf8.size()});
-    out.size = {pen_x, fm.line_height};
+    out.line_count = std::max(1, line_idx);
+    out.size = {max_line_w, static_cast<float>(out.line_count) * fm.line_height};
     store_layout_cache(std::move(lkey), out);
     return out;
 }

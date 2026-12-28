@@ -8,8 +8,8 @@ namespace prismaui {
 namespace {
 
 inline float clamp_size(float v, float min_v, float max_v) {
-    if (v < min_v) v = min_v;
     if (v > max_v) v = max_v;
+    if (v < min_v) v = min_v;
     return v;
 }
 

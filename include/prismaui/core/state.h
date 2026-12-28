@@ -401,7 +401,9 @@ public:
         std::shared_ptr<void> pin = it->second.data;
         auto observers_copy = it->second.observers;
         for (const auto& obs : observers_copy) {
-            if (obs.fn) obs.fn(pin.get(), window);
+            if (obs.fn && sub_to_entity_.find(obs.sub_id) != sub_to_entity_.end()) {
+                obs.fn(pin.get(), window);
+            }
         }
         return true;
     }
@@ -443,7 +445,8 @@ public:
         const std::type_index ev_type(typeid(EventT));
         auto listeners_copy = it->second.event_listeners;
         for (const auto& l : listeners_copy) {
-            if (l.event_type == ev_type && l.fn) {
+            if (l.event_type == ev_type && l.fn &&
+                sub_to_entity_.find(l.sub_id) != sub_to_entity_.end()) {
                 l.fn(pin.get(), &event, window);
             }
         }
@@ -509,8 +512,13 @@ public:
 
     template <typename T>
     bool destroy(Entity<T> handle) {
+        using StoredT = std::decay_t<T>;
         auto it = records_.find(handle.id);
-        if (it == records_.end() || it->second.generation != handle.generation) return false;
+        if (it == records_.end() ||
+            it->second.generation != handle.generation ||
+            it->second.type != std::type_index(typeid(StoredT))) {
+            return false;
+        }
         for (const auto& obs : it->second.observers) {
             sub_to_entity_.erase(obs.sub_id);
         }
