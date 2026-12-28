@@ -3,7 +3,7 @@
 #ifdef _WIN32
 
 #include <d3d11.h>
-#include <dxgi1_2.h>
+#include <dxgi1_3.h>
 #include <wrl/client.h>
 #include <cstdint>
 #include <memory>
@@ -128,6 +128,8 @@ private:
     int width_ = 1;
     int height_ = 1;
     uint32_t last_draw_calls_ = 0;
+    UINT swap_chain_flags_ = 0;
+    HANDLE frame_latency_waitable_ = nullptr;
 
     std::shared_ptr<SharedD3D11State> shared_;
     Microsoft::WRL::ComPtr<ID3D11Device> device_;

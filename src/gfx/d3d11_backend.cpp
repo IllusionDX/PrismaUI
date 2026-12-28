@@ -337,6 +337,10 @@ inline bool corners_equal(const Corners& a, const Corners& b) {
 } // namespace
 
 D3D11Backend::~D3D11Backend() {
+    if (frame_latency_waitable_) {
+        CloseHandle(frame_latency_waitable_);
+        frame_latency_waitable_ = nullptr;
+    }
     layer_pool_.clear();
     destroy_texture(cpu_upload_tex_);
     rtv_.Reset();
@@ -378,7 +382,7 @@ bool D3D11Backend::initialize(HWND hwnd, int phys_w, int phys_h,
     }
     HRESULT hr = S_OK;
 
-    ComPtr<IDXGIDevice> dxgi_dev;
+    ComPtr<IDXGIDevice1> dxgi_dev;
     ComPtr<IDXGIAdapter> adapter;
     ComPtr<IDXGIFactory2> factory;
     if (FAILED(device_.As(&dxgi_dev)) ||
@@ -386,6 +390,8 @@ bool D3D11Backend::initialize(HWND hwnd, int phys_w, int phys_h,
         FAILED(adapter->GetParent(IID_PPV_ARGS(&factory)))) {
         return false;
     }
+    // Keep GPU command queue at 1 frame max latency so fast wheel zoom and stylus input never rubber-band.
+    dxgi_dev->SetMaximumFrameLatency(1);
 
     DXGI_SWAP_CHAIN_DESC1 sc_desc{};
     sc_desc.Width = static_cast<UINT>(width_);
@@ -396,12 +402,31 @@ bool D3D11Backend::initialize(HWND hwnd, int phys_w, int phys_h,
     sc_desc.BufferCount = 2;
     sc_desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
     sc_desc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+    sc_desc.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
 
+    swap_chain_flags_ = sc_desc.Flags;
     hr = factory->CreateSwapChainForHwnd(device_.Get(), hwnd_, &sc_desc, nullptr, nullptr, &swap_chain_);
     if (FAILED(hr)) {
-        sc_desc.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
+        sc_desc.Flags = 0;
+        swap_chain_flags_ = 0;
         hr = factory->CreateSwapChainForHwnd(device_.Get(), hwnd_, &sc_desc, nullptr, nullptr, &swap_chain_);
-        if (FAILED(hr)) return false;
+        if (FAILED(hr)) {
+            sc_desc.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
+            hr = factory->CreateSwapChainForHwnd(device_.Get(), hwnd_, &sc_desc, nullptr, nullptr, &swap_chain_);
+            if (FAILED(hr)) return false;
+        }
+    }
+
+    if ((swap_chain_flags_ & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) != 0) {
+        ComPtr<IDXGISwapChain2> sc2;
+        if (SUCCEEDED(swap_chain_.As(&sc2)) && sc2) {
+            sc2->SetMaximumFrameLatency(1);
+            frame_latency_waitable_ = sc2->GetFrameLatencyWaitableObject();
+            if (frame_latency_waitable_) {
+                // Consume the initial signal so post-Present waits synchronize tightly to scanout.
+                WaitForSingleObjectEx(frame_latency_waitable_, 0, FALSE);
+            }
+        }
     }
 
     factory->MakeWindowAssociation(hwnd_, DXGI_MWA_NO_ALT_ENTER);
@@ -618,7 +643,8 @@ void D3D11Backend::resize(int phys_w, int phys_h) {
     context_->OMSetRenderTargets(0, nullptr, nullptr);
     rtv_.Reset();
     layer_pool_.clear();
-    swap_chain_->ResizeBuffers(0, static_cast<UINT>(width_), static_cast<UINT>(height_), DXGI_FORMAT_UNKNOWN, 0);
+    swap_chain_->ResizeBuffers(0, static_cast<UINT>(width_), static_cast<UINT>(height_),
+                               DXGI_FORMAT_UNKNOWN, swap_chain_flags_);
     create_render_target();
 }
 
@@ -1175,6 +1201,9 @@ Status D3D11Backend::present(bool vsync) {
     }
     if (FAILED(hr)) {
         return Status::error(StatusCode::GraphicsError, "D3D11 SwapChain::Present failed");
+    }
+    if (hr == S_OK && vsync && frame_latency_waitable_) {
+        WaitForSingleObjectEx(frame_latency_waitable_, 50, TRUE);
     }
     return Status::Ok();
 }

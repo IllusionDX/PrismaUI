@@ -129,6 +129,46 @@ private:
         size_t operator()(const CacheKey& k) const noexcept;
     };
 
+    struct LayoutCacheKey {
+        std::string text;
+        std::string family;
+        std::string ellipsis;
+        int size_tenths = 0;
+        int dpi_percent = 100;
+        int letter_spacing_hundredths = 0;
+        int max_width_tenths = 0;
+        uint16_t weight = 400;
+        uint8_t flags = 0; // bit0=italic, bit1=tabular_nums, bit2=underline, bit3=strikethrough, bit4=subpx
+        uint8_t mode = 0;  // 0=single, 1=wrapped, 2=elided
+
+        bool operator==(const LayoutCacheKey& o) const {
+            return mode == o.mode &&
+                   flags == o.flags &&
+                   weight == o.weight &&
+                   size_tenths == o.size_tenths &&
+                   dpi_percent == o.dpi_percent &&
+                   letter_spacing_hundredths == o.letter_spacing_hundredths &&
+                   max_width_tenths == o.max_width_tenths &&
+                   text == o.text &&
+                   family == o.family &&
+                   ellipsis == o.ellipsis;
+        }
+    };
+
+    struct LayoutCacheKeyHash {
+        size_t operator()(const LayoutCacheKey& k) const noexcept;
+    };
+
+    struct LayoutCacheEntry {
+        TextLayout layout;
+        uint64_t last_used = 0;
+    };
+
+    LayoutCacheKey make_layout_key(std::string_view utf8, const FontKey& font, float dpi_scale,
+                                   uint8_t mode, float max_width, std::string_view ellipsis) const;
+    void touch_layout_pages(const TextLayout& layout) noexcept;
+    void store_layout_cache(LayoutCacheKey key, const TextLayout& layout);
+
     uint32_t add_atlas_page(int min_dim = 0);
     bool evict_lru_page(int min_dim, uint32_t& out_page);
     bool alloc_in_page(AtlasPage& page, int w, int h, int& out_x, int& out_y);
@@ -139,11 +179,14 @@ private:
     int atlas_size_ = 1024;
     size_t max_pages_ = 8;
     uint64_t frame_tick_ = 1;
+    uint64_t layout_tick_ = 0;
     size_t eviction_count_ = 0;
+    size_t max_layout_entries_ = 512;
     bool subpixel_positioning_ = true;
     std::vector<AtlasPage> pages_;
     std::vector<uint8_t> upload_scratch_;
     std::unordered_map<CacheKey, CachedGlyph, CacheKeyHash> entries_;
+    std::unordered_map<LayoutCacheKey, LayoutCacheEntry, LayoutCacheKeyHash> layout_cache_;
 };
 
 } // namespace prismaui
