@@ -1,5 +1,10 @@
 #pragma once
 
+#define PRISMAUI_VERSION_MAJOR 0
+#define PRISMAUI_VERSION_MINOR 1
+#define PRISMAUI_VERSION_PATCH 2
+#define PRISMAUI_VERSION_STRING "0.1.2"
+
 #include "prismaui/core/animation.h"
 #include "prismaui/core/arena.h"
 #include "prismaui/core/executor.h"
