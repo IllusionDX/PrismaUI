@@ -118,7 +118,7 @@ public:
         tree_shift_ = {placed_bounds_.x - raw.x, placed_bounds_.y - raw.y};
         const Rect full_vp_clip{0.0f, 0.0f, vp.width, vp.height};
         const uint64_t inherited_parent_hb = cx.parent_hitbox_id;
-        const std::vector<std::string> inherited_ctx_stack = cx.context_stack;
+        const std::vector<KeyContext> inherited_ctx_stack = cx.context_stack;
 
         auto run_prepaint = [this, full_vp_clip, inherited_parent_hb, inherited_ctx_stack](
                                 Window& w, PrepaintContext& root_cx) {

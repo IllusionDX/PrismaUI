@@ -92,17 +92,35 @@ public:
     // ---- Identification, FocusHandle, Accessibility, Window Controls & Hitbox Behavior ----
     PUI_DIV_METHOD(id, (uint64_t stable_id), { id_ = stable_id; })
     PUI_DIV_METHOD(id, (std::string_view stable_name), { id_ = element_id(stable_name); })
-    PUI_DIV_METHOD(track_focus, (FocusHandle handle, bool tab_stop = true), {
+    PUI_DIV_METHOD(track_focus, (FocusHandle handle), {
         if (handle.valid()) {
             id_ = handle.id;
-            tab_stop_ = tab_stop;
+            focusable_ = true;
+            tab_index_ = handle.index;
+            tab_stop_ = handle.stop && (handle.index >= 0);
+        }
+    })
+    PUI_DIV_METHOD(track_focus, (FocusHandle handle, bool explicit_tab_stop), {
+        if (handle.valid()) {
+            id_ = handle.id;
+            focusable_ = true;
+            tab_index_ = handle.index;
+            tab_stop_ = explicit_tab_stop && (handle.index >= 0);
         }
     })
     PUI_DIV_METHOD(role, (Role r), { role_ = r; })
     PUI_DIV_METHOD(window_control, (WindowControlArea area), { window_control_ = area; })
     PUI_DIV_METHOD(aria_label, (std::string label), { aria_label_ = std::move(label); })
-    PUI_DIV_METHOD(key_context, (std::string ctx), { key_context_ = std::move(ctx); })
-    PUI_DIV_METHOD(tab_stop, (bool focusable = true), { tab_stop_ = focusable; })
+    PUI_DIV_METHOD(key_context, (KeyContext ctx), { key_context_ = std::move(ctx); })
+    PUI_DIV_METHOD(tab_stop, (bool focusable = true), {
+        tab_stop_ = focusable && (tab_index_ >= 0);
+        if (focusable) focusable_ = true;
+    })
+    PUI_DIV_METHOD(tab_index, (int32_t idx), {
+        tab_index_ = idx;
+        focusable_ = true;
+        tab_stop_ = (idx >= 0);
+    })
     PUI_DIV_METHOD(block_mouse, (bool block = true), {
         explicit_behavior_ = true;
         hitbox_behavior_ = block ? HitboxBehavior::BlockMouse : HitboxBehavior::Normal;
@@ -358,6 +376,44 @@ public:
         return std::move(*this);
     }
 
+    Div& draggable_files(std::vector<std::string> file_paths,
+                         std::string label = {},
+                         bool allow_move = false,
+                         ExternalDragCompleteHandler on_complete = {}) & {
+        DragPayload proto = DragPayload::make_files(
+            std::move(file_paths), std::move(label), allow_move, std::move(on_complete));
+        on_drag_ = [p = std::move(proto)](const DragStartEvent&, Window&) -> std::optional<DragPayload> {
+            return p;
+        };
+        return *this;
+    }
+
+    Div&& draggable_files(std::vector<std::string> file_paths,
+                          std::string label = {},
+                          bool allow_move = false,
+                          ExternalDragCompleteHandler on_complete = {}) && {
+        draggable_files(std::move(file_paths), std::move(label), allow_move, std::move(on_complete));
+        return std::move(*this);
+    }
+
+    Div& on_drag_files(std::function<FileDragOptions(const DragStartEvent&, Window&)> generator,
+                       ExternalDragCompleteHandler on_complete = {}) & {
+        on_drag_ = [gen = std::move(generator), done = std::move(on_complete)](
+                       const DragStartEvent& ev, Window& win) -> std::optional<DragPayload> {
+            if (!gen) return std::nullopt;
+            FileDragOptions opts = gen(ev, win);
+            if (!opts.valid()) return std::nullopt;
+            return DragPayload::make_files(std::move(opts), done);
+        };
+        return *this;
+    }
+
+    Div&& on_drag_files(std::function<FileDragOptions(const DragStartEvent&, Window&)> generator,
+                        ExternalDragCompleteHandler on_complete = {}) && {
+        on_drag_files(std::move(generator), std::move(on_complete));
+        return std::move(*this);
+    }
+
     template <typename TElement,
               std::enable_if_t<std::is_base_of_v<Element, std::decay_t<TElement>>, int> = 0>
     Div& child(TElement&& elem) & {
@@ -463,8 +519,10 @@ private:
     Role role_ = Role::None;
     WindowControlArea window_control_ = WindowControlArea::None;
     std::string aria_label_;
-    std::string key_context_;
+    KeyContext key_context_;
+    int32_t tab_index_ = 0;
     bool tab_stop_ = false;
+    bool focusable_ = false;
     bool explicit_behavior_ = false;
     HitboxBehavior hitbox_behavior_ = HitboxBehavior::Normal;
 

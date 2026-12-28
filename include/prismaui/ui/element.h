@@ -105,7 +105,7 @@ struct PrepaintContext {
     GlyphCache* glyphs = nullptr;
     float dpi_scale = 1.0f;
     uint64_t parent_hitbox_id = 0;
-    std::vector<std::string> context_stack{};
+    std::vector<KeyContext> context_stack{};
     DeferredOverlayQueue* deferred_queue = nullptr;
     Rect viewport_rect{};
 

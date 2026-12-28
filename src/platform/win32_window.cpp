@@ -6,7 +6,10 @@
 #include <dwmapi.h>
 #include <imm.h>
 #include <shellapi.h>
+#include <ole2.h>
+#include <shlobj.h>
 #include <shobjidl.h>
+#include <atomic>
 #include <windowsx.h>
 #include <algorithm>
 #include <chrono>
@@ -59,6 +62,223 @@ std::wstring build_win32_filter(const std::vector<FileFilter>& filters) {
     out.push_back(L'\0');
     return out;
 }
+
+
+HGLOBAL clone_hglobal(HGLOBAL src) {
+    if (!src) return nullptr;
+    const SIZE_T sz = GlobalSize(src);
+    if (sz == 0) return nullptr;
+    const void* src_ptr = GlobalLock(src);
+    if (!src_ptr) return nullptr;
+    HGLOBAL dst = GlobalAlloc(GMEM_MOVEABLE, sz);
+    if (dst) {
+        void* dst_ptr = GlobalLock(dst);
+        if (dst_ptr) {
+            std::memcpy(dst_ptr, src_ptr, sz);
+            GlobalUnlock(dst);
+        } else {
+            GlobalFree(dst);
+            dst = nullptr;
+        }
+    }
+    GlobalUnlock(src);
+    return dst;
+}
+
+HGLOBAL build_cf_hdrop_global(const std::vector<std::string>& utf8_paths) {
+    std::vector<wchar_t> wide_blob;
+    for (const auto& p : utf8_paths) {
+        if (p.empty()) continue;
+        std::wstring wp = utf8_to_wide(p);
+        for (wchar_t& ch : wp) {
+            if (ch == L'/') ch = L'\\';
+        }
+        if (!wp.empty()) {
+            wide_blob.insert(wide_blob.end(), wp.begin(), wp.end());
+            wide_blob.push_back(L'\0');
+        }
+    }
+    if (wide_blob.empty()) return nullptr;
+    wide_blob.push_back(L'\0'); // Double NUL terminator required by DROPFILES
+
+    const SIZE_T payload_bytes = wide_blob.size() * sizeof(wchar_t);
+    const SIZE_T total_bytes = sizeof(DROPFILES) + payload_bytes;
+    HGLOBAL hg = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, total_bytes);
+    if (!hg) return nullptr;
+    auto* base = static_cast<uint8_t*>(GlobalLock(hg));
+    if (!base) {
+        GlobalFree(hg);
+        return nullptr;
+    }
+    auto* df = reinterpret_cast<DROPFILES*>(base);
+    df->pFiles = static_cast<DWORD>(sizeof(DROPFILES));
+    df->fWide = TRUE;
+    std::memcpy(base + sizeof(DROPFILES), wide_blob.data(), payload_bytes);
+    GlobalUnlock(hg);
+    return hg;
+}
+
+class PrismaFileEnumFormatEtc final : public IEnumFORMATETC {
+public:
+    explicit PrismaFileEnumFormatEtc(const FORMATETC& fmt, ULONG idx = 0)
+        : fmt_(fmt), index_(idx) {}
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        if (riid == IID_IUnknown || riid == IID_IEnumFORMATETC) {
+            *ppv = static_cast<IEnumFORMATETC*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++refs_; }
+    ULONG STDMETHODCALLTYPE Release() override {
+        ULONG r = --refs_;
+        if (r == 0) delete this;
+        return r;
+    }
+    HRESULT STDMETHODCALLTYPE Next(ULONG celt, FORMATETC* rgelt, ULONG* pceltFetched) override {
+        if (!rgelt) return E_POINTER;
+        if (celt == 0) {
+            if (pceltFetched) *pceltFetched = 0;
+            return S_OK;
+        }
+        if (index_ == 0) {
+            rgelt[0] = fmt_;
+            index_ = 1;
+            if (pceltFetched) *pceltFetched = 1;
+            return (celt == 1) ? S_OK : S_FALSE;
+        }
+        if (pceltFetched) *pceltFetched = 0;
+        return S_FALSE;
+    }
+    HRESULT STDMETHODCALLTYPE Skip(ULONG celt) override {
+        index_ = std::min<ULONG>(1u, index_ + celt);
+        return (index_ <= 1u && celt == 0) ? S_OK : (index_ == 1u && celt == 1u ? S_OK : S_FALSE);
+    }
+    HRESULT STDMETHODCALLTYPE Reset() override {
+        index_ = 0;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE Clone(IEnumFORMATETC** ppenum) override {
+        if (!ppenum) return E_POINTER;
+        *ppenum = new PrismaFileEnumFormatEtc(fmt_, index_);
+        return S_OK;
+    }
+
+private:
+    std::atomic<ULONG> refs_{1};
+    FORMATETC fmt_{};
+    ULONG index_ = 0;
+};
+
+class PrismaFileDataObject final : public IDataObject {
+public:
+    explicit PrismaFileDataObject(HGLOBAL hdrop_data) : hdrop_(hdrop_data) {
+        fmt_.cfFormat = CF_HDROP;
+        fmt_.ptd = nullptr;
+        fmt_.dwAspect = DVASPECT_CONTENT;
+        fmt_.lindex = -1;
+        fmt_.tymed = TYMED_HGLOBAL;
+    }
+    ~PrismaFileDataObject() {
+        if (hdrop_) GlobalFree(hdrop_);
+    }
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        if (riid == IID_IUnknown || riid == IID_IDataObject) {
+            *ppv = static_cast<IDataObject*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++refs_; }
+    ULONG STDMETHODCALLTYPE Release() override {
+        ULONG r = --refs_;
+        if (r == 0) delete this;
+        return r;
+    }
+
+    HRESULT STDMETHODCALLTYPE GetData(FORMATETC* pFmt, STGMEDIUM* pMed) override {
+        if (!pFmt || !pMed) return E_POINTER;
+        const HRESULT q = QueryGetData(pFmt);
+        if (FAILED(q)) return q;
+        HGLOBAL copy = clone_hglobal(hdrop_);
+        if (!copy) return E_OUTOFMEMORY;
+        std::memset(pMed, 0, sizeof(STGMEDIUM));
+        pMed->tymed = TYMED_HGLOBAL;
+        pMed->hGlobal = copy;
+        pMed->pUnkForRelease = nullptr;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetDataHere(FORMATETC*, STGMEDIUM*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE QueryGetData(FORMATETC* pFmt) override {
+        if (!pFmt) return E_POINTER;
+        if (pFmt->cfFormat != CF_HDROP) return DV_E_FORMATETC;
+        if (pFmt->dwAspect != DVASPECT_CONTENT) return DV_E_DVASPECT;
+        if ((pFmt->tymed & TYMED_HGLOBAL) == 0) return DV_E_TYMED;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetCanonicalFormatEtc(FORMATETC*, FORMATETC* pOut) override {
+        if (!pOut) return E_POINTER;
+        pOut->ptd = nullptr;
+        return E_NOTIMPL;
+    }
+    HRESULT STDMETHODCALLTYPE SetData(FORMATETC*, STGMEDIUM*, BOOL) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE EnumFormatEtc(DWORD dwDirection, IEnumFORMATETC** ppenum) override {
+        if (!ppenum) return E_POINTER;
+        if (dwDirection == DATADIR_GET) {
+            *ppenum = new PrismaFileEnumFormatEtc(fmt_);
+            return S_OK;
+        }
+        *ppenum = nullptr;
+        return E_NOTIMPL;
+    }
+    HRESULT STDMETHODCALLTYPE DAdvise(FORMATETC*, DWORD, IAdviseSink*, DWORD*) override { return OLE_E_ADVISENOTSUPPORTED; }
+    HRESULT STDMETHODCALLTYPE DUnadvise(DWORD) override { return OLE_E_ADVISENOTSUPPORTED; }
+    HRESULT STDMETHODCALLTYPE EnumDAdvise(IEnumSTATDATA**) override { return OLE_E_ADVISENOTSUPPORTED; }
+
+private:
+    std::atomic<ULONG> refs_{1};
+    HGLOBAL hdrop_ = nullptr;
+    FORMATETC fmt_{};
+};
+
+class PrismaFileDropSource final : public IDropSource {
+public:
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        if (riid == IID_IUnknown || riid == IID_IDropSource) {
+            *ppv = static_cast<IDropSource*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++refs_; }
+    ULONG STDMETHODCALLTYPE Release() override {
+        ULONG r = --refs_;
+        if (r == 0) delete this;
+        return r;
+    }
+    HRESULT STDMETHODCALLTYPE QueryContinueDrag(BOOL fEscapePressed, DWORD grfKeyState) override {
+        if (fEscapePressed) return DRAGDROP_S_CANCEL;
+        if ((grfKeyState & (MK_LBUTTON | MK_RBUTTON)) == 0) return DRAGDROP_S_DROP;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GiveFeedback(DWORD) override {
+        return DRAGDROP_S_USEDEFAULTCURSORS;
+    }
+
+private:
+    std::atomic<ULONG> refs_{1};
+};
 
 constexpr wchar_t kWinClassName[] = L"PrismaUIWindowClass";
 constexpr UINT_PTR kAnimTimerId = 1;
@@ -913,6 +1133,41 @@ void Win32Window::wait_events_timeout(int timeout_ms) {
         return;
     }
     MsgWaitForMultipleObjects(0, nullptr, FALSE, static_cast<DWORD>(timeout_ms), QS_ALLINPUT);
+}
+
+ExternalDragResult Win32Window::start_external_file_drag(const FileDragOptions& drag) {
+    if (!drag.valid()) return ExternalDragResult::Cancelled;
+    HGLOBAL hdrop = build_cf_hdrop_global(drag.paths);
+    if (!hdrop) return ExternalDragResult::Cancelled;
+
+    // DoDragDrop enters a modal OLE loop that blocks until pointer release; avoid hanging if no button is held.
+    if ((GetKeyState(VK_LBUTTON) & 0x8000) == 0 && (GetKeyState(VK_RBUTTON) & 0x8000) == 0) {
+        GlobalFree(hdrop);
+        return ExternalDragResult::Cancelled;
+    }
+
+    const HRESULT ole_hr = OleInitialize(nullptr);
+    if (FAILED(ole_hr)) {
+        GlobalFree(hdrop);
+        return ExternalDragResult::Unsupported;
+    }
+
+    ReleaseCapture();
+    auto* data_obj = new PrismaFileDataObject(hdrop); // Takes ownership of `hdrop`
+    auto* drop_src = new PrismaFileDropSource();
+
+    const DWORD allowed = DROPEFFECT_COPY | (drag.allow_move ? DROPEFFECT_MOVE : 0);
+    DWORD effect = DROPEFFECT_NONE;
+    const HRESULT hr = DoDragDrop(data_obj, drop_src, allowed, &effect);
+
+    drop_src->Release();
+    data_obj->Release();
+    OleUninitialize();
+
+    if (hr == DRAGDROP_S_DROP && effect != DROPEFFECT_NONE) {
+        return ((effect & DROPEFFECT_MOVE) != 0) ? ExternalDragResult::Moved : ExternalDragResult::Copied;
+    }
+    return ExternalDragResult::Cancelled;
 }
 
 void Win32Window::wake_event_loop() const {

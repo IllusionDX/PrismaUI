@@ -73,6 +73,7 @@ public:
     std::vector<std::string> open_files_dialog(const FileDialogOptions& opts) const override;
     std::optional<std::string> open_folder_dialog(const FileDialogOptions& opts) const override;
     std::optional<std::string> save_file_dialog(const FileDialogOptions& opts) const override;
+    ExternalDragResult start_external_file_drag(const FileDragOptions& drag) override;
 
     void wake_event_loop() const override;
     void pump_events() override;
@@ -130,8 +131,12 @@ private:
     Atom atom_xdnd_finished_ = 0;
     Atom atom_xdnd_selection_ = 0;
     Atom atom_xdnd_action_copy_ = 0;
+    Atom atom_xdnd_action_move_ = 0;
+    Atom atom_xdnd_leave_ = 0;
+    Atom atom_xdnd_type_list_ = 0;
     Atom atom_uri_list_ = 0;
     Atom atom_xdnd_prop_ = 0;
+    std::string owned_xdnd_uri_list_;
     ::Window xdnd_source_ = 0;
     long xdnd_version_ = 5;
 

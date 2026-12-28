@@ -26,7 +26,7 @@ void Div::prepaint(Rect bounds, Window& window, PrepaintContext& cx) {
 
     const bool has_handlers =
         (cursor_ != CursorKind::Default) ||
-        tab_stop_ || (role_ != Role::None) || (window_control_ != WindowControlArea::None) ||
+        tab_stop_ || focusable_ || (role_ != Role::None) || (window_control_ != WindowControlArea::None) ||
         !aria_label_.empty() || !key_context_.empty() ||
         hover_style_.any() ||
         drag_over_style_.any() ||
@@ -84,7 +84,9 @@ void Div::prepaint(Rect bounds, Window& window, PrepaintContext& cx) {
         hb.aria_label = aria_label_;
         hb.key_context = key_context_;
         hb.key_context_chain = child_cx.context_stack;
-        hb.tab_stop = tab_stop_;
+        hb.tab_index = tab_index_;
+        hb.tab_stop = tab_stop_ && (tab_index_ >= 0);
+        hb.focusable = focusable_ || tab_stop_;
         hb.on_mouse_down_capture = on_mouse_down_capture_;
         hb.on_mouse_down = on_mouse_down_;
         hb.on_mouse_move = on_mouse_move_;
@@ -155,7 +157,7 @@ void Div::paint(Rect bounds, Scene& scene, PaintContext& cx) {
         }
     }
 
-    if (is_focused_ && tab_stop_) {
+    if (is_focused_ && (tab_stop_ || focusable_)) {
         target_border = rgb(0x6BA4FF);
         effective_bw = std::max(effective_bw, 2.0f);
         effective_bws = {};

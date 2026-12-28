@@ -40,12 +40,36 @@ constexpr uint64_t source_location_id(const std::source_location& loc, uint64_t 
 }
 
 // Explicit, collision-free focus token owned per window/surface (zero globals).
+// `index > 0` orders sequential Tab navigation ascending before `index == 0` elements;
+// `index < 0` keeps the element click/programmatically focusable while excluding it from Tab cycling.
 struct FocusHandle {
     uint64_t id = 0;
+    int32_t index = 0;
+    bool stop = true;
 
     constexpr bool valid() const noexcept { return id != 0; }
     constexpr bool operator==(const FocusHandle& o) const noexcept { return id == o.id; }
     constexpr bool operator!=(const FocusHandle& o) const noexcept { return id != o.id; }
+
+    constexpr FocusHandle& tab_index(int32_t idx) & noexcept {
+        index = idx;
+        stop = (idx >= 0);
+        return *this;
+    }
+    constexpr FocusHandle&& tab_index(int32_t idx) && noexcept {
+        index = idx;
+        stop = (idx >= 0);
+        return std::move(*this);
+    }
+
+    constexpr FocusHandle& tab_stop(bool enabled) & noexcept {
+        stop = enabled;
+        return *this;
+    }
+    constexpr FocusHandle&& tab_stop(bool enabled) && noexcept {
+        stop = enabled;
+        return std::move(*this);
+    }
 
     bool is_focused(const Window& window) const;
     void focus(Window& window) const;

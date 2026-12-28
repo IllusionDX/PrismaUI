@@ -203,7 +203,9 @@ void InteractiveText::prepaint(Rect bounds, Window& window, PrepaintContext& cx)
     hb.parent_id = cx.parent_hitbox_id;
     hb.bounds = visible;
     hb.cursor = resolved_cursor;
-    hb.tab_stop = tab_stop_;
+    hb.tab_index = tab_index_;
+    hb.tab_stop = tab_stop_ && (tab_index_ >= 0);
+    hb.focusable = focusable_ || tab_stop_;
     hb.role = input_handler_ ? Role::TextInput : Role::None;
     hb.key_context_chain = cx.context_stack;
     hb.text_input_handler = input_handler_;

@@ -40,6 +40,8 @@ struct AccessibilityNode {
     Rect bounds{};
     bool focused = false;
     bool tab_stop = false;
+    bool focusable = false;
+    int32_t tab_index = 0;
     std::vector<AccessibilityNode> children;
 };
 
@@ -232,6 +234,12 @@ public:
         return std::nullopt;
     }
     virtual std::optional<std::string> save_file_dialog(const FileDialogOptions& opts) const = 0;
+
+    // Initiates an outbound OS drag-and-drop session exporting local filesystem paths to external
+    // applications (Windows OLE `CF_HDROP`, macOS `NSDraggingSession`, X11 `XdndSelection` `text/uri-list`).
+    virtual ExternalDragResult start_external_file_drag(const FileDragOptions& /*drag*/) {
+        return ExternalDragResult::Unsupported;
+    }
 
     // Optional native top-level menu bar (used on macOS NSMenu and desktop shells).
     virtual void set_system_menus(const std::vector<MenuSpec>& /*menus*/,

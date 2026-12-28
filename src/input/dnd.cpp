@@ -6,6 +6,7 @@
 #include "prismaui/gfx/scene.h"
 #include "prismaui/input/events.h"
 #include "prismaui/text/glyph_cache.h"
+#include "prismaui/ui/app.h"
 
 namespace prismaui {
 
@@ -83,6 +84,20 @@ bool DragController::handle_mouse_move(Vec2 pos, bool left_down, Modifiers mods,
                     DragStartEvent dse{press_pos_, pos, mods};
                     std::optional<DragPayload> maybe_payload = src->on_drag(dse, window);
                     if (maybe_payload.has_value() && maybe_payload->valid()) {
+                        if (maybe_payload->is_external_files()) {
+                            FileDragOptions ext_opts{};
+                            ext_opts.paths = std::move(maybe_payload->external_files);
+                            ext_opts.label = std::move(maybe_payload->label);
+                            ext_opts.allow_move = maybe_payload->allow_external_move;
+                            auto complete_cb = std::move(maybe_payload->on_external_complete);
+                            reset();
+                            window.release_mouse();
+                            last_external_result_ = window.start_external_file_drag(ext_opts);
+                            if (complete_cb) {
+                                complete_cb(last_external_result_, window);
+                            }
+                            return true;
+                        }
                         payload_ = std::move(*maybe_payload);
                         active_ = true;
                     }

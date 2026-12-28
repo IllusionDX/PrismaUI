@@ -114,12 +114,12 @@ private:
     void draw_triangle_mesh(const TriangleMeshPrimitive& mesh, const std::vector<PathVertex>& verts,
                             const ClipMaskPx& cm, float scale);
 
-    void* hwnd_ = nullptr;
-    void* native_display_ = nullptr;
+    [[maybe_unused]] void* hwnd_ = nullptr;
+    [[maybe_unused]] void* native_display_ = nullptr;
     PresentCallback custom_present_;
-    void* mem_dc_ = nullptr;
-    void* dib_bitmap_ = nullptr;
-    void* old_bitmap_ = nullptr;
+    [[maybe_unused]] void* mem_dc_ = nullptr;
+    [[maybe_unused]] void* dib_bitmap_ = nullptr;
+    [[maybe_unused]] void* old_bitmap_ = nullptr;
     uint32_t* pixels_ = nullptr;
     bool in_transparent_layer_ = false;
     std::vector<uint32_t> fallback_fb_;

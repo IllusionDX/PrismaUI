@@ -9,6 +9,7 @@
 #include <unordered_set>
 #include <vector>
 #include "prismaui/core/types.h"
+#include "prismaui/input/actions.h"
 #include "prismaui/input/dnd.h"
 
 namespace prismaui {
@@ -235,9 +236,11 @@ struct Hitbox {
     Role role = Role::None;
     WindowControlArea window_control = WindowControlArea::None;
     std::string aria_label;
-    std::string key_context;
-    std::vector<std::string> key_context_chain; // Outermost -> innermost inherited key contexts
+    KeyContext key_context;
+    std::vector<KeyContext> key_context_chain; // Outermost -> innermost inherited key contexts
+    int32_t tab_index = 0;
     bool tab_stop = false;
+    bool focusable = false;
 
     MouseDownHandler on_mouse_down_capture;
     MouseDownHandler on_mouse_down;
@@ -261,6 +264,9 @@ struct Hitbox {
     DragStartHandler on_drag;
     DragOverHandler on_drag_over;
     DropHandler on_drop;
+
+    bool is_click_focusable() const noexcept { return focusable || tab_stop; }
+    bool is_sequential_tab_stop() const noexcept { return tab_stop && tab_index >= 0 && id != 0; }
 
     bool has_pointer_handlers() const {
         return static_cast<bool>(on_click) ||
@@ -294,6 +300,9 @@ public:
         if (!hb.bounds.empty()) {
             if (!hb.opaque && hb.behavior == HitboxBehavior::Normal) {
                 hb.behavior = HitboxBehavior::Passthrough;
+            }
+            if (hb.tab_stop) {
+                hb.focusable = true;
             }
             hitboxes_.push_back(std::move(hb));
         }
@@ -401,11 +410,46 @@ public:
 
     const std::unordered_set<uint64_t>& hovered_ids() const { return hovered_ids_; }
 
-    uint64_t next_focus_id(uint64_t current_id, bool backwards = false) const {
-        std::vector<uint64_t> stops;
-        for (const auto& hb : hitboxes_) {
-            if (hb.tab_stop && hb.id != 0) stops.push_back(hb.id);
+    // Computes the deterministic sequential Tab ring:
+    //   1. Elements with `tab_index > 0` sorted ascending (`1, 2, 3...`), preserving UI tree order on ties.
+    //   2. Elements with `tab_index == 0` in natural UI tree order.
+    //   3. Elements with `tab_index < 0` or `tab_stop == false` are excluded from Tab cycling.
+    std::vector<uint64_t> tab_order() const {
+        struct Entry {
+            uint64_t id = 0;
+            int32_t tab_index = 0;
+            size_t seq = 0;
+        };
+        std::vector<Entry> entries;
+        std::unordered_set<uint64_t> seen;
+        entries.reserve(hitboxes_.size());
+
+        for (size_t i = 0; i < hitboxes_.size(); ++i) {
+            const auto& hb = hitboxes_[i];
+            if (!hb.is_sequential_tab_stop()) continue;
+            if (seen.insert(hb.id).second) {
+                entries.push_back({hb.id, hb.tab_index, i});
+            }
         }
+
+        std::stable_sort(entries.begin(), entries.end(), [](const Entry& a, const Entry& b) {
+            const bool a_pos = a.tab_index > 0;
+            const bool b_pos = b.tab_index > 0;
+            if (a_pos != b_pos) return a_pos; // Positive indices precede zero indices
+            if (a_pos && a.tab_index != b.tab_index) return a.tab_index < b.tab_index;
+            return a.seq < b.seq;
+        });
+
+        std::vector<uint64_t> out;
+        out.reserve(entries.size());
+        for (const auto& e : entries) {
+            out.push_back(e.id);
+        }
+        return out;
+    }
+
+    uint64_t next_focus_id(uint64_t current_id, bool backwards = false) const {
+        const std::vector<uint64_t> stops = tab_order();
         if (stops.empty()) return 0;
         for (size_t i = 0; i < stops.size(); ++i) {
             if (stops[i] == current_id) {

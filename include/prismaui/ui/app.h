@@ -138,7 +138,7 @@ public:
     }
 
     FocusHandle create_focus_handle() {
-        return FocusHandle{0x4000000000000000ull | (next_focus_handle_id_++)};
+        return FocusHandle{0x4000000000000000ull | (next_focus_handle_id_++), 0, true};
     }
 
     // Registers an in-memory `.ttf` / `.otf` font buffer scoped to this window's FontRasterizer.
@@ -313,9 +313,29 @@ public:
     virtual void cancel_timer(TimerId /*id*/) {}
 
     virtual void bind_key(KeyBinding /*binding*/) {}
+    virtual void unbind_key(std::string_view /*keystrokes*/, std::string_view /*context_expr*/ = {}) {}
     virtual void on_action(std::string /*action_name*/, ActionHandler /*handler*/) {}
     virtual bool dispatch_action(std::string_view /*action_name*/) { return false; }
+    virtual bool has_pending_key_chords() const { return false; }
+    virtual std::string format_pending_key_chords() const { return {}; }
+    virtual void reset_pending_key_chords() {}
     virtual void set_menus(std::vector<MenuSpec> /*menus*/) {}
+
+    virtual ExternalDragResult start_external_file_drag(const FileDragOptions& /*drag*/) {
+        return ExternalDragResult::Unsupported;
+    }
+    ExternalDragResult start_file_drag(std::span<const std::string> file_paths, bool allow_move = false) {
+        FileDragOptions opts{};
+        opts.paths.assign(file_paths.begin(), file_paths.end());
+        opts.allow_move = allow_move;
+        return start_external_file_drag(opts);
+    }
+    ExternalDragResult start_file_drag(std::initializer_list<std::string> file_paths, bool allow_move = false) {
+        FileDragOptions opts{};
+        opts.paths.assign(file_paths.begin(), file_paths.end());
+        opts.allow_move = allow_move;
+        return start_external_file_drag(opts);
+    }
 
     virtual void on_file_drop(FileDropHandler /*handler*/) {}
     virtual void on_device_lost(DeviceLostHandler /*handler*/) {}
