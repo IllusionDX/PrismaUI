@@ -2630,6 +2630,334 @@ void test_thorvg_svg_and_lottie_vector_cache() {
     CHECK(((f30_right >> 8) & 0xFFu) > 180); // Green box moved to x=48 on frame 30
 }
 
+
+class LigatureMockRasterizer final : public FontRasterizer {
+public:
+    FontMetrics measure_font(const FontKey& font, float) override {
+        return {font.size_px * 0.8f, font.size_px * 0.2f, font.size_px * 1.25f};
+    }
+
+    RasterizedGlyph rasterize_glyph(const FontKey& font, uint32_t codepoint, float dpi_scale) override {
+        return rasterize_glyph_by_id(font, codepoint, dpi_scale, 0, codepoint);
+    }
+
+    RasterizedGlyph rasterize_glyph_by_id(const FontKey& font, uint32_t glyph_id, float dpi_scale,
+                                          uint8_t /*subpixel_phase*/, uint32_t /*fallback_cp*/) override {
+        RasterizedGlyph g{};
+        const bool is_fi_lig = (glyph_id == 0xFB01u);
+        const float adv = is_fi_lig ? (font.size_px * 1.2f) : (font.size_px * 0.6f);
+        const int w = std::max(4, static_cast<int>(std::lround(adv * 0.85f * dpi_scale)));
+        const int h = std::max(6, static_cast<int>(std::lround(font.size_px * 0.8f * dpi_scale)));
+        g.metrics.width_px = w;
+        g.metrics.height_px = h;
+        g.metrics.bearing_x_px = 0.0f;
+        g.metrics.bearing_y_px = static_cast<float>(h);
+        g.metrics.advance_x = adv;
+        g.alpha8.assign(static_cast<size_t>(w) * static_cast<size_t>(h), 255u);
+        return g;
+    }
+
+    bool shape_text_run(std::string_view utf8, const FontKey& font, float /*dpi_scale*/,
+                        std::vector<ShapedGlyph>& out_glyphs) override {
+        out_glyphs.clear();
+        size_t i = 0;
+        while (i < utf8.size()) {
+            if (i + 1 < utf8.size() && utf8[i] == 'f' && utf8[i + 1] == 'i') {
+                ShapedGlyph sg{};
+                sg.glyph_id = 0xFB01u;
+                sg.codepoint = 0xFB01u;
+                sg.cluster_byte = static_cast<uint32_t>(i);
+                sg.x_advance = font.size_px * 1.2f;
+                sg.is_glyph_index = true;
+                out_glyphs.push_back(sg);
+                i += 2;
+                continue;
+            }
+            const size_t next = utf8_next_char_boundary(utf8, i);
+            ShapedGlyph sg{};
+            sg.glyph_id = static_cast<uint8_t>(utf8[i]);
+            sg.codepoint = static_cast<uint8_t>(utf8[i]);
+            sg.cluster_byte = static_cast<uint32_t>(i);
+            sg.x_advance = font.size_px * 0.6f;
+            sg.is_glyph_index = false;
+            out_glyphs.push_back(sg);
+            i = std::max(i + 1, next);
+        }
+        return true;
+    }
+};
+
+class RetainedTextEditorView final : public RetainedView {
+public:
+    FocusHandle focus{};
+    TextBufferInputHandler handler{};
+
+    ElementPtr render(Window& /*win*/) override {
+        return div()
+            .size_full()
+            .p(8.0f)
+            .child(
+                interactive_text()
+                    .family("TestSans")
+                    .size(16.0f)
+                    .bind_editor_buffer(focus, &handler)
+            )
+            .into_any();
+    }
+};
+
+void test_glyph_hit_testing_styled_text_and_text_input_handler() {
+    SoftwareBackend backend;
+    backend.resize(320, 200);
+    HeadlessWindow win(backend);
+
+    // 1) UTF-8 <-> UTF-16 offset conversion across ASCII, Latin-1, CJK, and 4-byte surrogate-pair emoji
+    {
+        // "A" (1B, 1u16) + "ñ" (2B, 1u16) + "日" (3B, 1u16) + "🎨" (4B, 2u16) + "Z" (1B, 1u16) = 11B, 6u16
+        const std::string mixed = "A\xC3\xB1\xE6\x97\xA5\xF0\x9F\x8E\xA8Z";
+        CHECK(mixed.size() == 11);
+        CHECK(utf8_to_utf16_offset(mixed, 0) == 0);
+        CHECK(utf8_to_utf16_offset(mixed, 1) == 1);
+        CHECK(utf8_to_utf16_offset(mixed, 3) == 2);
+        CHECK(utf8_to_utf16_offset(mixed, 6) == 3);
+        CHECK(utf8_to_utf16_offset(mixed, 10) == 5);
+        CHECK(utf8_to_utf16_offset(mixed, 11) == 6);
+
+        CHECK(utf16_to_utf8_offset(mixed, 0) == 0);
+        CHECK(utf16_to_utf8_offset(mixed, 1) == 1);
+        CHECK(utf16_to_utf8_offset(mixed, 2) == 3);
+        CHECK(utf16_to_utf8_offset(mixed, 3) == 6);
+        // Landing mid-surrogate pair (unit 4 of U+1F3A8 at units [3..5)) clamps cleanly to scalar start byte 6
+        CHECK(utf16_to_utf8_offset(mixed, 4) == 6);
+        CHECK(utf16_to_utf8_offset(mixed, 5) == 10);
+        CHECK(utf16_to_utf8_offset(mixed, 6) == 11);
+    }
+
+    // 2) `character_index_for_point`, `glyph_index_at_point`, `bounds_for_range` on multibyte, ligatures & empty lines
+    {
+        LigatureMockRasterizer lig_rast;
+        GlyphCache cache(lig_rast, backend.gpu(), 256, 4);
+        FontKey fk{"TestSans", 20.0f, false}; // single adv = 12px, "fi" ligature adv = 24px
+
+        // "fix": "fi" is 1 shaped ligature cluster [0..2) spanning [0, 24px), "x" is [2..3) spanning [24, 36px)
+        TextLayout lig_tl = cache.layout_text("fix", fk, 1.0f);
+        CHECK(lig_tl.clusters.size() == 2);
+        CHECK(lig_tl.character_index_for_point({3.0f, 5.0f}) == 0);   // Leading quarter of "fi" -> byte 0 ('f')
+        CHECK(lig_tl.character_index_for_point({12.0f, 5.0f}) == 1);  // Middle of "fi" ligature -> byte 1 ('i')!
+        CHECK(lig_tl.character_index_for_point({21.0f, 5.0f}) == 2);  // Trailing quarter of "fi" -> byte 2 ('x')
+        CHECK(lig_tl.character_index_for_point({200.0f, 5.0f}) == 3); // Past line end -> byte 3
+        CHECK(!lig_tl.glyph_index_at_point({200.0f, 5.0f}).has_value());
+        CHECK(lig_tl.glyph_index_at_point({16.0f, 5.0f}).value_or(99) == 1);
+
+        Rect r_f = lig_tl.bounds_for_range(0, 1);
+        Rect r_i = lig_tl.bounds_for_range(1, 2);
+        CHECK_NEAR(r_f.x, 0.0f, 0.05f);
+        CHECK_NEAR(r_f.w, 12.0f, 0.05f);
+        CHECK_NEAR(r_i.x, 12.0f, 0.05f);
+        CHECK_NEAR(r_i.w, 12.0f, 0.05f);
+
+        // Combining mark "e\xCC\x81" (3 bytes, 1 grapheme unit) must NEVER split onto continuation/combining bytes
+        ColorGlyphMockRasterizer cm_rast;
+        GlyphCache cm_cache(cm_rast, backend.gpu(), 256, 4);
+        TextLayout cm_tl = cm_cache.layout_text("e\xCC\x81z", fk, 1.0f);
+        for (float probe_x = 0.0f; probe_x <= 30.0f; probe_x += 1.5f) {
+            const size_t hit_b = cm_tl.character_index_for_point({probe_x, 4.0f});
+            CHECK(hit_b == 0 || hit_b == 3 || hit_b == 4);
+        }
+
+        // Multiline paragraph with empty middle line and trailing newline: "AB\n\nCD\n"
+        const std::string ml = "AB\n\nCD\n";
+        TextLayout ml_tl = cm_cache.layout_text_wrapped(ml, fk, 1.0f, 200.0f);
+        CHECK(ml_tl.line_count == 4);
+        const float lh = ml_tl.line_height;
+        CHECK(ml_tl.character_index_for_point({10.0f, lh * 1.4f}) == 3); // Empty line 1 -> byte 3!
+        CHECK(ml_tl.character_index_for_point({0.0f, lh * 2.4f}) == 4);  // Start of "CD" on line 2 -> byte 4
+        CHECK(ml_tl.character_index_for_point({5.0f, lh * 3.4f}) == 7);  // Trailing empty line 3 -> byte 7!
+
+        Rect empty_caret = ml_tl.bounds_for_range(3, 3);
+        CHECK_NEAR(empty_caret.x, 0.0f, 0.05f);
+        CHECK_NEAR(empty_caret.y, lh, 0.05f);
+        CHECK_NEAR(empty_caret.w, 0.0f, 0.05f);
+
+        // Reversed range bounds normalization
+        Rect fwd_bounds = ml_tl.bounds_for_range(0, 6);
+        Rect rev_bounds = ml_tl.bounds_for_range(6, 0);
+        CHECK_NEAR(fwd_bounds.x, rev_bounds.x, 0.01f);
+        CHECK_NEAR(fwd_bounds.y, rev_bounds.y, 0.01f);
+        CHECK_NEAR(fwd_bounds.w, rev_bounds.w, 0.01f);
+        CHECK_NEAR(fwd_bounds.h, rev_bounds.h, 0.01f);
+    }
+
+    // 3) Multi-span `StyledText` (mixed font sizes, colors, background pill, mid-word wrap cohesion) & `InteractiveText`
+    {
+        ColorGlyphMockRasterizer mock;
+        GlyphCache cache(mock, backend.gpu(), 256, 4);
+
+        auto rich = styled_text()
+            .family("TestSans")
+            .size(12.0f)
+            .color(rgb(0xCCCCCC))
+            .span("Brush ")
+            .span("24px", TextSpanStyle{}.font_size(24.0f).bold().fg(rgb(0x00FF00)).bg(rgb(0x220044), 3.0f))
+            .span(" Ready", TextSpanStyle{}.with_underline(true, rgb(0xFF0080)));
+
+        LayoutTree ltree;
+        LayoutContext lcx{ltree, &cache, 1.0f};
+        LayoutNodeId rid = rich.request_layout(kInvalidLayoutNode, lcx);
+        ltree.compute(rid, {320.0f, 200.0f});
+
+        const TextLayout& rtl = rich.last_layout();
+        CHECK(rtl.line_count == 1);
+        // Line height must expand to accommodate the 24px span (`24 * 1.25 = 30.0f > 12 * 1.25 = 15.0f`)
+        CHECK(rtl.size.height >= 29.5f);
+        CHECK(rtl.background_quads.size() == 1);
+        CHECK(rtl.styled_decorations.size() == 1);
+
+        // Mid-word highlight cohesion: "Say PrismaUI" where "Prisma" and "UI" have distinct styles
+        // must wrap "PrismaUI" together onto line 1 rather than splitting between "Prisma" and "UI".
+        auto glued = styled_text()
+            .family("TestSans")
+            .size(20.0f)
+            .wrap(115.0f) // "Say " is 48px, "PrismaUI" is 8 * 12 = 96px -> 144px > 115px, so whole word wraps!
+            .span("Say ")
+            .span("Prisma", TextSpanStyle{}.fg(rgb(0xFFFFFF)))
+            .span("UI", TextSpanStyle{}.fg(rgb(0x3B82F6)).bold());
+        LayoutTree wtree;
+        LayoutContext wcx{wtree, &cache, 1.0f};
+        LayoutNodeId wrid = glued.request_layout(kInvalidLayoutNode, wcx);
+        wtree.compute(wrid, {115.0f, 200.0f});
+        const TextLayout& wtl = glued.last_layout();
+        CHECK(wtl.line_count == 2);
+        CHECK(wtl.lines[1].byte_start == 4); // "PrismaUI" starts intact at byte 4 on line 1!
+
+        // `InteractiveText` link click & character hover
+        int link_clicks = 0;
+        std::optional<size_t> hovered_byte{};
+        auto itext = interactive_text()
+            .id("doc-links")
+            .family("TestSans")
+            .size(16.0f)
+            .span("Open ")
+            .span_link("Canvas", TextSpanStyle{}.fg(rgb(0x60A5FA)).with_underline(),
+                       [&](const ClickEvent&, Window&) { ++link_clicks; })
+            .span(" panel")
+            .on_character_hover([&](std::optional<size_t> idx, const MouseMoveEvent&) {
+                hovered_byte = idx;
+            });
+
+        LayoutTree itree;
+        LayoutContext icx{itree, &cache, 1.0f};
+        LayoutNodeId irid = itext.request_layout(kInvalidLayoutNode, icx);
+        itree.compute(irid, {320.0f, 60.0f});
+        Rect ibounds = itree.bounds(irid);
+
+        // Compute center point of "Canvas" [5..11)
+        Rect link_rect = itext.last_layout().bounds_for_range(5, 11);
+        Vec2 link_center{ibounds.x + link_rect.x + link_rect.w * 0.5f, ibounds.y + link_rect.h * 0.5f};
+
+        HitboxRegistry hbs;
+        DeferredOverlayQueue dq;
+        PrepaintContext pcx{itree, hbs, link_center, 0, 0, false, {0, 0, 320, 60}, {0, 0}, &cache, 1.0f, 0, {}, &dq, {0, 0, 320, 60}};
+        itext.prepaint(ibounds, win, pcx);
+
+        const Hitbox* thb = hbs.find_by_id(element_id("doc-links"));
+        CHECK(thb != nullptr);
+        if (thb) {
+            CHECK(thb->cursor == CursorKind::Hand);
+            MouseMoveEvent mme{};
+            mme.position = link_center;
+            if (thb->on_mouse_move) thb->on_mouse_move(mme);
+            CHECK(hovered_byte.has_value() && *hovered_byte >= 5 && *hovered_byte < 11);
+
+            ClickEvent ce_prefix{{ibounds.x + 2.0f, ibounds.y + 4.0f}, {}, false, 1};
+            if (thb->on_click) thb->on_click(ce_prefix, win);
+            CHECK(link_clicks == 0); // Clicking "Open " does not trigger "Canvas" link!
+
+            ClickEvent ce_link{link_center, {}, false, 1};
+            if (thb->on_click) thb->on_click(ce_link, win);
+            CHECK(link_clicks == 1);
+        }
+    }
+
+    // 4) `TextInputHandler` / `TextBufferInputHandler` bidirectional IME preedit, commit, geometry & RetainedView safety
+    {
+        ColorGlyphMockRasterizer mock;
+        GlyphCache cache(mock, backend.gpu(), 256, 4);
+
+        ViewHandle<RetainedTextEditorView> vh = win.create_view<RetainedTextEditorView>();
+        RetainedTextEditorView* view = win.get_view(vh);
+        CHECK(view != nullptr);
+        view->focus = win.create_focus_handle();
+        view->handler.set_text("Layer ");
+        view->focus.focus(win);
+
+        auto pump_frame = [&]() {
+            ElementPtr root = win.retained_view(vh).size_full().into_any();
+            LayoutTree lt;
+            LayoutContext lcx{lt, &cache, 1.0f};
+            LayoutNodeId rid = root->request_layout(kInvalidLayoutNode, lcx);
+            lt.compute(rid, {320.0f, 80.0f});
+
+            HitboxRegistry hbs;
+            DeferredOverlayQueue dq;
+            PrepaintContext pcx{lt, hbs, {0, 0}, 0, win.focused_id(), true,
+                                {0, 0, 320, 80}, {0, 0}, &cache, 1.0f, 0, {}, &dq, {0, 0, 320, 80}};
+            root->prepaint(lt.bounds(rid), win, pcx);
+
+            Scene sc;
+            sc.clear({0, 0, 320, 80});
+            PaintContext paint_cx{lt, backend.gpu(), 1.0f, {0, 0}, 0.016f, nullptr, &cache, {}, &hbs, &dq, 0};
+            root->paint(lt.bounds(rid), sc, paint_cx);
+            return hbs;
+        };
+
+        // Frame 1: builds RetainedView
+        HitboxRegistry hbs1 = pump_frame();
+        const Hitbox* fhb1 = hbs1.find_by_id(view->focus.id);
+        CHECK(fhb1 != nullptr && fhb1->text_input_handler == &view->handler);
+        CHECK(view->render_count() == 1);
+
+        // Frame 2: clean RetainedView skips `render()` & `prepaint()`, replaying cached Hitbox with `text_input_handler` intact!
+        HitboxRegistry hbs2 = pump_frame();
+        const Hitbox* fhb2 = hbs2.find_by_id(view->focus.id);
+        CHECK(view->render_count() == 1);
+        CHECK(fhb2 != nullptr && fhb2->text_input_handler == &view->handler);
+
+        // Start IME preedit ("nihon" -> "にほん") at end of "Layer "
+        view->handler.replace_and_mark_text_in_range(
+            std::nullopt, "\xE3\x81\xAB\xE3\x81\xBB\xE3\x82\x93", TextRange{3, 9}, win);
+        CHECK(view->handler.text() == "Layer \xE3\x81\xAB\xE3\x81\xBB\xE3\x82\x93");
+        CHECK(view->handler.marked_text_range().has_value());
+        CHECK(view->handler.marked_text_range()->start == 6 && view->handler.marked_text_range()->end == 15);
+        CHECK(view->handler.selected_text_range()->range == (TextRange{9, 15}));
+
+        // Update preedit ("日本") replacing the active marked range automatically
+        view->handler.replace_and_mark_text_in_range(std::nullopt, "\xE6\x97\xA5\xE6\x9C\xAC", std::nullopt, win);
+        CHECK(view->handler.text() == "Layer \xE6\x97\xA5\xE6\x9C\xAC");
+        CHECK(view->handler.marked_text_range() == (TextRange{6, 12}));
+
+        // Commit IME string ("日本🎨") -> clears marked range and places caret at byte 16
+        view->handler.replace_text_in_range(std::nullopt, "\xE6\x97\xA5\xE6\x9C\xAC\xF0\x9F\x8E\xA8", win);
+        CHECK(!view->handler.marked_text_range().has_value());
+        CHECK(view->handler.text() == "Layer \xE6\x97\xA5\xE6\x9C\xAC\xF0\x9F\x8E\xA8");
+        CHECK(view->handler.selected_text_range()->head() == 16);
+
+        // Invalidate subtree to re-layout committed text and query window-space bounds + point hit-test
+        view->invalidate_subtree();
+        pump_frame();
+        auto caret_win_rect = view->handler.bounds_for_range({16, 16});
+        CHECK(caret_win_rect.has_value());
+        CHECK(caret_win_rect->x > 8.0f && caret_win_rect->y >= 8.0f);
+        auto hit_start = view->handler.character_index_for_point({8.5f, 12.0f});
+        CHECK(hit_start.has_value() && *hit_start == 0);
+
+        // Backspace deletes the entire 4-byte emoji U+1F3A8 cleanly without corrupting UTF-8
+        CHECK(view->handler.delete_backward(win));
+        CHECK(view->handler.text() == "Layer \xE6\x97\xA5\xE6\x9C\xAC");
+        CHECK(utf8_is_char_boundary(view->handler.text(), view->handler.selected_text_range()->head()));
+    }
+}
+
 void test_desktop_primitives_timers_close_veto_clipboard_image_and_menus() {
     // 1) MenuSpec structure
     MenuSpec file_menu{
@@ -2764,9 +3092,10 @@ int main() {
     test_cpp20_retained_tree_zero_copy_canvas_and_shared_device();
     test_thorvg_svg_and_lottie_vector_cache();
     test_desktop_primitives_timers_close_veto_clipboard_image_and_menus();
+    test_glyph_hit_testing_styled_text_and_text_input_handler();
 
     if (g_failed == 0) {
-        std::printf("PrismaUI tests: ALL PASSED (29/29)\n");
+        std::printf("PrismaUI tests: ALL PASSED (30/30)\n");
         return 0;
     }
     std::fprintf(stderr, "PrismaUI tests: %d FAILED\n", g_failed);

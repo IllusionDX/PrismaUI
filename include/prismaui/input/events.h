@@ -14,6 +14,7 @@
 namespace prismaui {
 
 class Window;
+class TextInputHandler;
 
 /// Compile-time / runtime FNV-1a 64-bit hash for string element IDs (`div().id("counter")`).
 constexpr uint64_t element_id(std::string_view name) {
@@ -219,7 +220,7 @@ using MouseWheelHandler = std::function<void(MouseWheelEvent&)>;
 using PointerHandler = std::function<void(PointerEvent&)>;
 using ClickHandler = std::function<void(ClickEvent&, Window&)>;
 using KeyHandler = std::function<void(KeyEvent&, Window&)>;
-using TextInputHandler = std::function<void(TextInputEvent&, Window&)>;
+using TextInputCallback = std::function<void(TextInputEvent&, Window&)>;
 using ImeCompositionHandler = std::function<void(ImeCompositionEvent&, Window&)>;
 using FocusHandler = std::function<void(Window&)>;
 
@@ -248,8 +249,9 @@ struct Hitbox {
     ClickHandler on_click;
     KeyHandler on_key_capture;
     KeyHandler on_key;
-    TextInputHandler on_text_input;
+    TextInputCallback on_text_input;
     ImeCompositionHandler on_ime_composition;
+    TextInputHandler* text_input_handler = nullptr;
     FocusHandler on_focus;
     FocusHandler on_blur;
     std::function<void()> on_dismiss;

@@ -147,6 +147,7 @@ struct UiSurface::Impl final : public Window {
     uint64_t pressed_id = 0;
     uint64_t focused_id_val = 0;
     bool focus_visible_val = false;
+    std::unordered_map<uint64_t, TextInputHandler*> frame_input_handlers;
     uint32_t current_device_epoch = 1;
     std::unordered_set<uint64_t> prev_hovered_ids;
 
@@ -287,6 +288,42 @@ struct UiSurface::Impl final : public Window {
         if (plat) plat->set_text_input_rect(cursor_dip);
     }
 
+    void register_text_input_handler(uint64_t focus_id, TextInputHandler* handler) override {
+        if (focus_id != 0 && handler != nullptr) {
+            frame_input_handlers[focus_id] = handler;
+        }
+    }
+
+    TextInputHandler* resolve_input_handler(uint64_t target_id) const {
+        if (target_id == 0) return nullptr;
+        auto it = frame_input_handlers.find(target_id);
+        if (it != frame_input_handlers.end() && it->second != nullptr) {
+            return it->second;
+        }
+        if (const Hitbox* hb = hitboxes.find_by_id(target_id)) {
+            return hb->text_input_handler;
+        }
+        return nullptr;
+    }
+
+    TextInputHandler* active_text_input_handler() const override {
+        return resolve_input_handler(focused_id_val);
+    }
+
+    void sync_active_text_input_caret_rect() {
+        TextInputHandler* handler = active_text_input_handler();
+        if (!handler || !handler->accepts_text_input()) return;
+        TextRange query_range{0, 0};
+        if (auto marked = handler->marked_text_range()) {
+            query_range = *marked;
+        } else if (auto sel = handler->selected_text_range()) {
+            query_range = {sel->head(), sel->head()};
+        }
+        if (auto rect = handler->bounds_for_range(query_range)) {
+            set_text_input_rect(*rect);
+        }
+    }
+
     void apply_focus_change(uint64_t new_id, bool keyboard_visible) {
         if (focused_id_val == new_id) {
             focus_visible_val = keyboard_visible;
@@ -297,6 +334,11 @@ struct UiSurface::Impl final : public Window {
         focus_visible_val = keyboard_visible;
 
         if (old_id != 0) {
+            if (TextInputHandler* old_handler = resolve_input_handler(old_id)) {
+                if (old_handler->marked_text_range().has_value()) {
+                    old_handler->unmark_text(*this);
+                }
+            }
             if (const Hitbox* old_hb = hitboxes.find_by_id(old_id)) {
                 if (old_hb->on_blur) old_hb->on_blur(*this);
             }
@@ -945,6 +987,18 @@ struct UiSurface::Impl final : public Window {
                         if (ev.handled) {
                             needs_redraw = true;
                             if (plat->is_embedded()) plat->invalidate();
+                            return;
+                        }
+                    }
+                }
+                if (TextInputHandler* handler = active_text_input_handler()) {
+                    if (handler->accepts_text_input() && ev.codepoint >= 0x20u && ev.codepoint != 0x7Fu) {
+                        std::string encoded = utf8_encode_codepoint(ev.codepoint);
+                        if (!encoded.empty()) {
+                            handler->replace_text_in_range(std::nullopt, encoded, *this);
+                            ev.handled = true;
+                            needs_redraw = true;
+                            if (plat->is_embedded()) plat->invalidate();
                         }
                     }
                 }
@@ -958,10 +1012,99 @@ struct UiSurface::Impl final : public Window {
                         if (ev.handled) {
                             needs_redraw = true;
                             if (plat->is_embedded()) plat->invalidate();
+                            return;
                         }
                     }
                 }
+                if (TextInputHandler* handler = active_text_input_handler()) {
+                    if (handler->accepts_text_input()) {
+                        if (ev.canceled) {
+                            if (handler->marked_text_range().has_value()) {
+                                handler->replace_text_in_range(std::nullopt, "", *this);
+                            }
+                        } else if (ev.committed) {
+                            handler->replace_text_in_range(std::nullopt, ev.committed_text, *this);
+                        } else if (!ev.preedit_text.empty()) {
+                            handler->replace_and_mark_text_in_range(
+                                std::nullopt,
+                                ev.preedit_text,
+                                TextRange{ev.selection_start, ev.selection_end},
+                                *this);
+                        } else if (handler->marked_text_range().has_value()) {
+                            handler->replace_text_in_range(std::nullopt, "", *this);
+                        }
+                        ev.handled = true;
+                        sync_active_text_input_caret_rect();
+                        needs_redraw = true;
+                        if (plat->is_embedded()) plat->invalidate();
+                    }
+                }
             }
+        };
+        cbs.text_input.has_active_handler = [this]() -> bool {
+            return active_text_input_handler() != nullptr;
+        };
+        cbs.text_input.accepts_text_input = [this]() -> bool {
+            TextInputHandler* h = active_text_input_handler();
+            return h != nullptr && h->accepts_text_input();
+        };
+        cbs.text_input.text_byte_length = [this]() -> size_t {
+            TextInputHandler* h = active_text_input_handler();
+            return h ? h->text_byte_length() : 0;
+        };
+        cbs.text_input.text_for_range = [this](TextRange range, TextRange* adjusted) -> std::string {
+            TextInputHandler* h = active_text_input_handler();
+            return h ? h->text_for_range(range, adjusted) : std::string{};
+        };
+        cbs.text_input.selected_text_range = [this](bool ignore_disabled) -> std::optional<TextSelection> {
+            TextInputHandler* h = active_text_input_handler();
+            return h ? h->selected_text_range(ignore_disabled) : std::nullopt;
+        };
+        cbs.text_input.set_selected_text_range = [this](TextSelection sel) {
+            if (TextInputHandler* h = active_text_input_handler()) {
+                h->set_selected_text_range(sel, *this);
+                sync_active_text_input_caret_rect();
+                needs_redraw = true;
+                if (plat->is_embedded()) plat->invalidate();
+            }
+        };
+        cbs.text_input.marked_text_range = [this]() -> std::optional<TextRange> {
+            TextInputHandler* h = active_text_input_handler();
+            return h ? h->marked_text_range() : std::nullopt;
+        };
+        cbs.text_input.replace_text_in_range = [this](std::optional<TextRange> rep, std::string_view text) {
+            if (TextInputHandler* h = active_text_input_handler()) {
+                h->replace_text_in_range(rep, text, *this);
+                sync_active_text_input_caret_rect();
+                needs_redraw = true;
+                if (plat->is_embedded()) plat->invalidate();
+            }
+        };
+        cbs.text_input.replace_and_mark_text_in_range = [this](std::optional<TextRange> rep,
+                                                               std::string_view text,
+                                                               std::optional<TextRange> sel_sub) {
+            if (TextInputHandler* h = active_text_input_handler()) {
+                h->replace_and_mark_text_in_range(rep, text, sel_sub, *this);
+                sync_active_text_input_caret_rect();
+                needs_redraw = true;
+                if (plat->is_embedded()) plat->invalidate();
+            }
+        };
+        cbs.text_input.unmark_text = [this]() {
+            if (TextInputHandler* h = active_text_input_handler()) {
+                h->unmark_text(*this);
+                sync_active_text_input_caret_rect();
+                needs_redraw = true;
+                if (plat->is_embedded()) plat->invalidate();
+            }
+        };
+        cbs.text_input.bounds_for_range = [this](TextRange range) -> std::optional<Rect> {
+            TextInputHandler* h = active_text_input_handler();
+            return h ? h->bounds_for_range(range) : std::nullopt;
+        };
+        cbs.text_input.character_index_for_point = [this](Vec2 pt) -> std::optional<size_t> {
+            TextInputHandler* h = active_text_input_handler();
+            return h ? h->character_index_for_point(pt) : std::nullopt;
         };
         return cbs;
     }
@@ -986,6 +1129,7 @@ struct UiSurface::Impl final : public Window {
             layout.compute(root_id, vp);
 
             hitboxes.clear();
+            frame_input_handlers.clear();
             deferred_queue.clear();
             Rect vp_rect{0.0f, 0.0f, vp.width, vp.height};
             PrepaintContext pcx{
@@ -1006,6 +1150,7 @@ struct UiSurface::Impl final : public Window {
             };
             root->prepaint(layout.bounds(root_id), *this, pcx);
             pcx.flush_deferred(*this);
+            sync_active_text_input_caret_rect();
 
             hitboxes.resolve_hover(mouse_pos, captured_id);
             prev_hovered_ids = hitboxes.hovered_ids();

@@ -131,8 +131,9 @@ public:
     PUI_DIV_METHOD(on_pointer, (PointerHandler h), { on_pointer_ = std::move(h); })
     PUI_DIV_METHOD(on_click, (ClickHandler h), { on_click_ = std::move(h); })
     PUI_DIV_METHOD(on_key, (KeyHandler h), { on_key_ = std::move(h); })
-    PUI_DIV_METHOD(on_text_input, (TextInputHandler h), { on_text_input_ = std::move(h); })
+    PUI_DIV_METHOD(on_text_input, (TextInputCallback h), { on_text_input_ = std::move(h); })
     PUI_DIV_METHOD(on_ime_composition, (ImeCompositionHandler h), { on_ime_composition_ = std::move(h); })
+    PUI_DIV_METHOD(text_input_handler, (TextInputHandler* h), { text_input_handler_ = h; })
     PUI_DIV_METHOD(on_focus, (FocusHandler h), { on_focus_ = std::move(h); })
     PUI_DIV_METHOD(on_blur, (FocusHandler h), { on_blur_ = std::move(h); })
     PUI_DIV_METHOD(on_dismiss, (std::function<void()> h), { on_dismiss_ = std::move(h); })
@@ -515,8 +516,9 @@ private:
     ClickHandler on_click_;
     KeyHandler on_key_capture_;
     KeyHandler on_key_;
-    TextInputHandler on_text_input_;
+    TextInputCallback on_text_input_;
     ImeCompositionHandler on_ime_composition_;
+    TextInputHandler* text_input_handler_ = nullptr;
     FocusHandler on_focus_;
     FocusHandler on_blur_;
     std::function<void()> on_dismiss_;

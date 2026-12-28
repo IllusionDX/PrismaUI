@@ -39,6 +39,9 @@ public:
     void start_system_move() override;
     void set_cursor(CursorKind kind) override;
     void set_capture(bool capture) override;
+    void set_text_input_rect(Rect cursor_dip) override { ime_cursor_rect_ = cursor_dip; }
+    Rect text_input_rect() const noexcept { return ime_cursor_rect_; }
+    const PlatformTextInputBridge& text_input_bridge() const noexcept { return cbs_.text_input; }
     void invalidate() override;
     void set_animation_timer(bool active) override;
 
@@ -83,6 +86,9 @@ public:
     void dispatch_wheel(Vec2 pos, float delta_x, float delta_y, Modifiers mods);
     void dispatch_pointer(PointerEvent& ev);
     void dispatch_key(uint32_t key_code, bool pressed, Modifiers mods, std::string_view text);
+    bool dispatch_key_only(uint32_t key_code, bool pressed, Modifiers mods);
+    void dispatch_text_utf8(std::string_view utf8);
+    void dispatch_ime_composition(ImeCompositionEvent& ev);
     void dispatch_file_drop(std::vector<std::string> paths);
 
 private:
@@ -103,6 +109,7 @@ private:
     CursorKind cursor_ = CursorKind::Default;
     Vec2 last_mouse_{};
     bool has_last_mouse_ = false;
+    Rect ime_cursor_rect_{0.0f, 0.0f, 1.5f, 16.0f};
     PlatformWindowCallbacks cbs_{};
 };
 

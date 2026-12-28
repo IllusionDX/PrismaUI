@@ -105,10 +105,11 @@ uint32_t cocoa_pressed_buttons_mask() {
 }
 @end
 
-@interface PrismaNSView : NSView
+@interface PrismaNSView : NSView <NSTextInputClient>
 @property (nonatomic, assign) prismaui::CocoaWindow* owner;
 @property (nonatomic, strong) CAMetalLayer* metalLayer;
 @property (nonatomic, strong) NSTrackingArea* trackingArea;
+@property (nonatomic, copy) NSString* fallbackMarkedText;
 @end
 
 @implementation PrismaNSView
@@ -249,9 +250,207 @@ uint32_t cocoa_pressed_buttons_mask() {
 
 - (void)keyDown:(NSEvent*)ev {
     if (!self.owner) return;
-    uint32_t kc = cocoa_key_to_keycode(ev.keyCode, ev.charactersIgnoringModifiers);
-    const char* utf8 = ev.characters ? [ev.characters UTF8String] : "";
-    self.owner->dispatch_key(kc, true, cocoa_mods(ev.modifierFlags), utf8 ? utf8 : "");
+    const prismaui::Modifiers mods = cocoa_mods(ev.modifierFlags);
+    const uint32_t kc = cocoa_key_to_keycode(ev.keyCode, ev.charactersIgnoringModifiers);
+    const bool key_consumed = self.owner->dispatch_key_only(kc, true, mods);
+    if (!key_consumed && !mods.ctrl && !mods.super) {
+        [self interpretKeyEvents:@[ev]];
+    }
+}
+
+- (BOOL)hasMarkedText {
+    if (!self.owner) return NO;
+    const auto& br = self.owner->text_input_bridge();
+    if (br.active() && br.marked_text_range) {
+        auto mr = br.marked_text_range();
+        return (mr.has_value() && !mr->empty()) ? YES : NO;
+    }
+    return (self.fallbackMarkedText != nil && self.fallbackMarkedText.length > 0) ? YES : NO;
+}
+
+- (NSRange)markedRange {
+    if (!self.owner) return NSMakeRange(NSNotFound, 0);
+    const auto& br = self.owner->text_input_bridge();
+    if (br.active() && br.marked_text_range && br.text_for_range && br.text_byte_length) {
+        auto mr = br.marked_text_range();
+        if (!mr.has_value() || mr->empty()) return NSMakeRange(NSNotFound, 0);
+        const std::string full = br.text_for_range({0, br.text_byte_length()}, nullptr);
+        const size_t u16_s = prismaui::utf8_to_utf16_offset(full, mr->min());
+        const size_t u16_e = prismaui::utf8_to_utf16_offset(full, mr->max());
+        return NSMakeRange(static_cast<NSUInteger>(u16_s),
+                           static_cast<NSUInteger>(u16_e >= u16_s ? (u16_e - u16_s) : 0));
+    }
+    if (self.fallbackMarkedText != nil && self.fallbackMarkedText.length > 0) {
+        return NSMakeRange(0, self.fallbackMarkedText.length);
+    }
+    return NSMakeRange(NSNotFound, 0);
+}
+
+- (NSRange)selectedRange {
+    if (!self.owner) return NSMakeRange(NSNotFound, 0);
+    const auto& br = self.owner->text_input_bridge();
+    if (br.active() && br.selected_text_range && br.text_for_range && br.text_byte_length) {
+        auto sel = br.selected_text_range(false);
+        if (!sel.has_value()) return NSMakeRange(NSNotFound, 0);
+        const std::string full = br.text_for_range({0, br.text_byte_length()}, nullptr);
+        const size_t u16_s = prismaui::utf8_to_utf16_offset(full, sel->range.min());
+        const size_t u16_e = prismaui::utf8_to_utf16_offset(full, sel->range.max());
+        return NSMakeRange(static_cast<NSUInteger>(u16_s),
+                           static_cast<NSUInteger>(u16_e >= u16_s ? (u16_e - u16_s) : 0));
+    }
+    return NSMakeRange(0, 0);
+}
+
+- (void)setMarkedText:(id)string selectedRange:(NSRange)selectedRange replacementRange:(NSRange)replacementRange {
+    if (!self.owner) return;
+    NSString* plain = [string isKindOfClass:[NSAttributedString class]]
+                          ? [(NSAttributedString*)string string]
+                          : ([string isKindOfClass:[NSString class]] ? (NSString*)string : @"");
+    const char* raw_utf8 = plain ? [plain UTF8String] : "";
+    const std::string_view utf8_sv(raw_utf8 ? raw_utf8 : "");
+
+    const auto& br = self.owner->text_input_bridge();
+    if (br.active() && br.replace_and_mark_text_in_range) {
+        std::optional<prismaui::TextRange> rep{};
+        if (replacementRange.location != NSNotFound && br.text_for_range && br.text_byte_length) {
+            const std::string full = br.text_for_range({0, br.text_byte_length()}, nullptr);
+            const size_t b0 = prismaui::utf16_to_utf8_offset(full, replacementRange.location);
+            const size_t b1 = prismaui::utf16_to_utf8_offset(full, replacementRange.location + replacementRange.length);
+            rep = prismaui::TextRange{b0, b1};
+        }
+        std::optional<prismaui::TextRange> sub_sel{};
+        if (selectedRange.location != NSNotFound) {
+            const size_t sb0 = prismaui::utf16_to_utf8_offset(utf8_sv, selectedRange.location);
+            const size_t sb1 = prismaui::utf16_to_utf8_offset(utf8_sv, selectedRange.location + selectedRange.length);
+            sub_sel = prismaui::TextRange{sb0, sb1};
+        }
+        br.replace_and_mark_text_in_range(rep, utf8_sv, sub_sel);
+        return;
+    }
+
+    self.fallbackMarkedText = plain;
+    prismaui::ImeCompositionEvent ev{};
+    ev.preedit_text.assign(utf8_sv);
+    if (selectedRange.location != NSNotFound) {
+        ev.selection_start = prismaui::utf16_to_utf8_offset(utf8_sv, selectedRange.location);
+        ev.selection_end = prismaui::utf16_to_utf8_offset(utf8_sv, selectedRange.location + selectedRange.length);
+    }
+    self.owner->dispatch_ime_composition(ev);
+}
+
+- (void)unmarkText {
+    if (!self.owner) return;
+    const auto& br = self.owner->text_input_bridge();
+    if (br.active() && br.unmark_text) {
+        br.unmark_text();
+        return;
+    }
+    if (self.fallbackMarkedText != nil) {
+        self.fallbackMarkedText = nil;
+        prismaui::ImeCompositionEvent ev{};
+        self.owner->dispatch_ime_composition(ev);
+    }
+}
+
+- (NSArray<NSAttributedStringKey>*)validAttributesForMarkedText {
+    return @[];
+}
+
+- (NSAttributedString*)attributedSubstringForProposedRange:(NSRange)range actualRange:(NSRangePointer)actualRange {
+    if (!self.owner || range.location == NSNotFound) return nil;
+    const auto& br = self.owner->text_input_bridge();
+    if (!br.active() || !br.text_for_range || !br.text_byte_length) return nil;
+
+    const std::string full = br.text_for_range({0, br.text_byte_length()}, nullptr);
+    const size_t b0 = prismaui::utf16_to_utf8_offset(full, range.location);
+    const size_t b1 = prismaui::utf16_to_utf8_offset(full, range.location + range.length);
+    prismaui::TextRange adjusted{};
+    const std::string slice = br.text_for_range({b0, b1}, &adjusted);
+    if (actualRange) {
+        const size_t a0 = prismaui::utf8_to_utf16_offset(full, adjusted.min());
+        const size_t a1 = prismaui::utf8_to_utf16_offset(full, adjusted.max());
+        *actualRange = NSMakeRange(static_cast<NSUInteger>(a0),
+                                   static_cast<NSUInteger>(a1 >= a0 ? (a1 - a0) : 0));
+    }
+    NSString* ns = [NSString stringWithUTF8String:slice.c_str()];
+    return ns ? [[NSAttributedString alloc] initWithString:ns] : nil;
+}
+
+- (void)insertText:(id)string replacementRange:(NSRange)replacementRange {
+    if (!self.owner) return;
+    NSString* plain = [string isKindOfClass:[NSAttributedString class]]
+                          ? [(NSAttributedString*)string string]
+                          : ([string isKindOfClass:[NSString class]] ? (NSString*)string : @"");
+    const char* raw_utf8 = plain ? [plain UTF8String] : "";
+    const std::string_view utf8_sv(raw_utf8 ? raw_utf8 : "");
+
+    const auto& br = self.owner->text_input_bridge();
+    if (br.active() && br.replace_text_in_range) {
+        std::optional<prismaui::TextRange> rep{};
+        if (replacementRange.location != NSNotFound && br.text_for_range && br.text_byte_length) {
+            const std::string full = br.text_for_range({0, br.text_byte_length()}, nullptr);
+            const size_t b0 = prismaui::utf16_to_utf8_offset(full, replacementRange.location);
+            const size_t b1 = prismaui::utf16_to_utf8_offset(full, replacementRange.location + replacementRange.length);
+            rep = prismaui::TextRange{b0, b1};
+        }
+        br.replace_text_in_range(rep, utf8_sv);
+        return;
+    }
+
+    if (self.fallbackMarkedText != nil && self.fallbackMarkedText.length > 0) {
+        self.fallbackMarkedText = nil;
+        prismaui::ImeCompositionEvent ev{};
+        ev.committed_text.assign(utf8_sv);
+        ev.committed = true;
+        self.owner->dispatch_ime_composition(ev);
+        if (ev.handled) return;
+    }
+    self.owner->dispatch_text_utf8(utf8_sv);
+}
+
+- (NSUInteger)characterIndexForPoint:(NSPoint)point {
+    if (!self.owner || !self.window) return NSNotFound;
+    const auto& br = self.owner->text_input_bridge();
+    if (!br.active() || !br.character_index_for_point || !br.text_for_range || !br.text_byte_length) {
+        return NSNotFound;
+    }
+    NSRect screen_r = NSMakeRect(point.x, point.y, 0.0, 0.0);
+    NSRect win_r = [self.window convertRectFromScreen:screen_r];
+    NSPoint local_pt = [self convertPoint:win_r.origin fromView:nil];
+    auto byte_idx = br.character_index_for_point({static_cast<float>(local_pt.x), static_cast<float>(local_pt.y)});
+    if (!byte_idx.has_value()) return NSNotFound;
+    const std::string full = br.text_for_range({0, br.text_byte_length()}, nullptr);
+    return static_cast<NSUInteger>(prismaui::utf8_to_utf16_offset(full, *byte_idx));
+}
+
+- (NSRect)firstRectForCharacterRange:(NSRange)range actualRange:(NSRangePointer)actualRange {
+    if (!self.owner || !self.window) return NSZeroRect;
+    prismaui::Rect dip_r = self.owner->text_input_rect();
+    const auto& br = self.owner->text_input_bridge();
+    if (br.active() && br.bounds_for_range && br.text_for_range && br.text_byte_length &&
+        range.location != NSNotFound) {
+        const std::string full = br.text_for_range({0, br.text_byte_length()}, nullptr);
+        const size_t b0 = prismaui::utf16_to_utf8_offset(full, range.location);
+        const size_t b1 = prismaui::utf16_to_utf8_offset(full, range.location + range.length);
+        if (actualRange) {
+            const size_t a0 = prismaui::utf8_to_utf16_offset(full, b0);
+            const size_t a1 = prismaui::utf8_to_utf16_offset(full, b1);
+            *actualRange = NSMakeRange(static_cast<NSUInteger>(a0),
+                                       static_cast<NSUInteger>(a1 >= a0 ? (a1 - a0) : 0));
+        }
+        if (auto resolved = br.bounds_for_range({b0, b1})) {
+            dip_r = *resolved;
+        }
+    } else if (actualRange) {
+        *actualRange = range;
+    }
+    NSRect view_rect = NSMakeRect(dip_r.x, dip_r.y, std::max(1.0f, dip_r.w), std::max(1.0f, dip_r.h));
+    NSRect win_rect = [self convertRect:view_rect toView:nil];
+    return [self.window convertRectToScreen:win_rect];
+}
+
+- (void)doCommandBySelector:(SEL)selector {
+    (void)selector;
 }
 
 - (void)keyUp:(NSEvent*)ev {
@@ -971,25 +1170,50 @@ void CocoaWindow::dispatch_pointer(PointerEvent& ev) {
     if (cbs_.on_pointer) cbs_.on_pointer(ev);
 }
 
-void CocoaWindow::dispatch_key(uint32_t key_code, bool pressed, Modifiers mods, std::string_view text) {
+bool CocoaWindow::dispatch_key_only(uint32_t key_code, bool pressed, Modifiers mods) {
     if (key_code != 0 && cbs_.on_key) {
         KeyEvent ev{key_code, pressed, mods, false};
         cbs_.on_key(ev);
+        return ev.handled;
     }
-    if (pressed && !mods.ctrl && !mods.alt && !mods.super && !text.empty() && cbs_.on_text_input) {
-        const auto* b = reinterpret_cast<const uint8_t*>(text.data());
-        uint32_t cp = b[0];
-        if ((cp & 0xE0u) == 0xC0u && text.size() >= 2 && (b[1] & 0xC0u) == 0x80u) {
-            cp = ((b[0] & 0x1Fu) << 6) | (b[1] & 0x3Fu);
-        } else if ((cp & 0xF0u) == 0xE0u && text.size() >= 3 && (b[1] & 0xC0u) == 0x80u && (b[2] & 0xC0u) == 0x80u) {
-            cp = ((b[0] & 0x0Fu) << 12) | ((b[1] & 0x3Fu) << 6) | (b[2] & 0x3Fu);
-        } else if ((cp & 0xF8u) == 0xF0u && text.size() >= 4 && (b[1] & 0xC0u) == 0x80u && (b[2] & 0xC0u) == 0x80u && (b[3] & 0xC0u) == 0x80u) {
-            cp = ((b[0] & 0x07u) << 18) | ((b[1] & 0x3Fu) << 12) | ((b[2] & 0x3Fu) << 6) | (b[3] & 0x3Fu);
+    return false;
+}
+
+void CocoaWindow::dispatch_text_utf8(std::string_view text) {
+    if (!cbs_.on_text_input || text.empty()) return;
+    size_t i = 0;
+    const auto* b = reinterpret_cast<const uint8_t*>(text.data());
+    while (i < text.size()) {
+        uint32_t cp = b[i];
+        size_t step = 1;
+        if ((cp & 0xE0u) == 0xC0u && i + 1 < text.size() && (b[i + 1] & 0xC0u) == 0x80u) {
+            cp = ((b[i] & 0x1Fu) << 6) | (b[i + 1] & 0x3Fu);
+            step = 2;
+        } else if ((cp & 0xF0u) == 0xE0u && i + 2 < text.size() && (b[i + 1] & 0xC0u) == 0x80u && (b[i + 2] & 0xC0u) == 0x80u) {
+            cp = ((b[i] & 0x0Fu) << 12) | ((b[i + 1] & 0x3Fu) << 6) | (b[i + 2] & 0x3Fu);
+            step = 3;
+        } else if ((cp & 0xF8u) == 0xF0u && i + 3 < text.size() && (b[i + 1] & 0xC0u) == 0x80u && (b[i + 2] & 0xC0u) == 0x80u && (b[i + 3] & 0xC0u) == 0x80u) {
+            cp = ((b[i] & 0x07u) << 18) | ((b[i + 1] & 0x3Fu) << 12) | ((b[i + 2] & 0x3Fu) << 6) | (b[i + 3] & 0x3Fu);
+            step = 4;
         }
+        i += step;
         if (cp >= 0x20u && cp != 0x7Fu) {
             TextInputEvent tev{cp, false};
             cbs_.on_text_input(tev);
         }
+    }
+}
+
+void CocoaWindow::dispatch_ime_composition(ImeCompositionEvent& ev) {
+    if (cbs_.on_ime_composition) {
+        cbs_.on_ime_composition(ev);
+    }
+}
+
+void CocoaWindow::dispatch_key(uint32_t key_code, bool pressed, Modifiers mods, std::string_view text) {
+    const bool consumed = dispatch_key_only(key_code, pressed, mods);
+    if (!consumed && pressed && !mods.ctrl && !mods.alt && !mods.super && !text.empty()) {
+        dispatch_text_utf8(text);
     }
 }
 

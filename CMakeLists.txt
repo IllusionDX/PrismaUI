@@ -11,6 +11,7 @@ option(PRISMAUI_ENABLE_THORVG "Fetch and statically link ThorVG v1.1.4 via CPM.c
 add_library(prismaui STATIC
     src/input/actions.cpp
     src/input/dnd.cpp
+    src/input/text_input.cpp
     src/layout/flexbox.cpp
     src/gfx/msdf_atlas.cpp
     src/gfx/path.cpp
@@ -21,6 +22,7 @@ add_library(prismaui STATIC
     src/ui/div.cpp
     src/ui/canvas.cpp
     src/ui/retained_view.cpp
+    src/ui/styled_text.cpp
     src/ui/text.cpp
     src/ui/app.cpp
 )

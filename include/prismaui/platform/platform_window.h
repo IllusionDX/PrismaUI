@@ -9,6 +9,7 @@
 #include <vector>
 #include "prismaui/core/types.h"
 #include "prismaui/input/events.h"
+#include "prismaui/input/text_input.h"
 
 namespace prismaui {
 
@@ -110,6 +111,25 @@ struct MenuSpec {
     std::vector<MenuItemSpec> items;
 };
 
+// Platform-side bridge connecting OS text services (macOS `NSTextInputClient`, Win32 IMM32/TSF,
+// Linux XIM/Wayland) to the active focused `TextInputHandler` without coupling platform code to `Window`.
+struct PlatformTextInputBridge {
+    std::function<bool()> has_active_handler;
+    std::function<bool()> accepts_text_input;
+    std::function<size_t()> text_byte_length;
+    std::function<std::string(TextRange, TextRange*)> text_for_range;
+    std::function<std::optional<TextSelection>(bool)> selected_text_range;
+    std::function<void(TextSelection)> set_selected_text_range;
+    std::function<std::optional<TextRange>()> marked_text_range;
+    std::function<void(std::optional<TextRange>, std::string_view)> replace_text_in_range;
+    std::function<void(std::optional<TextRange>, std::string_view, std::optional<TextRange>)> replace_and_mark_text_in_range;
+    std::function<void()> unmark_text;
+    std::function<std::optional<Rect>(TextRange)> bounds_for_range;
+    std::function<std::optional<size_t>(Vec2)> character_index_for_point;
+
+    bool active() const { return has_active_handler && has_active_handler(); }
+};
+
 struct PlatformWindowCallbacks {
     std::function<void(int phys_w, int phys_h, float dpi_scale)> on_resize;
     std::function<void()> on_paint;
@@ -127,6 +147,7 @@ struct PlatformWindowCallbacks {
     std::function<bool()> on_close_requested; // Return false to veto OS window close (e.g. unsaved prompt)
     std::function<void()> on_wake;
     std::function<void()> on_close;
+    PlatformTextInputBridge text_input;
 };
 
 // Cross-platform window and OS integration interface (Win32, Cocoa, Wayland/X11, WebAssembly).
