@@ -93,7 +93,7 @@ public:
         Vec2 last_mouse_local{-1e9f, -1e9f};
         uint64_t last_focused_id = 0;
         uint64_t last_parent_hitbox_id = 0;
-        std::vector<std::string> last_context_stack;
+        std::vector<KeyContext> last_context_stack;
         std::vector<Hitbox> cached_local_hitboxes;
 
         bool scene_valid = false;

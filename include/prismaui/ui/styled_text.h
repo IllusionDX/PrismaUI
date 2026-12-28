@@ -183,11 +183,26 @@ public:
 
     PUI_ITEXT_METHOD(id, (uint64_t stable_id), { id_ = stable_id; })
     PUI_ITEXT_METHOD(id, (std::string_view stable_name), { id_ = element_id(stable_name); })
-    PUI_ITEXT_METHOD(track_focus, (FocusHandle handle, bool tab_stop = true), {
+    PUI_ITEXT_METHOD(track_focus, (FocusHandle handle), {
         if (handle.valid()) {
             id_ = handle.id;
-            tab_stop_ = tab_stop;
+            focusable_ = true;
+            tab_index_ = handle.index;
+            tab_stop_ = handle.stop && (handle.index >= 0);
         }
+    })
+    PUI_ITEXT_METHOD(track_focus, (FocusHandle handle, bool explicit_tab_stop), {
+        if (handle.valid()) {
+            id_ = handle.id;
+            focusable_ = true;
+            tab_index_ = handle.index;
+            tab_stop_ = explicit_tab_stop && (handle.index >= 0);
+        }
+    })
+    PUI_ITEXT_METHOD(tab_index, (int32_t idx), {
+        tab_index_ = idx;
+        focusable_ = true;
+        tab_stop_ = (idx >= 0);
     })
     PUI_ITEXT_METHOD(cursor, (CursorKind c), { base_cursor_ = c; })
     PUI_ITEXT_METHOD(text_input_handler, (TextInputHandler* handler), { input_handler_ = handler; })
@@ -271,7 +286,9 @@ public:
                                           bool enable_pointer_and_keys = true), {
         if (handle.valid()) {
             id_ = handle.id;
-            tab_stop_ = true;
+            focusable_ = true;
+            tab_index_ = handle.index;
+            tab_stop_ = handle.stop && (handle.index >= 0);
         }
         input_handler_ = handler;
         editor_buffer_ = handler;
@@ -306,7 +323,9 @@ private:
     };
 
     uint64_t id_ = 0;
+    int32_t tab_index_ = 0;
     bool tab_stop_ = false;
+    bool focusable_ = false;
     CursorKind base_cursor_ = CursorKind::Default;
     StyledText styled_{};
 

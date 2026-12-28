@@ -39,7 +39,7 @@ std::vector<AccessibilityNode> build_accessibility_tree(const HitboxRegistry& hi
     std::vector<AccessibilityNode> flat;
     flat.reserve(all.size());
     for (const auto& hb : all) {
-        if (hb.role == Role::None && hb.aria_label.empty() && !hb.tab_stop) continue;
+        if (hb.role == Role::None && hb.aria_label.empty() && !hb.is_click_focusable()) continue;
         AccessibilityNode node{};
         node.id = hb.id;
         node.parent_id = hb.parent_id;
@@ -47,7 +47,9 @@ std::vector<AccessibilityNode> build_accessibility_tree(const HitboxRegistry& hi
         node.label = hb.aria_label;
         node.bounds = hb.bounds;
         node.focused = (hb.id != 0 && hb.id == focused_id);
-        node.tab_stop = hb.tab_stop;
+        node.tab_stop = hb.is_sequential_tab_stop();
+        node.focusable = hb.is_click_focusable();
+        node.tab_index = hb.tab_index;
         flat.push_back(std::move(node));
     }
 
@@ -444,6 +446,9 @@ struct UiSurface::Impl final : public Window {
     }
 
     void bind_key(KeyBinding binding) override { actions.bind_key(std::move(binding)); }
+    void unbind_key(std::string_view keystrokes, std::string_view context_expr) override {
+        actions.unbind_key(keystrokes, context_expr);
+    }
     void on_action(std::string action_name, ActionHandler handler) override {
         actions.on_action(std::move(action_name), std::move(handler));
     }
@@ -451,6 +456,17 @@ struct UiSurface::Impl final : public Window {
         bool ok = actions.dispatch_action(action_name, *this);
         if (ok) needs_redraw = true;
         return ok;
+    }
+    bool has_pending_key_chords() const override { return actions.has_pending_chords(); }
+    std::string format_pending_key_chords() const override { return actions.format_pending_chords(); }
+    void reset_pending_key_chords() override { actions.reset_pending_chords(); }
+    ExternalDragResult start_external_file_drag(const FileDragOptions& drag) override {
+        if (!plat || !drag.valid()) return ExternalDragResult::Unsupported;
+        if (captured_id != 0) release_mouse();
+        pressed_id = 0;
+        ExternalDragResult res = plat->start_external_file_drag(drag);
+        needs_redraw = true;
+        return res;
     }
     void set_menus(std::vector<MenuSpec> menus) override {
         if (!plat) return;
@@ -533,7 +549,7 @@ struct UiSurface::Impl final : public Window {
         log(LogLevel::Info, std::string("Recovered with backend: ") + renderer->gpu().backend_name());
     }
 
-    std::vector<std::string> resolve_active_key_context_chain() const {
+    std::vector<KeyContext> resolve_active_key_context_chain() const {
         if (focused_id_val != 0) {
             if (const Hitbox* fhb = hitboxes.find_by_id(focused_id_val)) {
                 if (!fhb->key_context_chain.empty()) return fhb->key_context_chain;
@@ -633,10 +649,10 @@ struct UiSurface::Impl final : public Window {
                 uint64_t next_focus = 0;
                 for (const Hitbox* hb : stack) {
                     if (ev.button == MouseButton::Left && pressed_id == 0 &&
-                        (hb->on_click || hb->on_mouse_down || hb->on_pointer || hb->tab_stop)) {
+                        (hb->on_click || hb->on_mouse_down || hb->on_pointer || hb->is_click_focusable())) {
                         pressed_id = hb->id;
                     }
-                    if (ev.button == MouseButton::Left && next_focus == 0 && hb->tab_stop && hb->id != 0) {
+                    if (ev.button == MouseButton::Left && next_focus == 0 && hb->is_click_focusable() && hb->id != 0) {
                         next_focus = hb->id;
                     }
                 }
@@ -841,7 +857,7 @@ struct UiSurface::Impl final : public Window {
                 if (ev.action == PointerAction::Down) {
                     uint32_t streak = update_click_streak(ev.sample.position, ev.button);
                     pressed_id = target ? target->id : 0;
-                    apply_focus_change((target && target->tab_stop && target->id != 0) ? target->id : 0, false);
+                    apply_focus_change((target && target->is_click_focusable() && target->id != 0) ? target->id : 0, false);
                     if (target && target->on_mouse_down) {
                         MouseDownEvent me{ev.sample.position, ev.button, ev.mods, streak, false, EventPhase::Bubble};
                         target->on_mouse_down(me);
@@ -921,11 +937,13 @@ struct UiSurface::Impl final : public Window {
                     if (plat->is_embedded()) plat->invalidate();
                     return;
                 }
-                if (const Hitbox* dh = hitboxes.top_dismiss_hit()) {
-                    dh->on_dismiss();
-                    needs_redraw = true;
-                    if (plat->is_embedded()) plat->invalidate();
-                    return;
+                if (!actions.has_pending_chords()) {
+                    if (const Hitbox* dh = hitboxes.top_dismiss_hit()) {
+                        dh->on_dismiss();
+                        needs_redraw = true;
+                        if (plat->is_embedded()) plat->invalidate();
+                        return;
+                    }
                 }
             }
             if (focused_id_val != 0) {
