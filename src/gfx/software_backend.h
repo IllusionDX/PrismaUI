@@ -7,7 +7,7 @@
 #include <vector>
 #include "renderer.h"
 
-namespace pui {
+namespace prismaui {
 
 class SoftwareBackend final : public Renderer, public GpuContext {
 public:
@@ -136,4 +136,4 @@ private:
     Rect last_dirty_px_{};
 };
 
-} // namespace pui
+} // namespace prismaui

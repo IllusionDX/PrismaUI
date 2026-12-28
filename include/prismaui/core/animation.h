@@ -5,7 +5,7 @@
 #include <unordered_map>
 #include "prismaui/core/types.h"
 
-namespace pui {
+namespace prismaui {
 
 /// Framerate-independent exponential damping: converges smoothly at 60Hz, 144Hz, or 240Hz.
 /// Sets `still_active = true` while not yet settled within `epsilon`.
@@ -94,4 +94,4 @@ private:
     bool active_this_frame_ = false;
 };
 
-} // namespace pui
+} // namespace prismaui

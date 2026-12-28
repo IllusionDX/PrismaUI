@@ -3,7 +3,7 @@
 #include <cmath>
 #include "prismaui/ui/app.h"
 
-namespace pui {
+namespace prismaui {
 
 void RetainedView::invalidate_paint() {
     if (registry_ && view_id_ != 0) {
@@ -279,4 +279,4 @@ void RetainedViewElement::paint(Rect bounds, Scene& scene, PaintContext& cx) {
     if (clip_) scene.pop_clip();
 }
 
-} // namespace pui
+} // namespace prismaui

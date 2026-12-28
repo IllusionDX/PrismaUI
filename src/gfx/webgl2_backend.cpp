@@ -8,7 +8,7 @@
 #include <cstdio>
 #include <cstring>
 
-namespace pui {
+namespace prismaui {
 
 namespace {
 
@@ -871,6 +871,6 @@ void WebGL2Backend::destroy_texture(TextureHandle& tex) {
     tex = {};
 }
 
-} // namespace pui
+} // namespace prismaui
 
 #endif // __EMSCRIPTEN__

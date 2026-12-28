@@ -13,7 +13,7 @@
 #define PUI_VKAPI_PTR
 #endif
 
-namespace pui::vk {
+namespace prismaui::vk {
 
 using VkFlags = uint32_t;
 using VkBool32 = uint32_t;
@@ -1153,4 +1153,4 @@ using PFN_vkCmdPipelineBarrier = void(PUI_VKAPI_PTR*)(VkCommandBuffer, VkFlags, 
 using PFN_vkCmdCopyBufferToImage = void(PUI_VKAPI_PTR*)(VkCommandBuffer, VkBuffer, VkImage, VkImageLayout, uint32_t, const VkBufferImageCopy*);
 using PFN_vkCmdCopyImageToBuffer = void(PUI_VKAPI_PTR*)(VkCommandBuffer, VkImage, VkImageLayout, VkBuffer, uint32_t, const VkBufferImageCopy*);
 
-} // namespace pui::vk
+} // namespace prismaui::vk

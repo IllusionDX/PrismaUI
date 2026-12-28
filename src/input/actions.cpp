@@ -3,7 +3,7 @@
 #include <cctype>
 #include <cstdlib>
 
-namespace pui {
+namespace prismaui {
 
 namespace {
 
@@ -128,4 +128,4 @@ bool ActionRegistry::handle_key(const KeyEvent& ev, Window& window, std::string_
     return handle_key_chain(ev, window, {std::string(active_context)});
 }
 
-} // namespace pui
+} // namespace prismaui

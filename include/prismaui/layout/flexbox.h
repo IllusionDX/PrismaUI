@@ -6,7 +6,7 @@
 #include <vector>
 #include "prismaui/core/types.h"
 
-namespace pui {
+namespace prismaui {
 
 enum class FlexDirection : uint8_t { Row, Column };
 enum class FlexWrap : uint8_t { NoWrap = 0, Wrap = 1 };
@@ -120,4 +120,4 @@ private:
     std::vector<Node> nodes_;
 };
 
-} // namespace pui
+} // namespace prismaui

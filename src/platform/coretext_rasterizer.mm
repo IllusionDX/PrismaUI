@@ -7,7 +7,7 @@
 #include <cmath>
 #include <cstring>
 
-namespace pui {
+namespace prismaui {
 
 CoreTextFontRasterizer::~CoreTextFontRasterizer() {
     for (auto& kv : font_cache_) {
@@ -308,6 +308,6 @@ bool CoreTextFontRasterizer::shape_text_run(std::string_view utf8, const FontKey
     return true;
 }
 
-} // namespace pui
+} // namespace prismaui
 
 #endif // __APPLE__

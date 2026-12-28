@@ -8,7 +8,7 @@
 #include <utility>
 #include <vector>
 
-namespace pui {
+namespace prismaui {
 
 /// Fast per-frame bump allocator so layout nodes, element trees, and transient UI data
 /// incur zero heap allocations during steady-state frames.
@@ -160,4 +160,4 @@ private:
     FrameArena* arena_;
 };
 
-} // namespace pui
+} // namespace prismaui

@@ -4,7 +4,7 @@
 
 #include "prismaui/text/font_rasterizer.h"
 
-namespace pui {
+namespace prismaui {
 
 /// WebAssembly `FontRasterizer` backed by an offscreen HTML5 2D Canvas.
 /// Rasterizes Unicode glyphs at exact physical DPI size using the browser's native font stack
@@ -18,6 +18,6 @@ public:
     RasterizedGlyph rasterize_glyph(const FontKey& font, uint32_t codepoint, float dpi_scale) override;
 };
 
-} // namespace pui
+} // namespace prismaui
 
 #endif // __EMSCRIPTEN__

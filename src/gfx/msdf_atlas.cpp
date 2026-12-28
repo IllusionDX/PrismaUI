@@ -2,7 +2,7 @@
 
 #include <algorithm>
 
-namespace pui {
+namespace prismaui {
 
 MsdfAtlas::~MsdfAtlas() {
     destroy();
@@ -53,4 +53,4 @@ MsdfIconRef MsdfAtlas::icon(std::string_view name) const {
     return icon(it->second);
 }
 
-} // namespace pui
+} // namespace prismaui

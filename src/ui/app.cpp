@@ -22,7 +22,7 @@
 #include "../gfx/renderer.h"
 #include "../platform/platform_factory.h"
 
-namespace pui {
+namespace prismaui {
 
 void NativeViewportElement::prepaint(Rect bounds, Window& window, PrepaintContext& cx) {
     const Rect clipped = bounds.intersect(cx.clip_rect);
@@ -1156,4 +1156,4 @@ int run_app(const WindowOptions& options, RenderRootFn render_root) {
     return app.run();
 }
 
-} // namespace pui
+} // namespace prismaui

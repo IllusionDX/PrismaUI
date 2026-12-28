@@ -7,7 +7,7 @@
 #include "prismaui/text/glyph_cache.h"
 #include "prismaui/ui/element.h"
 
-namespace pui {
+namespace prismaui {
 
 /// First-class DPI-exact shaped UI text element:
 ///   text("Master -3.2 dB").size(13).weight(600).tabular_nums().color(theme.text)
@@ -65,4 +65,4 @@ inline TextElement text(std::string content) {
     return TextElement(std::move(content));
 }
 
-} // namespace pui
+} // namespace prismaui

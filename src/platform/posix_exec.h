@@ -14,7 +14,7 @@
 #include <vector>
 #include "prismaui/platform/platform_window.h"
 
-namespace pui::posix_detail {
+namespace prismaui::posix_detail {
 
 /// Executes an external helper binary directly via `fork()` + `execvp()` without invoking `/bin/sh`.
 /// Redirects stderr to `/dev/null`, optionally feeds `stdin_data`, and captures `stdout` when `out_stdout != nullptr`.
@@ -153,6 +153,6 @@ inline std::optional<std::string> run_file_dialog_safe(bool save, const FileDial
     return out.empty() ? std::nullopt : std::optional<std::string>(std::move(out));
 }
 
-} // namespace pui::posix_detail
+} // namespace prismaui::posix_detail
 
 #endif

@@ -3,7 +3,7 @@
 #include <algorithm>
 #include <cmath>
 
-namespace pui {
+namespace prismaui {
 
 namespace {
 
@@ -576,4 +576,4 @@ void LayoutTree::arrange_pass(LayoutNodeId id, Rect rect) {
     }
 }
 
-} // namespace pui
+} // namespace prismaui

@@ -7,7 +7,7 @@
 #include "prismaui/ui/app.h"
 #include "../gfx/renderer.h"
 
-namespace pui {
+namespace prismaui {
 
 // Internal cross-platform factory hooks implemented per OS in `src/platform/*_platform.cpp`.
 // Keeps `src/ui/app.cpp` free of OS-specific headers and preprocessor conditionals.
@@ -17,4 +17,4 @@ std::unique_ptr<Renderer> create_platform_renderer(PlatformWindow& window,
                                                    std::shared_ptr<SharedGpuDevice> shared_device = nullptr);
 std::unique_ptr<FontRasterizer> create_platform_font_rasterizer();
 
-} // namespace pui
+} // namespace prismaui

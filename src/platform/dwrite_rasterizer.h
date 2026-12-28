@@ -13,7 +13,7 @@
 #include <vector>
 #include "prismaui/text/font_rasterizer.h"
 
-namespace pui {
+namespace prismaui {
 
 /// Windows DirectWrite implementation of `FontRasterizer` (with `IDWriteTextAnalyzer` shaping
 /// and custom per-instance `IDWriteFontFileLoader` in-memory `.ttf`/`.otf` loading).
@@ -66,6 +66,6 @@ private:
     std::unordered_map<FaceKey, Microsoft::WRL::ComPtr<IDWriteFontFace>, FaceKeyHash> face_cache_;
 };
 
-} // namespace pui
+} // namespace prismaui
 
 #endif // _WIN32

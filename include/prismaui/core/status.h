@@ -5,7 +5,7 @@
 #include <string>
 #include <string_view>
 
-namespace pui {
+namespace prismaui {
 
 /// Recoverable error codes returned by fallible engine/platform operations.
 /// PrismaUI never throws C++ exceptions and never installs global crash handlers (VST3-safe).
@@ -42,4 +42,4 @@ enum class LogLevel : uint8_t {
 /// Per-instance logging callback (zero global state / safe across multiple VST3 instances).
 using LogCallback = std::function<void(LogLevel level, std::string_view message)>;
 
-} // namespace pui
+} // namespace prismaui

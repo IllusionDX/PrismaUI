@@ -5,7 +5,7 @@
 #include "prismaui/gfx/gpu_context.h"
 #include "prismaui/gfx/scene.h"
 
-namespace pui {
+namespace prismaui {
 
 class Renderer {
 public:
@@ -17,4 +17,4 @@ public:
     virtual Status present(bool vsync) = 0;
 };
 
-} // namespace pui
+} // namespace prismaui

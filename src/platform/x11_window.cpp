@@ -31,7 +31,7 @@
 constexpr unsigned long kX11None = 0L;
 #include "prismaui/input/actions.h"
 
-namespace pui {
+namespace prismaui {
 
 namespace {
 
@@ -1194,6 +1194,6 @@ void X11Window::handle_event(XEvent& ev) {
     }
 }
 
-} // namespace pui
+} // namespace prismaui
 
 #endif // __linux__ && PRISMAUI_HAS_X11

@@ -8,7 +8,7 @@
 #include "prismaui/core/types.h"
 #include "prismaui/gfx/gpu_context.h"
 
-namespace pui {
+namespace prismaui {
 
 /// UV entry for one icon inside a pre-baked MSDF atlas (generated offline by msdfgen / msdf-atlas-gen).
 struct MsdfIconEntry {
@@ -60,4 +60,4 @@ private:
     std::unordered_map<std::string, uint32_t> by_name_;
 };
 
-} // namespace pui
+} // namespace prismaui

@@ -18,7 +18,7 @@
 #include "../src/platform/dwrite_rasterizer.h"
 #endif
 
-using namespace pui;
+using namespace prismaui;
 
 namespace {
 

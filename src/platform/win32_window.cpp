@@ -13,7 +13,7 @@
 #include <cstring>
 #include <vector>
 
-namespace pui {
+namespace prismaui {
 
 namespace {
 
@@ -1221,6 +1221,6 @@ LRESULT Win32Window::handle_msg(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
-} // namespace pui
+} // namespace prismaui
 
 #endif // _WIN32

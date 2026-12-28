@@ -7,7 +7,7 @@
 #include "prismaui/input/events.h"
 #include "prismaui/text/glyph_cache.h"
 
-namespace pui {
+namespace prismaui {
 
 void DragController::reset() noexcept {
     pending_ = false;
@@ -170,4 +170,4 @@ void DragController::paint_ghost(Scene& scene, GlyphCache* glyphs, float dpi_sca
     }
 }
 
-} // namespace pui
+} // namespace prismaui

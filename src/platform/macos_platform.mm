@@ -7,7 +7,7 @@
 #include "cocoa_window.h"
 #include "coretext_rasterizer.h"
 
-namespace pui {
+namespace prismaui {
 
 std::unique_ptr<PlatformWindow> create_platform_window() {
     return std::make_unique<CocoaWindow>();
@@ -38,6 +38,6 @@ std::unique_ptr<FontRasterizer> create_platform_font_rasterizer() {
     return std::make_unique<CoreTextFontRasterizer>();
 }
 
-} // namespace pui
+} // namespace prismaui
 
 #endif // __APPLE__

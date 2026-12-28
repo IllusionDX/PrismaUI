@@ -4,7 +4,7 @@
 #include <cmath>
 #include <limits>
 
-namespace pui {
+namespace prismaui {
 
 namespace {
 
@@ -570,4 +570,4 @@ Size GlyphCache::measure_text(std::string_view utf8, const FontKey& font, float 
     return {shaped.width_dip, shaped.metrics.line_height};
 }
 
-} // namespace pui
+} // namespace prismaui

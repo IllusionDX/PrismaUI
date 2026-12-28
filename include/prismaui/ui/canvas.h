@@ -4,7 +4,7 @@
 #include <utility>
 #include "prismaui/ui/element.h"
 
-namespace pui {
+namespace prismaui {
 
 using CanvasPrepaintFn = std::function<void(Rect bounds, Window& window, PrepaintContext& cx)>;
 using CanvasPaintFn    = std::function<void(Rect bounds, Scene& scene, PaintContext& cx)>;
@@ -66,4 +66,4 @@ inline CanvasElement canvas(CanvasPrepaintFn prepaint_fn, CanvasPaintFn paint_fn
     return CanvasElement(std::move(prepaint_fn), std::move(paint_fn));
 }
 
-} // namespace pui
+} // namespace prismaui

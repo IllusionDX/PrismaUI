@@ -10,7 +10,7 @@
 #include <vector>
 #include "renderer.h"
 
-namespace pui {
+namespace prismaui {
 
 /// Linux OpenGL 3.0 / 3.1 (GLSL 130) atomic single-pass renderer supporting both:
 /// - GLX on X11 (`initialize_x11`)
@@ -174,6 +174,6 @@ private:
     TextureHandle cpu_upload_tex_{};
 };
 
-} // namespace pui
+} // namespace prismaui
 
 #endif // __linux__ && (PRISMAUI_HAS_GLX || PRISMAUI_HAS_EGL)

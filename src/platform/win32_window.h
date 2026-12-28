@@ -8,7 +8,7 @@
 #include <string_view>
 #include "prismaui/platform/platform_window.h"
 
-namespace pui {
+namespace prismaui {
 
 class Win32Window final : public PlatformWindow {
 public:
@@ -93,6 +93,6 @@ private:
     PlatformWindowCallbacks cbs_{};
 };
 
-} // namespace pui
+} // namespace prismaui
 
 #endif // _WIN32

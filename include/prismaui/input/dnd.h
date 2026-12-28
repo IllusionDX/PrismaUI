@@ -10,7 +10,7 @@
 #include <utility>
 #include "prismaui/core/types.h"
 
-namespace pui {
+namespace prismaui {
 
 class Window;
 class HitboxRegistry;
@@ -114,4 +114,4 @@ private:
     DragPayload payload_{};
 };
 
-} // namespace pui
+} // namespace prismaui

@@ -10,7 +10,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace pui {
+namespace prismaui {
 
 namespace {
 
@@ -753,6 +753,6 @@ void MetalBackend::destroy_texture(TextureHandle& tex) {
     tex = {};
 }
 
-} // namespace pui
+} // namespace prismaui
 
 #endif // __APPLE__

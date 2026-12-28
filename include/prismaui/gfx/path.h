@@ -4,7 +4,7 @@
 #include <vector>
 #include "prismaui/core/types.h"
 
-namespace pui {
+namespace prismaui {
 
 struct PathVertex {
     Vec2 pos{};
@@ -77,4 +77,4 @@ private:
     bool need_new_contour_ = true;
 };
 
-} // namespace pui
+} // namespace prismaui

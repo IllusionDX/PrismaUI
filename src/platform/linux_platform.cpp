@@ -20,7 +20,7 @@
 #include "freetype_rasterizer.h"
 #endif
 
-namespace pui {
+namespace prismaui {
 
 namespace {
 
@@ -140,6 +140,6 @@ std::unique_ptr<FontRasterizer> create_platform_font_rasterizer() {
 #endif
 }
 
-} // namespace pui
+} // namespace prismaui
 
 #endif // __linux__

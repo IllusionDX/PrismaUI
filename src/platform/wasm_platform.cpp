@@ -10,7 +10,7 @@
 #include "wasm_font_rasterizer.h"
 #include "wasm_window.h"
 
-namespace pui {
+namespace prismaui {
 
 std::unique_ptr<PlatformWindow> create_platform_window() {
     return std::make_unique<WasmWindow>();
@@ -53,6 +53,6 @@ std::unique_ptr<FontRasterizer> create_platform_font_rasterizer() {
     return std::make_unique<WasmFontRasterizer>();
 }
 
-} // namespace pui
+} // namespace prismaui
 
 #endif // __EMSCRIPTEN__

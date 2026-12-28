@@ -3,7 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace pui::vk_spv {
+namespace prismaui::vk_spv {
 
 inline constexpr uint32_t kVkQuadVS[] = {
     0x07230203u, 0x00010000u, 0x0008000bu, 0x0000004fu, 0x00000000u, 0x00020011u, 0x00000001u, 0x0006000bu,
@@ -1449,4 +1449,4 @@ inline constexpr uint32_t kVkMeshFS[] = {
 };
 inline constexpr size_t kVkMeshFSSizeBytes = sizeof(kVkMeshFS);
 
-} // namespace pui::vk_spv
+} // namespace prismaui::vk_spv

@@ -12,7 +12,7 @@
 #include "renderer.h"
 #include "vulkan_abi.h"
 
-namespace pui {
+namespace prismaui {
 
 // Native Khronos Vulkan 1.1 single-pass atomic renderer (`VkSwapchainKHR` and headless offscreen mode).
 // Dynamically loads `vulkan-1.dll` (Windows) or `libvulkan.so.1` (Linux) per device state with zero global singletons.
@@ -259,6 +259,6 @@ private:
     TextureHandle cpu_upload_tex_{};
 };
 
-} // namespace pui
+} // namespace prismaui
 
 #endif // _WIN32 || __linux__

@@ -8,7 +8,7 @@
 #include <vector>
 #include "renderer.h"
 
-namespace pui {
+namespace prismaui {
 
 /// Native macOS Metal atomic single-pass renderer.
 /// Full feature parity with D3D11/OpenGL3/WebGPU: 4-corner SDF quads, analytical shadows,
@@ -51,6 +51,6 @@ private:
     TextureHandle cpu_upload_tex_{};
 };
 
-} // namespace pui
+} // namespace prismaui
 
 #endif // __APPLE__

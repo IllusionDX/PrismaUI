@@ -18,7 +18,7 @@
 #include <vector>
 #include "prismaui/text/font_rasterizer.h"
 
-namespace pui {
+namespace prismaui {
 
 /// Linux FreeType2 + Fontconfig (+ HarfBuzz when available) implementation of `FontRasterizer`.
 /// Zero singletons / zero global state: owns its `FT_Library`, `FcConfig`, and in-memory font buffers per instance.
@@ -63,6 +63,6 @@ private:
     std::unordered_map<std::string, FaceSpec> resolved_cache_;
 };
 
-} // namespace pui
+} // namespace prismaui
 
 #endif // __linux__ && PRISMAUI_HAS_FREETYPE

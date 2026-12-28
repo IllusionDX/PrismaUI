@@ -17,7 +17,7 @@
 #include <cstring>
 #include "prismaui/input/actions.h"
 
-namespace pui {
+namespace prismaui {
 
 namespace {
 
@@ -862,6 +862,6 @@ void WaylandWindow::wait_events() {
     }
 }
 
-} // namespace pui
+} // namespace prismaui
 
 #endif // __linux__ && PRISMAUI_HAS_WAYLAND

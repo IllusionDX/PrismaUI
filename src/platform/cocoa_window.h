@@ -8,7 +8,7 @@
 #include <string_view>
 #include "prismaui/platform/platform_window.h"
 
-namespace pui {
+namespace prismaui {
 
 /// Native macOS Cocoa implementation of `PlatformWindow` (`NSWindow` + `NSView`).
 /// Supports both standalone desktop windows and embedded plugin views (`create_embedded`
@@ -83,6 +83,6 @@ private:
     PlatformWindowCallbacks cbs_{};
 };
 
-} // namespace pui
+} // namespace prismaui
 
 #endif // __APPLE__

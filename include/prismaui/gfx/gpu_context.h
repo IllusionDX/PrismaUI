@@ -6,7 +6,7 @@
 #include <vector>
 #include "prismaui/core/types.h"
 
-namespace pui {
+namespace prismaui {
 
 enum class GpuBackendKind : uint8_t {
     Software = 0,
@@ -186,4 +186,4 @@ private:
     uint32_t epoch_ = 1;
 };
 
-} // namespace pui
+} // namespace prismaui

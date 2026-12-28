@@ -10,7 +10,7 @@
 #include "prismaui/core/types.h"
 #include "prismaui/input/events.h"
 
-namespace pui {
+namespace prismaui {
 
 enum class WindowDecorations : uint8_t {
     ServerSide = 0, // Standard OS window frame and titlebar
@@ -154,4 +154,4 @@ protected:
     bool pointer_locked_ = false;
 };
 
-} // namespace pui
+} // namespace prismaui

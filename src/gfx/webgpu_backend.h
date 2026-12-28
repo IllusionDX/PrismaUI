@@ -9,7 +9,7 @@
 #include <vector>
 #include "renderer.h"
 
-namespace pui {
+namespace prismaui {
 
 /// WebAssembly WebGPU (WGSL) atomic single-pass renderer.
 /// Uses Emscripten's pre-initialized WebGPU device (`emscripten_webgpu_get_device()`),
@@ -124,6 +124,6 @@ private:
     TextureHandle cpu_upload_tex_{};
 };
 
-} // namespace pui
+} // namespace prismaui
 
 #endif // __EMSCRIPTEN__ && PRISMAUI_HAS_WEBGPU
