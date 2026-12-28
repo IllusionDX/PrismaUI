@@ -12,6 +12,7 @@
 #include "prismaui/gfx/scene.h"
 #include "prismaui/input/events.h"
 #include "prismaui/layout/flexbox.h"
+#include "prismaui/core/state.h"
 #include "prismaui/ui/element.h"
 
 namespace prismaui {
@@ -80,6 +81,7 @@ public:
         std::shared_ptr<RetainedView> instance;
         ElementPtr cached_root;
         std::vector<uint64_t> owned_state_ids;
+        SubscriptionGroup owned_subscriptions;
 
         LayoutTree local_layout;
         LayoutNodeId local_root_id = kInvalidLayoutNode;
@@ -153,6 +155,12 @@ public:
             return nullptr;
         }
         return static_cast<StoredV*>(it->second.instance.get());
+    }
+
+    void attach_subscription(uint64_t view_id, Subscription sub) {
+        if (auto* rec = find_record(view_id)) {
+            rec->owned_subscriptions.add(std::move(sub));
+        }
     }
 
     template <RetainedViewLike V>

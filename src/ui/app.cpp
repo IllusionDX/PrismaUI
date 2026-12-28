@@ -163,6 +163,7 @@ struct UiSurface::Impl final : public Window {
     std::unordered_map<uint64_t, ChildViewportSlot> child_viewports;
 
     ~Impl() override {
+        invalidate_async_context();
         if (plat) {
             for (auto& kv : child_viewports) {
                 if (kv.second.handle) {
@@ -1254,6 +1255,9 @@ UiSurface::~UiSurface() = default;
 
 bool UiSurface::create_standalone(const WindowOptions& options, RenderRootFn render_root) {
     impl_->opts = options;
+    if (options.background_executor) {
+        impl_->set_background_executor(options.background_executor);
+    }
     impl_->render_fn = std::move(render_root);
     impl_->plat = create_platform_window();
     if (impl_->plat) {
@@ -1283,6 +1287,9 @@ bool UiSurface::create_standalone(const WindowOptions& options, RenderRootFn ren
 
 bool UiSurface::attach_to_parent(void* native_parent, const WindowOptions& options, RenderRootFn render_root) {
     impl_->opts = options;
+    if (options.background_executor) {
+        impl_->set_background_executor(options.background_executor);
+    }
     impl_->render_fn = std::move(render_root);
     impl_->plat = create_platform_window();
     if (!impl_->plat || !impl_->plat->create_embedded(native_parent, options.width, options.height, impl_->make_callbacks())) {
@@ -1370,6 +1377,9 @@ UiSurface* App::open_window(const WindowOptions& options, RenderRootFn render_ro
     WindowOptions eff_opts = options;
     if (share_gpu_device_ && !eff_opts.shared_device && shared_device_) {
         eff_opts.shared_device = shared_device_;
+    }
+    if (!eff_opts.background_executor) {
+        eff_opts.background_executor = shared_background_executor();
     }
     auto surf = std::make_unique<UiSurface>();
     if (!surf->create_standalone(eff_opts, std::move(render_root))) {

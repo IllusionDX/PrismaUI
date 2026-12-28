@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <source_location>
 #include <span>
 #include <string_view>
@@ -16,6 +17,7 @@
 namespace prismaui {
 
 class Window;
+class EntityStore;
 
 // Computes a deterministic 64-bit FNV-1a identifier from a C++20 callsite and optional loop/key salt.
 constexpr uint64_t source_location_id(const std::source_location& loc, uint64_t salt = 0) noexcept {
@@ -201,13 +203,123 @@ struct Entity {
     constexpr bool operator!=(const Entity& o) const noexcept { return !(*this == o); }
 };
 
+// Non-owning generational weak handle to an `Entity<T>` safe to capture in async tasks and closures.
+// `expired()` is lock-free and safe to query from any thread; `upgrade()` resolves a live `Entity<T>`.
+template <typename T>
+class WeakEntity {
+public:
+    WeakEntity() = default;
+    WeakEntity(uint64_t id, uint32_t generation, std::weak_ptr<void> liveness) noexcept
+        : id_(id), generation_(generation), liveness_(std::move(liveness)) {}
+
+    uint64_t id() const noexcept { return id_; }
+    uint32_t generation() const noexcept { return generation_; }
+    bool valid() const noexcept { return id_ != 0; }
+    bool expired() const noexcept { return id_ == 0 || liveness_.expired(); }
+
+    std::optional<Entity<T>> upgrade() const noexcept {
+        if (expired()) return std::nullopt;
+        return Entity<T>{id_, generation_};
+    }
+
+    bool operator==(const WeakEntity& o) const noexcept {
+        return id_ == o.id_ && generation_ == o.generation_;
+    }
+    bool operator!=(const WeakEntity& o) const noexcept { return !(*this == o); }
+
+private:
+    uint64_t id_ = 0;
+    uint32_t generation_ = 0;
+    std::weak_ptr<void> liveness_{};
+};
+
 using SubscriptionId = uint64_t;
 
-// Per-surface reactive entity container supporting `create`, `read`, `update`, `notify`, and `observe`.
+// Move-only RAII subscription handle for entity observers and typed event listeners.
+// Automatically unregisters on destruction unless `detach()` is called; safe even if the owning
+// `EntityStore` or `Window` has already been destroyed.
+class Subscription {
+public:
+    Subscription() = default;
+    Subscription(SubscriptionId id, std::weak_ptr<void> store_guard, std::function<void()> cancel_fn)
+        : id_(id), store_guard_(std::move(store_guard)), cancel_fn_(std::move(cancel_fn)) {}
+
+    ~Subscription() {
+        cancel();
+    }
+
+    Subscription(const Subscription&) = delete;
+    Subscription& operator=(const Subscription&) = delete;
+
+    Subscription(Subscription&& other) noexcept
+        : id_(std::exchange(other.id_, 0))
+        , store_guard_(std::move(other.store_guard_))
+        , cancel_fn_(std::move(other.cancel_fn_)) {}
+
+    Subscription& operator=(Subscription&& other) noexcept {
+        if (this != &other) {
+            cancel();
+            id_ = std::exchange(other.id_, 0);
+            store_guard_ = std::move(other.store_guard_);
+            cancel_fn_ = std::move(other.cancel_fn_);
+        }
+        return *this;
+    }
+
+    bool valid() const noexcept { return id_ != 0 && static_cast<bool>(cancel_fn_) && !store_guard_.expired(); }
+    explicit operator bool() const noexcept { return valid(); }
+    SubscriptionId id() const noexcept { return id_; }
+
+    // Unregisters immediately if still active.
+    void cancel() {
+        auto fn = std::exchange(cancel_fn_, {});
+        id_ = 0;
+        if (fn && !store_guard_.expired()) {
+            fn();
+        }
+        store_guard_.reset();
+    }
+
+    // Releases RAII ownership so the subscription remains active until the entity or store is destroyed.
+    SubscriptionId detach() noexcept {
+        SubscriptionId out = id_;
+        id_ = 0;
+        cancel_fn_ = {};
+        store_guard_.reset();
+        return out;
+    }
+
+private:
+    SubscriptionId id_ = 0;
+    std::weak_ptr<void> store_guard_{};
+    std::function<void()> cancel_fn_{};
+};
+
+// Convenience RAII collection of `Subscription` handles (useful inside `RetainedView` subclasses).
+class SubscriptionGroup {
+public:
+    void add(Subscription sub) {
+        if (sub.valid()) {
+            subs_.push_back(std::move(sub));
+        }
+    }
+    void clear() { subs_.clear(); }
+    size_t size() const noexcept { return subs_.size(); }
+    bool empty() const noexcept { return subs_.empty(); }
+
+private:
+    std::vector<Subscription> subs_;
+};
+
+// Per-surface reactive entity container supporting `create`, `downgrade`, `read`, `update`, `notify`,
+// RAII `observe`, and strongly-typed `emit<T, E>` / `subscribe<T, E>` event dispatch.
 class EntityStore {
 public:
-    EntityStore() = default;
-    ~EntityStore() = default;
+    EntityStore() : lifetime_(std::make_shared<int>(0)) {}
+    ~EntityStore() {
+        clear();
+        lifetime_.reset();
+    }
 
     EntityStore(const EntityStore&) = delete;
     EntityStore& operator=(const EntityStore&) = delete;
@@ -221,10 +333,28 @@ public:
             std::type_index(typeid(StoredT)),
             gen,
             std::make_shared<StoredT>(std::forward<Args>(args)...),
+            {},
             {}
         };
         records_.emplace(id, std::move(rec));
         return Entity<T>{id, gen};
+    }
+
+    template <typename T>
+    WeakEntity<T> downgrade(Entity<T> handle) const {
+        using StoredT = std::decay_t<T>;
+        auto it = records_.find(handle.id);
+        if (it == records_.end() ||
+            it->second.generation != handle.generation ||
+            it->second.type != std::type_index(typeid(StoredT))) {
+            return {};
+        }
+        return WeakEntity<T>{handle.id, handle.generation, it->second.data};
+    }
+
+    template <typename T>
+    bool is_alive(Entity<T> handle) const {
+        return read(handle) != nullptr;
     }
 
     template <typename T>
@@ -277,14 +407,15 @@ public:
     }
 
     template <typename T>
-    SubscriptionId observe(Entity<T> handle, std::type_identity_t<std::function<void(const T&, Window&)>> callback) {
+    [[nodiscard]] Subscription observe(Entity<T> handle,
+                                       std::type_identity_t<std::function<void(const T&, Window&)>> callback) {
         using StoredT = std::decay_t<T>;
         auto it = records_.find(handle.id);
         if (it == records_.end() ||
             it->second.generation != handle.generation ||
             it->second.type != std::type_index(typeid(StoredT)) ||
             !callback) {
-            return 0;
+            return {};
         }
         const SubscriptionId sub_id = next_sub_id_++;
         ObserverEntry entry{};
@@ -293,22 +424,84 @@ public:
             cb(*static_cast<const StoredT*>(raw), win);
         };
         it->second.observers.push_back(std::move(entry));
-        sub_to_entity_[sub_id] = handle.id;
-        return sub_id;
+        sub_to_entity_[sub_id] = {handle.id, false};
+        return Subscription(sub_id, lifetime_, [this, sub_id]() { unobserve(sub_id); });
+    }
+
+    // Emits a strongly-typed event `E` from `handle` to all subscribers registered for `(handle, E)`.
+    template <typename T, typename E>
+    bool emit(Entity<T> handle, Window& window, const E& event) {
+        using StoredT = std::decay_t<T>;
+        using EventT = std::decay_t<E>;
+        auto it = records_.find(handle.id);
+        if (it == records_.end() ||
+            it->second.generation != handle.generation ||
+            it->second.type != std::type_index(typeid(StoredT))) {
+            return false;
+        }
+        std::shared_ptr<void> pin = it->second.data;
+        const std::type_index ev_type(typeid(EventT));
+        auto listeners_copy = it->second.event_listeners;
+        for (const auto& l : listeners_copy) {
+            if (l.event_type == ev_type && l.fn) {
+                l.fn(pin.get(), &event, window);
+            }
+        }
+        return true;
+    }
+
+    // Subscribes to strongly-typed events `E` emitted by `handle`; returns an RAII `Subscription`.
+    template <typename T, typename E>
+    [[nodiscard]] Subscription subscribe(
+        Entity<T> handle,
+        std::type_identity_t<std::function<void(const T&, const E&, Window&)>> callback) {
+        using StoredT = std::decay_t<T>;
+        using EventT = std::decay_t<E>;
+        auto it = records_.find(handle.id);
+        if (it == records_.end() ||
+            it->second.generation != handle.generation ||
+            it->second.type != std::type_index(typeid(StoredT)) ||
+            !callback) {
+            return {};
+        }
+        const SubscriptionId sub_id = next_sub_id_++;
+        EventListenerEntry entry{
+            sub_id,
+            std::type_index(typeid(EventT)),
+            [cb = std::move(callback)](const void* raw_emitter, const void* raw_ev, Window& win) {
+                cb(*static_cast<const StoredT*>(raw_emitter),
+                   *static_cast<const EventT*>(raw_ev),
+                   win);
+            }
+        };
+        it->second.event_listeners.push_back(std::move(entry));
+        sub_to_entity_[sub_id] = {handle.id, true};
+        return Subscription(sub_id, lifetime_, [this, sub_id]() { unobserve(sub_id); });
     }
 
     bool unobserve(SubscriptionId sub_id) {
         auto map_it = sub_to_entity_.find(sub_id);
         if (map_it == sub_to_entity_.end()) return false;
-        const uint64_t entity_id = map_it->second;
+        const uint64_t entity_id = map_it->second.entity_id;
+        const bool is_event = map_it->second.is_event;
         sub_to_entity_.erase(map_it);
         auto rec_it = records_.find(entity_id);
         if (rec_it == records_.end()) return false;
-        auto& vec = rec_it->second.observers;
-        for (auto it = vec.begin(); it != vec.end(); ++it) {
-            if (it->sub_id == sub_id) {
-                vec.erase(it);
-                return true;
+        if (!is_event) {
+            auto& vec = rec_it->second.observers;
+            for (auto it = vec.begin(); it != vec.end(); ++it) {
+                if (it->sub_id == sub_id) {
+                    vec.erase(it);
+                    return true;
+                }
+            }
+        } else {
+            auto& vec = rec_it->second.event_listeners;
+            for (auto it = vec.begin(); it != vec.end(); ++it) {
+                if (it->sub_id == sub_id) {
+                    vec.erase(it);
+                    return true;
+                }
             }
         }
         return false;
@@ -320,6 +513,9 @@ public:
         if (it == records_.end() || it->second.generation != handle.generation) return false;
         for (const auto& obs : it->second.observers) {
             sub_to_entity_.erase(obs.sub_id);
+        }
+        for (const auto& l : it->second.event_listeners) {
+            sub_to_entity_.erase(l.sub_id);
         }
         records_.erase(it);
         return true;
@@ -337,17 +533,30 @@ private:
         std::function<void(const void*, Window&)> fn;
     };
 
+    struct EventListenerEntry {
+        SubscriptionId sub_id = 0;
+        std::type_index event_type{typeid(void)};
+        std::function<void(const void*, const void*, Window&)> fn;
+    };
+
+    struct SubIndex {
+        uint64_t entity_id = 0;
+        bool is_event = false;
+    };
+
     struct Record {
         std::type_index type{typeid(void)};
         uint32_t generation = 0;
         std::shared_ptr<void> data;
         std::vector<ObserverEntry> observers;
+        std::vector<EventListenerEntry> event_listeners;
     };
 
+    std::shared_ptr<int> lifetime_;
     uint64_t next_entity_id_ = 1;
     SubscriptionId next_sub_id_ = 1;
     std::unordered_map<uint64_t, Record> records_;
-    std::unordered_map<SubscriptionId, uint64_t> sub_to_entity_;
+    std::unordered_map<SubscriptionId, SubIndex> sub_to_entity_;
 };
 
 } // namespace prismaui

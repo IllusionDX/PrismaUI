@@ -9,6 +9,7 @@ option(PRISMAUI_HEADLESS_ONLY "Build PrismaUI with headless Software and Vulkan 
 option(PRISMAUI_ENABLE_THORVG "Fetch and statically link ThorVG v1.1.4 via CPM.cmake for arbitrary SVG and Lottie support" ON)
 
 add_library(prismaui STATIC
+    src/core/executor.cpp
     src/input/actions.cpp
     src/input/dnd.cpp
     src/input/text_input.cpp
@@ -187,6 +188,11 @@ endif()
 target_include_directories(prismaui PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
 )
+
+if (NOT EMSCRIPTEN)
+    find_package(Threads REQUIRED)
+    target_link_libraries(prismaui PUBLIC Threads::Threads)
+endif()
 
 if (PRISMAUI_ENABLE_THORVG)
     include(cmake/ThorVG.cmake)
