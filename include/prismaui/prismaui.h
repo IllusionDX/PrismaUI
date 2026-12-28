@@ -2,6 +2,7 @@
 
 #include "prismaui/core/animation.h"
 #include "prismaui/core/arena.h"
+#include "prismaui/core/state.h"
 #include "prismaui/core/status.h"
 #include "prismaui/core/theme.h"
 #include "prismaui/core/types.h"

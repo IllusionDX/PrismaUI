@@ -8,6 +8,8 @@
 #include <type_traits>
 #include <utility>
 #include <vector>
+#include "prismaui/core/arena.h"
+#include "prismaui/core/state.h"
 #include "prismaui/ui/element.h"
 #include "prismaui/ui/text.h"
 
@@ -40,9 +42,15 @@ public:
     Div&  name params &  { __VA_ARGS__ return *this; } \
     Div&& name params && { __VA_ARGS__ return std::move(*this); }
 
-    // ---- Identification, Accessibility, Hitbox Behavior & Interaction ----
+    // ---- Identification, FocusHandle, Accessibility, Hitbox Behavior & Interaction ----
     PUI_DIV_METHOD(id, (uint64_t stable_id), { id_ = stable_id; })
     PUI_DIV_METHOD(id, (std::string_view stable_name), { id_ = element_id(stable_name); })
+    PUI_DIV_METHOD(track_focus, (FocusHandle handle, bool tab_stop = true), {
+        if (handle.valid()) {
+            id_ = handle.id;
+            tab_stop_ = tab_stop;
+        }
+    })
     PUI_DIV_METHOD(role, (Role r), { role_ = r; })
     PUI_DIV_METHOD(aria_label, (std::string label), { aria_label_ = std::move(label); })
     PUI_DIV_METHOD(key_context, (std::string ctx), { key_context_ = std::move(ctx); })
@@ -62,6 +70,12 @@ public:
     PUI_DIV_METHOD(cursor_ns_resize, (), { cursor_ = CursorKind::ResizeNS; })
     PUI_DIV_METHOD(cursor_crosshair, (), { cursor_ = CursorKind::Crosshair; })
 
+    // Capture-phase handlers (outermost -> target)
+    PUI_DIV_METHOD(on_mouse_down_capture, (MouseDownHandler h), { on_mouse_down_capture_ = std::move(h); })
+    PUI_DIV_METHOD(on_mouse_wheel_capture, (MouseWheelHandler h), { on_mouse_wheel_capture_ = std::move(h); })
+    PUI_DIV_METHOD(on_key_capture, (KeyHandler h), { on_key_capture_ = std::move(h); })
+
+    // Bubble-phase & direct handlers (target -> outermost)
     PUI_DIV_METHOD(on_mouse_down, (MouseDownHandler h), { on_mouse_down_ = std::move(h); })
     PUI_DIV_METHOD(on_mouse_move, (MouseMoveHandler h), { on_mouse_move_ = std::move(h); })
     PUI_DIV_METHOD(on_mouse_up, (MouseUpHandler h), { on_mouse_up_ = std::move(h); })
@@ -70,6 +84,8 @@ public:
     PUI_DIV_METHOD(on_click, (ClickHandler h), { on_click_ = std::move(h); })
     PUI_DIV_METHOD(on_key, (KeyHandler h), { on_key_ = std::move(h); })
     PUI_DIV_METHOD(on_text_input, (TextInputHandler h), { on_text_input_ = std::move(h); })
+    PUI_DIV_METHOD(on_focus, (FocusHandler h), { on_focus_ = std::move(h); })
+    PUI_DIV_METHOD(on_blur, (FocusHandler h), { on_blur_ = std::move(h); })
     PUI_DIV_METHOD(on_dismiss, (std::function<void()> h), { on_dismiss_ = std::move(h); })
     PUI_DIV_METHOD(on_mouse_enter, (std::function<void()> h), { on_mouse_enter_ = std::move(h); })
     PUI_DIV_METHOD(on_mouse_leave, (std::function<void()> h), { on_mouse_leave_ = std::move(h); })
@@ -215,14 +231,29 @@ public:
     template <typename TElement,
               std::enable_if_t<std::is_base_of_v<Element, std::decay_t<TElement>>, int> = 0>
     Div& child(TElement&& elem) & {
-        children_.push_back(std::make_unique<std::decay_t<TElement>>(std::forward<TElement>(elem)));
+        children_.push_back(ElementPtr(new std::decay_t<TElement>(std::forward<TElement>(elem)), ElementDeleter{false}));
         return *this;
     }
 
     template <typename TElement,
               std::enable_if_t<std::is_base_of_v<Element, std::decay_t<TElement>>, int> = 0>
     Div&& child(TElement&& elem) && {
-        children_.push_back(std::make_unique<std::decay_t<TElement>>(std::forward<TElement>(elem)));
+        children_.push_back(ElementPtr(new std::decay_t<TElement>(std::forward<TElement>(elem)), ElementDeleter{false}));
+        return std::move(*this);
+    }
+
+    /// Zero-heap child insertion allocating the child element directly inside `arena`.
+    template <typename TElement,
+              std::enable_if_t<std::is_base_of_v<Element, std::decay_t<TElement>>, int> = 0>
+    Div& child_in(FrameArena& arena, TElement&& elem) & {
+        children_.push_back(make_arena_element<std::decay_t<TElement>>(arena, std::forward<TElement>(elem)));
+        return *this;
+    }
+
+    template <typename TElement,
+              std::enable_if_t<std::is_base_of_v<Element, std::decay_t<TElement>>, int> = 0>
+    Div&& child_in(FrameArena& arena, TElement&& elem) && {
+        children_.push_back(make_arena_element<std::decay_t<TElement>>(arena, std::forward<TElement>(elem)));
         return std::move(*this);
     }
 
@@ -248,8 +279,24 @@ public:
         return std::move(*this);
     }
 
+    Div& child_in(FrameArena& arena, std::string_view label) & {
+        auto t = text(std::string(label)).size(text_size_).bold(text_bold_);
+        if (has_text_color_) t.color(text_color_);
+        children_.push_back(make_arena_element<TextElement>(arena, std::move(t)));
+        return *this;
+    }
+
+    Div&& child_in(FrameArena& arena, std::string_view label) && {
+        child_in(arena, label);
+        return std::move(*this);
+    }
+
     ElementPtr into_any() && {
-        return std::make_unique<Div>(std::move(*this));
+        return ElementPtr(new Div(std::move(*this)), ElementDeleter{false});
+    }
+
+    ElementPtr into_any_in(FrameArena& arena) && {
+        return make_arena_element<Div>(arena, std::move(*this));
     }
 
     LayoutNodeId request_layout(LayoutNodeId parent, LayoutContext& cx) override;
@@ -290,14 +337,19 @@ private:
     bool snap_to_pixel_ = true;
     CursorKind cursor_ = CursorKind::Default;
 
+    MouseDownHandler on_mouse_down_capture_;
     MouseDownHandler on_mouse_down_;
     MouseMoveHandler on_mouse_move_;
     MouseUpHandler on_mouse_up_;
+    MouseWheelHandler on_mouse_wheel_capture_;
     MouseWheelHandler on_mouse_wheel_;
     PointerHandler on_pointer_;
     ClickHandler on_click_;
+    KeyHandler on_key_capture_;
     KeyHandler on_key_;
     TextInputHandler on_text_input_;
+    FocusHandler on_focus_;
+    FocusHandler on_blur_;
     std::function<void()> on_dismiss_;
     std::function<void()> on_mouse_enter_;
     std::function<void()> on_mouse_leave_;

@@ -94,28 +94,38 @@ bool ActionRegistry::dispatch_action(std::string_view action_name, Window& windo
     return true;
 }
 
-bool ActionRegistry::handle_key(const KeyEvent& ev, Window& window, std::string_view active_context) const {
+bool ActionRegistry::handle_key_chain(const KeyEvent& ev, Window& window,
+                                      const std::vector<std::string>& outer_to_inner_contexts) const {
     if (!ev.pressed) return false;
     KeyChord pressed{ev.key_code, ev.mods};
 
-    // Pass 1: Context-specific bindings matching `active_context` take precedence over global bindings
-    if (!active_context.empty()) {
+    // Walk from innermost context outward to outermost ancestor context
+    for (int ci = static_cast<int>(outer_to_inner_contexts.size()) - 1; ci >= 0; --ci) {
+        const std::string& ctx = outer_to_inner_contexts[static_cast<size_t>(ci)];
+        if (ctx.empty()) continue;
         for (int i = static_cast<int>(bindings_.size()) - 1; i >= 0; --i) {
-            const auto& b = bindings_[i];
-            if (b.context == active_context && b.chord == pressed) {
+            const auto& b = bindings_[static_cast<size_t>(i)];
+            if (b.context == ctx && b.chord == pressed) {
                 if (dispatch_action(b.action, window)) return true;
             }
         }
     }
 
-    // Pass 2: Global bindings (empty context)
+    // Fallback to global bindings (empty context)
     for (int i = static_cast<int>(bindings_.size()) - 1; i >= 0; --i) {
-        const auto& b = bindings_[i];
+        const auto& b = bindings_[static_cast<size_t>(i)];
         if (b.context.empty() && b.chord == pressed) {
             if (dispatch_action(b.action, window)) return true;
         }
     }
     return false;
+}
+
+bool ActionRegistry::handle_key(const KeyEvent& ev, Window& window, std::string_view active_context) const {
+    if (active_context.empty()) {
+        return handle_key_chain(ev, window, {});
+    }
+    return handle_key_chain(ev, window, {std::string(active_context)});
 }
 
 } // namespace pui

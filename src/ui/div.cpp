@@ -26,12 +26,17 @@ void Div::prepaint(Rect bounds, Window& window, PrepaintContext& cx) {
         tab_stop_ || (role_ != Role::None) || !key_context_.empty() ||
         hover_style_.any() ||
         static_cast<bool>(on_click_) ||
+        static_cast<bool>(on_key_capture_) ||
         static_cast<bool>(on_key_) ||
         static_cast<bool>(on_text_input_) ||
+        static_cast<bool>(on_focus_) ||
+        static_cast<bool>(on_blur_) ||
         static_cast<bool>(on_dismiss_) ||
+        static_cast<bool>(on_mouse_down_capture_) ||
         static_cast<bool>(on_mouse_down_) ||
         static_cast<bool>(on_mouse_move_) ||
         static_cast<bool>(on_mouse_up_) ||
+        static_cast<bool>(on_mouse_wheel_capture_) ||
         static_cast<bool>(on_mouse_wheel_) ||
         static_cast<bool>(on_pointer_) ||
         static_cast<bool>(on_mouse_enter_) ||
@@ -46,15 +51,20 @@ void Div::prepaint(Rect bounds, Window& window, PrepaintContext& cx) {
 
     is_focused_ = (effective_id_ != 0 && effective_id_ == cx.focused_id && cx.focus_visible);
 
+    PrepaintContext child_cx = cx;
+    if (!key_context_.empty()) {
+        child_cx.context_stack.push_back(key_context_);
+    }
+
     if (should_emit_hitbox && !visible.empty()) {
         Hitbox hb{};
         hb.id = effective_id_;
+        hb.parent_id = cx.parent_hitbox_id;
         hb.bounds = visible;
         hb.cursor = cursor_;
         if (explicit_behavior_) {
             hb.behavior = hitbox_behavior_;
         } else if (style_.absolute && (static_cast<bool>(on_dismiss_) || static_cast<bool>(on_mouse_down_))) {
-            // Floating overlays, context menus, and modal backdrops block hover/clicks beneath them by default
             hb.behavior = HitboxBehavior::BlockMouse;
         } else {
             hb.behavior = HitboxBehavior::Normal;
@@ -62,22 +72,28 @@ void Div::prepaint(Rect bounds, Window& window, PrepaintContext& cx) {
         hb.role = role_;
         hb.aria_label = aria_label_;
         hb.key_context = key_context_;
+        hb.key_context_chain = child_cx.context_stack;
         hb.tab_stop = tab_stop_;
+        hb.on_mouse_down_capture = on_mouse_down_capture_;
         hb.on_mouse_down = on_mouse_down_;
         hb.on_mouse_move = on_mouse_move_;
         hb.on_mouse_up = on_mouse_up_;
+        hb.on_mouse_wheel_capture = on_mouse_wheel_capture_;
         hb.on_mouse_wheel = on_mouse_wheel_;
         hb.on_pointer = on_pointer_;
         hb.on_click = on_click_;
+        hb.on_key_capture = on_key_capture_;
         hb.on_key = on_key_;
         hb.on_text_input = on_text_input_;
+        hb.on_focus = on_focus_;
+        hb.on_blur = on_blur_;
         hb.on_dismiss = on_dismiss_;
         hb.on_mouse_enter = on_mouse_enter_;
         hb.on_mouse_leave = on_mouse_leave_;
         cx.hitboxes.insert(std::move(hb));
+        child_cx.parent_hitbox_id = effective_id_;
     }
 
-    PrepaintContext child_cx = cx;
     if (clip_children_) {
         child_cx.clip_rect = visible;
     }
@@ -94,7 +110,6 @@ void Div::prepaint(Rect bounds, Window& window, PrepaintContext& cx) {
 }
 
 void Div::paint(Rect bounds, Scene& scene, PaintContext& cx) {
-    // Use true Z-occluded hover resolution from HitboxRegistry when available
     const bool hovered = (cx.hitboxes && effective_id_ != 0)
                              ? cx.hitboxes->is_hovered(effective_id_)
                              : is_hovered_;
@@ -112,10 +127,10 @@ void Div::paint(Rect bounds, Scene& scene, PaintContext& cx) {
         effective_bw = std::max(effective_bw, 2.0f);
     }
 
-    if (transition_speed_ > 0.0f && id_ != 0 && cx.transitions) {
-        const uint64_t kBgKey = id_ * 0x9E3779B97F4A7C15ull ^ 1ull;
-        const uint64_t kEndKey = id_ * 0x9E3779B97F4A7C15ull ^ 2ull;
-        const uint64_t kBorderKey = id_ * 0x9E3779B97F4A7C15ull ^ 3ull;
+    if (transition_speed_ > 0.0f && effective_id_ != 0 && cx.transitions) {
+        const uint64_t kBgKey = effective_id_ * 0x9E3779B97F4A7C15ull ^ 1ull;
+        const uint64_t kEndKey = effective_id_ * 0x9E3779B97F4A7C15ull ^ 2ull;
+        const uint64_t kBorderKey = effective_id_ * 0x9E3779B97F4A7C15ull ^ 3ull;
         target_bg = cx.transitions->damp_color(kBgKey, target_bg, transition_speed_, cx.dt);
         if (gradient_ != GradientDirection::None) {
             target_bg_end = cx.transitions->damp_color(kEndKey, target_bg_end, transition_speed_, cx.dt);

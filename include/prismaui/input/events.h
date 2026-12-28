@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -33,21 +34,31 @@ enum class Role : uint8_t {
     Checkbox,
     Slider,
     TextBox,
+    TextInput,
     Menu,
     MenuItem,
     Panel,
-    Canvas
+    Canvas,
+    Window,
+    Toolbar,
+    Dialog,
+    ListItem
 };
-
-enum class MouseButton : uint8_t { Left = 0, Right = 1, Middle = 2 };
 
 struct Modifiers {
     bool shift = false;
     bool ctrl = false;
     bool alt = false;
-    bool super = false; // Cmd on macOS, Win/Super on Windows/Linux
+    bool super = false; // Win key on Windows/Linux, Command key on macOS, Meta on Web
 };
 
+enum class MouseButton : uint8_t {
+    Left = 0,
+    Right = 1,
+    Middle = 2
+};
+
+/// Unified device type for mouse, digital stylus/tablet pen, eraser tip, and touch input.
 enum class PointerType : uint8_t {
     Mouse = 0,
     Pen = 1,
@@ -60,6 +71,11 @@ enum class PointerAction : uint8_t {
     Move = 1,
     Up = 2,
     Cancel = 3
+};
+
+enum class EventPhase : uint8_t {
+    Capture = 0, // Outermost ancestor down to target
+    Bubble = 1   // Target up to outermost ancestor
 };
 
 namespace pointer_buttons {
@@ -90,6 +106,9 @@ struct PointerEvent {
     std::vector<PointerSample> coalesced;
     Modifiers mods{};
     bool handled = false;
+    EventPhase phase = EventPhase::Bubble;
+
+    void stop_propagation() noexcept { handled = true; }
 };
 
 enum class CursorKind : uint8_t {
@@ -114,6 +133,9 @@ struct MouseDownEvent {
     Modifiers mods{};
     uint32_t click_count = 1;
     bool handled = false;
+    EventPhase phase = EventPhase::Bubble;
+
+    void stop_propagation() noexcept { handled = true; }
 };
 
 struct MouseMoveEvent {
@@ -124,6 +146,8 @@ struct MouseMoveEvent {
     bool middle_down = false;
     Modifiers mods{};
     bool handled = false;
+
+    void stop_propagation() noexcept { handled = true; }
 };
 
 struct MouseUpEvent {
@@ -131,6 +155,8 @@ struct MouseUpEvent {
     MouseButton button = MouseButton::Left;
     Modifiers mods{};
     bool handled = false;
+
+    void stop_propagation() noexcept { handled = true; }
 };
 
 struct ClickEvent {
@@ -146,6 +172,9 @@ struct MouseWheelEvent {
     float delta_x = 0.0f;
     Modifiers mods{};
     bool handled = false;
+    EventPhase phase = EventPhase::Bubble;
+
+    void stop_propagation() noexcept { handled = true; }
 };
 
 struct KeyEvent {
@@ -153,11 +182,16 @@ struct KeyEvent {
     bool pressed = false;
     Modifiers mods{};
     bool handled = false;
+    EventPhase phase = EventPhase::Bubble;
+
+    void stop_propagation() noexcept { handled = true; }
 };
 
 struct TextInputEvent {
     uint32_t codepoint = 0;
     bool handled = false;
+
+    void stop_propagation() noexcept { handled = true; }
 };
 
 using MouseDownHandler = std::function<void(MouseDownEvent&)>;
@@ -168,9 +202,11 @@ using PointerHandler = std::function<void(PointerEvent&)>;
 using ClickHandler = std::function<void(ClickEvent&, Window&)>;
 using KeyHandler = std::function<void(KeyEvent&, Window&)>;
 using TextInputHandler = std::function<void(TextInputEvent&, Window&)>;
+using FocusHandler = std::function<void(Window&)>;
 
 struct Hitbox {
     uint64_t id = 0;
+    uint64_t parent_id = 0;
     Rect bounds{};
     CursorKind cursor = CursorKind::Default;
     HitboxBehavior behavior = HitboxBehavior::Normal;
@@ -179,22 +215,29 @@ struct Hitbox {
     Role role = Role::None;
     std::string aria_label;
     std::string key_context;
+    std::vector<std::string> key_context_chain; // Outermost -> innermost inherited key contexts
     bool tab_stop = false;
 
+    MouseDownHandler on_mouse_down_capture;
     MouseDownHandler on_mouse_down;
     MouseMoveHandler on_mouse_move;
     MouseUpHandler on_mouse_up;
+    MouseWheelHandler on_mouse_wheel_capture;
     MouseWheelHandler on_mouse_wheel;
     PointerHandler on_pointer;
     ClickHandler on_click;
+    KeyHandler on_key_capture;
     KeyHandler on_key;
     TextInputHandler on_text_input;
+    FocusHandler on_focus;
+    FocusHandler on_blur;
     std::function<void()> on_dismiss;
     std::function<void()> on_mouse_enter;
     std::function<void()> on_mouse_leave;
 
     bool has_pointer_handlers() const {
         return static_cast<bool>(on_click) ||
+               static_cast<bool>(on_mouse_down_capture) ||
                static_cast<bool>(on_mouse_down) ||
                static_cast<bool>(on_mouse_move) ||
                static_cast<bool>(on_mouse_up) ||
@@ -204,7 +247,7 @@ struct Hitbox {
 };
 
 /// Per-frame Z-ordered hitbox list populated during `prepaint()`.
-/// Resolves Z-ordered hover occlusion, pointer passthrough, and event bubbling cleanly.
+/// Resolves Z-ordered hover occlusion, pointer passthrough, parent-child Capture/Bubble chains, and focus traversal.
 class HitboxRegistry {
 public:
     void clear() {
@@ -235,7 +278,7 @@ public:
         return nullptr;
     }
 
-    /// Collects Z-ordered hitboxes at `pos` from topmost down to the first `BlockMouse` barrier.
+    /// Collects Z-ordered hitboxes at `pos` from topmost (innermost) down to the first `BlockMouse` barrier.
     void hits_at(Vec2 pos, std::vector<const Hitbox*>& out) const {
         out.clear();
         for (int i = static_cast<int>(hitboxes_.size()) - 1; i >= 0; --i) {
@@ -252,7 +295,7 @@ public:
             const auto& hb = hitboxes_[i];
             if (hb.behavior == HitboxBehavior::Passthrough) continue;
             if (!hb.bounds.contains(pos)) continue;
-            if (hb.on_mouse_wheel) return &hb;
+            if (hb.on_mouse_wheel || hb.on_mouse_wheel_capture) return &hb;
             if (hb.behavior == HitboxBehavior::BlockMouse) break;
         }
         return nullptr;
@@ -273,8 +316,22 @@ public:
         return nullptr;
     }
 
+    /// Builds the structural ancestor chain from outermost root `[0]` down to `target_id` `[N-1]`.
+    void ancestor_chain(uint64_t target_id, std::vector<const Hitbox*>& out_root_to_target) const {
+        out_root_to_target.clear();
+        uint64_t cur = target_id;
+        size_t guard = 0;
+        while (cur != 0 && guard++ < hitboxes_.size()) {
+            const Hitbox* hb = find_by_id(cur);
+            if (!hb) break;
+            out_root_to_target.push_back(hb);
+            if (hb->parent_id == cur) break;
+            cur = hb->parent_id;
+        }
+        std::reverse(out_root_to_target.begin(), out_root_to_target.end());
+    }
+
     /// Computes true Z-occluded hover set after `prepaint()` completes and before `paint()` runs.
-    /// Elements covered by a `BlockMouse` overlay or another interactive sibling do NOT hover!
     void resolve_hover(Vec2 mouse_pos, uint64_t captured_id) {
         hovered_ids_.clear();
         if (captured_id != 0) {
@@ -290,7 +347,6 @@ public:
             if (hb.behavior == HitboxBehavior::Passthrough) continue;
             if (!hb.bounds.contains(mouse_pos)) continue;
             if (hb.id != 0) hovered_ids_.insert(hb.id);
-            // Stop hover propagation once an opaque interactive control or BlockMouse barrier is hit
             if (hb.behavior == HitboxBehavior::BlockMouse || hb.has_pointer_handlers()) {
                 break;
             }

@@ -31,6 +31,10 @@ public:
         return std::make_unique<TextElement>(std::move(*this));
     }
 
+    ElementPtr into_any_in(FrameArena& arena) && {
+        return make_arena_element<TextElement>(arena, std::move(*this));
+    }
+
     LayoutNodeId request_layout(LayoutNodeId parent, LayoutContext& cx) override;
     void prepaint(Rect bounds, Window& window, PrepaintContext& cx) override;
     void paint(Rect bounds, Scene& scene, PaintContext& cx) override;
