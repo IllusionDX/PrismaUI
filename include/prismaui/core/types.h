@@ -124,9 +124,9 @@ struct Affine2D {
         };
     }
 
-    bool is_identity() const noexcept {
-        return std::fabs(m00 - 1.0f) <= 1e-5f && std::fabs(m01) <= 1e-5f && std::fabs(tx) <= 1e-5f &&
-               std::fabs(m10) <= 1e-5f && std::fabs(m11 - 1.0f) <= 1e-5f && std::fabs(ty) <= 1e-5f;
+    bool is_identity(float eps = 1e-4f) const noexcept {
+        return std::fabs(m00 - 1.0f) <= eps && std::fabs(m01) <= eps && std::fabs(tx) <= eps &&
+               std::fabs(m10) <= eps && std::fabs(m11 - 1.0f) <= eps && std::fabs(ty) <= eps;
     }
 
     bool is_axis_aligned() const noexcept {

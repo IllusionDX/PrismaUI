@@ -7,6 +7,8 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(PRISMAUI_HEADLESS_ONLY "Build PrismaUI with headless Software and Vulkan backends only (skip native X11/Wayland discovery)" OFF)
 option(PRISMAUI_ENABLE_THORVG "Fetch and statically link ThorVG v1.1.4 via CPM.cmake for arbitrary SVG and Lottie support" ON)
+option(PRISMAUI_BUILD_TESTS "Build PrismaUI Catch2 unit and integration test suite" ON)
+option(PRISMAUI_BUILD_EXAMPLES "Build PrismaUI example applications" ON)
 
 add_library(prismaui STATIC
     src/core/executor.cpp
@@ -208,19 +210,42 @@ else()
     target_compile_options(prismaui PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 
-if (WIN32)
-    add_executable(prismaui_studio_demo WIN32 examples/studio_demo.cpp)
-else()
-    add_executable(prismaui_studio_demo examples/studio_demo.cpp)
-endif()
-target_link_libraries(prismaui_studio_demo PRIVATE prismaui)
-if (EMSCRIPTEN)
-    set_target_properties(prismaui_studio_demo PROPERTIES SUFFIX ".html")
+if (PRISMAUI_BUILD_EXAMPLES)
+    if (WIN32)
+        add_executable(prismaui_studio_demo WIN32 examples/studio_demo.cpp)
+    else()
+        add_executable(prismaui_studio_demo examples/studio_demo.cpp)
+    endif()
+    target_link_libraries(prismaui_studio_demo PRIVATE prismaui)
+    if (EMSCRIPTEN)
+        set_target_properties(prismaui_studio_demo PROPERTIES SUFFIX ".html")
+    endif()
 endif()
 
-enable_testing()
-add_executable(prismaui_tests
-    tests/prismaui_tests.cpp
-)
-target_link_libraries(prismaui_tests PRIVATE prismaui)
-add_test(NAME prismaui_tests COMMAND prismaui_tests)
+if (PRISMAUI_BUILD_TESTS)
+    enable_testing()
+    include(cmake/Catch2.cmake)
+
+    add_executable(prismaui_tests
+        tests/test_core_state_async.cpp
+        tests/test_layout_flexbox.cpp
+        tests/test_text_input_actions.cpp
+        tests/test_gfx_scene_backends.cpp
+        tests/test_ui_retained_desktop.cpp
+        tests/test_hardened_invariants.cpp
+    )
+    target_link_libraries(prismaui_tests PRIVATE prismaui Catch2::Catch2WithMain)
+
+    if (MSVC)
+        target_compile_options(prismaui_tests PRIVATE /W4 /permissive- /utf-8)
+    else()
+        target_compile_options(prismaui_tests PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+
+    if (CMAKE_CROSSCOMPILING OR EMSCRIPTEN)
+        add_test(NAME prismaui_tests COMMAND prismaui_tests)
+    else()
+        include(Catch)
+        catch_discover_tests(prismaui_tests DISCOVERY_MODE PRE_TEST)
+    endif()
+endif()

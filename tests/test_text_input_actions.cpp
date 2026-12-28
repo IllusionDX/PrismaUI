@@ -1,0 +1,898 @@
+#include "test_helpers.h"
+
+using namespace prismaui;
+using namespace prismaui::test_support;
+
+namespace {
+
+class RetainedTextEditorView final : public RetainedView {
+public:
+    FocusHandle focus{};
+    TextBufferInputHandler handler{};
+
+    ElementPtr render(Window& /*win*/) override {
+        return div()
+            .size_full()
+            .p(8.0f)
+            .child(
+                interactive_text()
+                    .family("TestSans")
+                    .size(16.0f)
+                    .bind_editor_buffer(focus, &handler)
+            )
+            .into_any();
+    }
+};
+
+} // namespace
+
+TEST_CASE("GlyphCache DPI-exact rasterization and reuse", "[text][glyph_cache]") {
+    SoftwareBackend backend;
+    backend.resize(200, 80);
+    HeadlessWindow win(backend);
+
+    MockFontRasterizer mock;
+    GlyphCache cache(mock, backend.gpu(), 256);
+    FontKey font{"TestSans", 16.0f, false};
+
+    // Layout "ABA" at 1.0x DPI -> 'A' and 'B' rasterized once each
+    TextLayout l1 = cache.layout_text("ABA", font, 1.0f);
+    CHECK(mock.rasterize_calls == 2);
+    CHECK(cache.cached_glyph_count() == 2);
+    CHECK(l1.glyphs.size() == 3);
+
+    // Repeating at 1.0x DPI hits cache (0 new rasterizations)
+    (void)cache.layout_text("AABB", font, 1.0f);
+    CHECK(mock.rasterize_calls == 2);
+
+    // Switching to 2.0x DPI rasterizes at exact 2x physical size and caches separately
+    const CachedGlyph& g1 = cache.get_glyph(font, 'A', 1.0f);
+    const CachedGlyph& g2 = cache.get_glyph(font, 'A', 2.0f);
+    CHECK(mock.rasterize_calls == 3);
+    CHECK(g2.metrics.width_px == g1.metrics.width_px * 2);
+    CHECK(g2.metrics.height_px == g1.metrics.height_px * 2);
+
+    // End-to-end TextElement paint into SoftwareBackend
+    auto root = div()
+        .flex().size_full().bg(rgb(0x101010)).p(10)
+        .child(text("A").family("TestSans").size(16.0f).color(rgb(0x40D0FF)));
+
+    LayoutTree layout;
+    LayoutContext lcx{layout, &cache, 1.0f};
+    auto root_id = root.request_layout(kInvalidLayoutNode, lcx);
+    layout.compute(root_id, {200, 80});
+
+    Scene scene;
+    scene.clear({0, 0, 200, 80});
+    PaintContext pcx{layout, backend.gpu(), 1.0f, {}, 0.016f, nullptr, &cache};
+    root.paint(layout.bounds(root_id), scene, pcx);
+    backend.render(scene, rgb(0x101010), 1.0f);
+
+    // Glyph 'A' starts at x=10, y=10 + (ascent - h) -> pixel (12, 16) must be tinted #40D0FF
+    CHECK(backend.pixel_bgra(12, 16) == 0xFF40D0FFu);
+}
+
+#ifdef _WIN32
+TEST_CASE("DirectWrite rasterizer DPI scaling", "[text][win32][dwrite]") {
+    DWriteFontRasterizer dw;
+    CHECK(dw.is_valid());
+    FontKey font{"Segoe UI", 14.0f, false};
+    RasterizedGlyph g1 = dw.rasterize_glyph(font, 'A', 1.0f);
+    RasterizedGlyph g2 = dw.rasterize_glyph(font, 'A', 2.0f);
+    REQUIRE(g1.metrics.width_px > 0);
+    CHECK(g1.metrics.height_px > 0);
+    CHECK(g2.metrics.width_px > g1.metrics.width_px);
+    CHECK(g2.metrics.height_px > g1.metrics.height_px);
+    bool has_ink = false;
+    for (uint8_t a : g2.alpha8) {
+        if (a > 128) { has_ink = true; break; }
+    }
+    CHECK(has_ink);
+}
+#endif
+TEST_CASE("ActionRegistry and keybindings dispatch", "[input][actions]") {
+    SoftwareBackend backend;
+    HeadlessWindow win(backend);
+    ActionRegistry reg;
+
+    int open_count = 0;
+    int undo_count = 0;
+    reg.bind_key(KeyBinding("secondary-o", "editor::open"));
+    reg.bind_key(KeyBinding("ctrl-shift-z", "editor::redo", "canvas"));
+    reg.on_action("editor::open", [&](Window&) { ++open_count; });
+    reg.on_action("editor::redo", [&](Window&) { ++undo_count; });
+
+    // Secondary+O (Cmd+O on macOS, Ctrl+O on Windows/Linux) dispatches global action
+    Modifiers secondary_mods{};
+#ifdef __APPLE__
+    secondary_mods.super = true;
+#else
+    secondary_mods.ctrl = true;
+#endif
+    KeyEvent secondary_o{'O', true, secondary_mods};
+    CHECK(reg.handle_key(secondary_o, win));
+    CHECK(open_count == 1);
+
+    // Ctrl+Shift+Z only dispatches in "canvas" context
+    KeyEvent ctrl_shift_z{'Z', true, {true, true, false}};
+    CHECK(!reg.handle_key(ctrl_shift_z, win, "sidebar"));
+    CHECK(undo_count == 0);
+    CHECK(reg.handle_key(ctrl_shift_z, win, "canvas"));
+    CHECK(undo_count == 1);
+}
+
+TEST_CASE("TextLayout hit_test_x and word wrap", "[text][hit_test]") {
+    SoftwareBackend backend;
+    MockFontRasterizer mock;
+    GlyphCache cache(mock, backend.gpu(), 256);
+    FontKey font{"TestSans", 10.0f, false}; // advance = 6.0f per codepoint
+
+    // Multi-byte UTF-8 "AñB" -> byte offsets: 'A'=[0,1), 'ñ'=[1,3), 'B'=[3,4)
+    TextLayout tl = cache.layout_text("A\xC3\xB1""B", font, 1.0f);
+    CHECK(tl.clusters.size() == 3);
+    CHECK(tl.hit_test_x(0.0f) == 0);
+    CHECK(tl.hit_test_x(2.0f) == 0);
+    CHECK(tl.hit_test_x(4.0f) == 1);  // after 'A' midpoint
+    CHECK(tl.hit_test_x(10.0f) == 3); // after 'ñ' midpoint (byte 3, never byte 2!)
+    CHECK(tl.hit_test_x(50.0f) == 4); // past end
+
+    // Word wrap: 6px per char, max_width = 50px (~8 chars per line)
+    TextLayout wrapped = cache.layout_text_wrapped("hello world from prismaui", font, 1.0f, 50.0f);
+    CHECK(wrapped.line_count >= 3);
+    CHECK(wrapped.size.width <= 50.1f);
+    CHECK(wrapped.size.height >= 3.0f * 12.5f - 0.1f);
+}
+
+TEST_CASE("PointerEvent tablet fields and coalesced samples", "[input][tablet]") {
+    SoftwareBackend backend;
+    backend.resize(200, 200);
+    HeadlessWindow win(backend);
+
+    size_t received_samples = 0;
+    PointerType received_type = PointerType::Mouse;
+    float max_pressure = 0.0f;
+
+    auto root = div().id("tablet-canvas").w(200).h(200)
+        .on_pointer([&](PointerEvent& ev) {
+            received_type = ev.pointer_type;
+            received_samples = ev.coalesced.size();
+            for (const auto& s : ev.coalesced) {
+                max_pressure = std::max(max_pressure, s.pressure);
+            }
+            ev.handled = true;
+        });
+
+    LayoutTree layout;
+    LayoutContext lcx{layout};
+    auto root_id = root.request_layout(kInvalidLayoutNode, lcx);
+    layout.compute(root_id, {200, 200});
+    HitboxRegistry hb;
+    PrepaintContext pcx{layout, hb, {50, 50}, 0, 0, false, {0, 0, 200, 200}};
+    root.prepaint(layout.bounds(root_id), win, pcx);
+
+    const Hitbox* hit = hb.top_hit({50, 50});
+    CHECK(hit != nullptr);
+    CHECK(static_cast<bool>(hit->on_pointer));
+
+    PointerEvent pe{};
+    pe.pointer_id = 7;
+    pe.pointer_type = PointerType::Pen;
+    pe.action = PointerAction::Move;
+    pe.is_primary = true;
+    pe.buttons_mask = pointer_buttons::Left;
+    pe.coalesced.push_back({{40, 50}, 0.25f, 10.0f, -5.0f, 0.0f, 1000});
+    pe.coalesced.push_back({{45, 50}, 0.60f, 12.0f, -4.0f, 0.0f, 5000});
+    pe.coalesced.push_back({{50, 50}, 0.85f, 14.0f, -3.0f, 0.0f, 9000});
+    pe.sample = pe.coalesced.back();
+    hit->on_pointer(pe);
+
+    CHECK(pe.handled);
+    CHECK(received_type == PointerType::Pen);
+    CHECK(received_samples == 3);
+    CHECK(std::abs(max_pressure - 0.85f) < 1e-4f);
+}
+
+
+TEST_CASE("Text shaping, memory fonts, LRU glyph eviction, subpixel LCD, color glyphs and IME", "[text][shaping][ime]") {
+    SoftwareBackend backend;
+    backend.resize(240, 160);
+    HeadlessWindow win(backend);
+
+    // 1) Combining-mark cluster shaping, tabular_nums equalization, letter_spacing,
+    //    2D multiline rects_for_range + hit_test_point + cursor_pos_for_byte
+    {
+        ColorGlyphMockRasterizer mock;
+        GlyphCache cache(mock, backend.gpu(), 256, 4);
+
+        FontKey prop_fk{"TestSans", 16.0f, false};
+        FontKey tab_fk = prop_fk;
+        tab_fk.tabular_nums = true;
+        Size w_111_prop = cache.measure_text("111", prop_fk, 1.0f);
+        Size w_888_prop = cache.measure_text("888", prop_fk, 1.0f);
+        CHECK(w_111_prop.width + 2.0f < w_888_prop.width);
+
+        Size w_111_tab = cache.measure_text("111", tab_fk, 1.0f);
+        Size w_888_tab = cache.measure_text("888", tab_fk, 1.0f);
+        CHECK_NEAR(w_111_tab.width, w_888_tab.width, 0.01f);
+
+        // Combining mark "e\xCC\x81" ('e' + U+0301 acute accent = 3 UTF-8 bytes, 1 grapheme cluster!)
+        TextLayout comb_tl = cache.layout_text("e\xCC\x81x", prop_fk, 1.0f);
+        CHECK(comb_tl.clusters.size() == 2);
+        REQUIRE(comb_tl.clusters[0].byte_start == 0);
+        CHECK(comb_tl.clusters[0].byte_end == 3);
+        REQUIRE(comb_tl.clusters[1].byte_start == 3);
+        CHECK(comb_tl.clusters[1].byte_end == 4);
+
+        // Multiline selection rects_for_range & 2D hit_test_point
+        std::string para = "Alpha Beta\nGamma Delta";
+        TextLayout wrap_tl = cache.layout_text_wrapped(para, prop_fk, 1.0f, 300.0f);
+        CHECK(wrap_tl.line_count == 2);
+        std::vector<Rect> sel_rects = wrap_tl.rects_for_range(6, 16); // "Beta\nGamma" -> 2 line highlight rects!
+        CHECK(sel_rects.size() == 2);
+        CHECK(sel_rects[0].y < sel_rects[1].y);
+
+        Vec2 caret_l2 = wrap_tl.cursor_pos_for_byte(11); // Start of "Gamma" on line 1
+        CHECK_NEAR(caret_l2.x, 0.0f, 0.01f);
+        CHECK_NEAR(caret_l2.y, wrap_tl.line_height, 0.01f);
+        CHECK(wrap_tl.hit_test_point({2.0f, wrap_tl.line_height + 4.0f}) == 11);
+    }
+
+    // 2) 4-phase horizontal subpixel positioning + RGBA8 color glyph untinted rendering + underline/strikethrough
+    {
+        ColorGlyphMockRasterizer mock;
+        GlyphCache cache(mock, backend.gpu(), 256, 4);
+        FontKey fk{"TestSans", 16.0f, false};
+        fk.underline = true;
+        fk.strikethrough = true;
+
+        const CachedGlyph& g_p0 = cache.get_glyph(fk, 'A', 1.0f, 0);
+        const CachedGlyph& g_p2 = cache.get_glyph(fk, 'A', 1.0f, 2);
+        REQUIRE(g_p0.valid);
+        CHECK(g_p2.valid);
+        CHECK((std::fabs(g_p0.uv_rect.x - g_p2.uv_rect.x) > 1e-5f ||
+              std::fabs(g_p0.uv_rect.y - g_p2.uv_rect.y) > 1e-5f));
+
+        // Render U+1F525 (🔥) with blue text color -> color glyph MUST preserve its native #FF6600 RGB!
+        auto root = div().w(240).h(160).bg(rgb(0x101010))
+            .child(
+                text("\xF0\x9F\x94\xA5").size(20.0f).underline().strikethrough().color(rgb(0x2288FF))
+            );
+        LayoutTree layout;
+        LayoutContext lcx{layout, &cache, 1.0f};
+        auto rid = root.request_layout(kInvalidLayoutNode, lcx);
+        layout.compute(rid, {240, 160});
+        HitboxRegistry hb;
+        PrepaintContext pcx{layout, hb, {}, 0, 0, false, {0, 0, 240, 160}, {}, &cache, 1.0f};
+        root.prepaint(layout.bounds(rid), win, pcx);
+        Scene sc;
+        sc.clear({0, 0, 240, 160});
+        PaintContext paint_cx{layout, backend.gpu(), 1.0f, {}, 0.016f, nullptr, &cache, {}, &hb};
+        root.paint(layout.bounds(rid), sc, paint_cx);
+        backend.invalidate_all();
+        backend.render(sc, rgb(0x101010), 1.0f);
+
+        // Top of emoji glyph (avoiding strikethrough line at ~68% ascent) is bright orange #FF6600, NOT blue!
+        CHECK(backend.pixel_bgra(3, 4) == 0xFFFF6600u);
+    }
+
+    // 3) Bounded Multi-Page LRU eviction (max_pages = 2 evicts older frame's page cleanly without exceeding cap!)
+    {
+        ColorGlyphMockRasterizer mock;
+        GlyphCache lru_cache(mock, backend.gpu(), 128, /*max_pages=*/2);
+        FontKey big_fk{"TestSans", 44.0f, false};
+
+        // Frame 1: allocate 14 glyphs (~15 fit per 128x128 page at 22x35 px) -> fills Page 0
+        lru_cache.begin_frame();
+        for (uint32_t cp = 0x41u; cp < 0x41u + 14u; ++cp) {
+            (void)lru_cache.get_glyph(big_fk, cp, 1.0f);
+        }
+        CHECK(lru_cache.page_count() == 1);
+
+        // Frame 2: allocate 14 more glyphs -> spills to Page 1 (page_count == 2), leaving Page 0 older!
+        lru_cache.begin_frame();
+        for (uint32_t cp = 0x100u; cp < 0x100u + 14u; ++cp) {
+            (void)lru_cache.get_glyph(big_fk, cp, 1.0f);
+        }
+        CHECK(lru_cache.page_count() == 2);
+
+        // Frame 3: allocate 14 fresh glyphs -> Page 0 (oldest LRU) is evicted & recycled, page_count stays == 2!
+        lru_cache.begin_frame();
+        for (uint32_t cp = 0x200u; cp < 0x200u + 14u; ++cp) {
+            (void)lru_cache.get_glyph(big_fk, cp, 1.0f);
+        }
+        CHECK(lru_cache.eviction_count() >= 1);
+        CHECK(lru_cache.page_count() == 2);
+    }
+
+    // 4) Real platform FontRasterizer: in-memory .ttf loading (`register_font_bytes`) + native HarfBuzz/DWrite shaping
+    if (auto native_rast = create_platform_font_rasterizer(); native_rast && native_rast->supports_subpixel_positioning()) {
+        static const char* kCandidateTtfs[] = {
+            "/usr/share/fonts/truetype/remy-style-packs/Calistoga-Regular.ttf",
+            "/usr/share/fonts/truetype/remy-style-packs/Anton-Regular.ttf",
+            "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf"
+        };
+        std::vector<uint8_t> ttf_bytes;
+        for (const char* p : kCandidateTtfs) {
+            std::ifstream ifs(p, std::ios::binary | std::ios::ate);
+            if (ifs) {
+                auto sz = ifs.tellg();
+                if (sz > 64) {
+                    ttf_bytes.resize(static_cast<size_t>(sz));
+                    ifs.seekg(0);
+                    ifs.read(reinterpret_cast<char*>(ttf_bytes.data()), sz);
+                    break;
+                }
+            }
+        }
+        if (!ttf_bytes.empty()) {
+            CHECK(native_rast->register_font_bytes(ttf_bytes.data(), ttf_bytes.size(), "EmbeddedStudioFont"));
+            FontKey mem_fk{"EmbeddedStudioFont", 18.0f, false};
+            ShapedRun run = shape_text(*native_rast, "PrismaUI AV fi 123", mem_fk, 1.0f);
+            CHECK(!run.glyphs.empty());
+            CHECK(run.width_dip > 20.0f);
+            CHECK(run.glyphs[0].is_glyph_index); // Native HarfBuzz / DirectWrite / CoreText shaped glyph IDs!
+
+            GlyphCache nat_cache(*native_rast, backend.gpu(), 256, 4);
+            TextLayout nat_tl = nat_cache.layout_text("PrismaUI", mem_fk, 1.25f);
+            CHECK(!nat_tl.glyphs.empty());
+            CHECK(nat_tl.size.width > 15.0f);
+        }
+    }
+
+    // 5) IME composition contract (`on_ime_composition` + `set_text_input_rect`)
+    {
+        FocusHandle editor_fh = win.create_focus_handle();
+        editor_fh.focus(win);
+        win.set_text_input_rect({44.0f, 82.0f, 2.0f, 18.0f});
+        CHECK_NEAR(win.text_input_rect().x, 44.0f, 0.01f);
+        CHECK_NEAR(win.text_input_rect().h, 18.0f, 0.01f);
+
+        std::string active_preedit;
+        std::string final_commit;
+        size_t preedit_caret = 0;
+
+        auto root = div().w(240).h(160)
+            .child(
+                div().track_focus(editor_fh).w(200).h(32)
+                    .on_ime_composition([&](ImeCompositionEvent& ev, Window&) {
+                        if (ev.committed) {
+                            final_commit += ev.committed_text;
+                            active_preedit.clear();
+                        } else {
+                            active_preedit = ev.preedit_text;
+                            preedit_caret = ev.selection_end;
+                        }
+                        ev.stop_propagation();
+                    })
+            );
+
+        LayoutTree layout;
+        LayoutContext lcx{layout};
+        auto rid = root.request_layout(kInvalidLayoutNode, lcx);
+        layout.compute(rid, {240, 160});
+        HitboxRegistry hb;
+        PrepaintContext pcx{layout, hb, {}, 0, win.focused_id(), true, {0, 0, 240, 160}};
+        root.prepaint(layout.bounds(rid), win, pcx);
+
+        const Hitbox* focused_hb = hb.find_by_id(editor_fh.id);
+        REQUIRE(focused_hb != nullptr);
+        CHECK(static_cast<bool>(focused_hb->on_ime_composition));
+
+        ImeCompositionEvent pre_ev{};
+        pre_ev.preedit_text = "\xE3\x81\xAB\xE3\x81\xBB\xE3\x82\x93"; // "にほん"
+        pre_ev.selection_start = 6;
+        pre_ev.selection_end = 6;
+        focused_hb->on_ime_composition(pre_ev, win);
+        REQUIRE(pre_ev.handled);
+        REQUIRE(active_preedit == "\xE3\x81\xAB\xE3\x81\xBB\xE3\x82\x93");
+        CHECK(preedit_caret == 6);
+
+        ImeCompositionEvent com_ev{};
+        com_ev.committed_text = "\xE6\x97\xA5\xE6\x9C\xAC"; // "日本"
+        com_ev.committed = true;
+        focused_hb->on_ime_composition(com_ev, win);
+        REQUIRE(com_ev.handled);
+        REQUIRE(active_preedit.empty());
+        CHECK(final_commit == "\xE6\x97\xA5\xE6\x9C\xAC");
+    }
+}
+
+TEST_CASE("Grapheme and ligature TextLayout hit-testing, StyledText, InteractiveText and TextInputHandler", "[text][styled_text][ime]") {
+    SoftwareBackend backend;
+    backend.resize(320, 200);
+    HeadlessWindow win(backend);
+
+    // 1) UTF-8 <-> UTF-16 offset conversion across ASCII, Latin-1, CJK, and 4-byte surrogate-pair emoji
+    {
+        // "A" (1B, 1u16) + "ñ" (2B, 1u16) + "日" (3B, 1u16) + "🎨" (4B, 2u16) + "Z" (1B, 1u16) = 11B, 6u16
+        const std::string mixed = "A\xC3\xB1\xE6\x97\xA5\xF0\x9F\x8E\xA8Z";
+        CHECK(mixed.size() == 11);
+        CHECK(utf8_to_utf16_offset(mixed, 0) == 0);
+        CHECK(utf8_to_utf16_offset(mixed, 1) == 1);
+        CHECK(utf8_to_utf16_offset(mixed, 3) == 2);
+        CHECK(utf8_to_utf16_offset(mixed, 6) == 3);
+        CHECK(utf8_to_utf16_offset(mixed, 10) == 5);
+        CHECK(utf8_to_utf16_offset(mixed, 11) == 6);
+
+        CHECK(utf16_to_utf8_offset(mixed, 0) == 0);
+        CHECK(utf16_to_utf8_offset(mixed, 1) == 1);
+        CHECK(utf16_to_utf8_offset(mixed, 2) == 3);
+        CHECK(utf16_to_utf8_offset(mixed, 3) == 6);
+        // Landing mid-surrogate pair (unit 4 of U+1F3A8 at units [3..5)) clamps cleanly to scalar start byte 6
+        CHECK(utf16_to_utf8_offset(mixed, 4) == 6);
+        CHECK(utf16_to_utf8_offset(mixed, 5) == 10);
+        CHECK(utf16_to_utf8_offset(mixed, 6) == 11);
+    }
+
+    // 2) `character_index_for_point`, `glyph_index_at_point`, `bounds_for_range` on multibyte, ligatures & empty lines
+    {
+        LigatureMockRasterizer lig_rast;
+        GlyphCache cache(lig_rast, backend.gpu(), 256, 4);
+        FontKey fk{"TestSans", 20.0f, false}; // single adv = 12px, "fi" ligature adv = 24px
+
+        // "fix": "fi" is 1 shaped ligature cluster [0..2) spanning [0, 24px), "x" is [2..3) spanning [24, 36px)
+        TextLayout lig_tl = cache.layout_text("fix", fk, 1.0f);
+        CHECK(lig_tl.clusters.size() == 2);
+        CHECK(lig_tl.character_index_for_point({3.0f, 5.0f}) == 0);   // Leading quarter of "fi" -> byte 0 ('f')
+        CHECK(lig_tl.character_index_for_point({12.0f, 5.0f}) == 1);  // Middle of "fi" ligature -> byte 1 ('i')!
+        CHECK(lig_tl.character_index_for_point({21.0f, 5.0f}) == 2);  // Trailing quarter of "fi" -> byte 2 ('x')
+        CHECK(lig_tl.character_index_for_point({200.0f, 5.0f}) == 3); // Past line end -> byte 3
+        CHECK(!lig_tl.glyph_index_at_point({200.0f, 5.0f}).has_value());
+        CHECK(lig_tl.glyph_index_at_point({16.0f, 5.0f}).value_or(99) == 1);
+
+        Rect r_f = lig_tl.bounds_for_range(0, 1);
+        Rect r_i = lig_tl.bounds_for_range(1, 2);
+        CHECK_NEAR(r_f.x, 0.0f, 0.05f);
+        CHECK_NEAR(r_f.w, 12.0f, 0.05f);
+        CHECK_NEAR(r_i.x, 12.0f, 0.05f);
+        CHECK_NEAR(r_i.w, 12.0f, 0.05f);
+
+        // Combining mark "e\xCC\x81" (3 bytes, 1 grapheme unit) must NEVER split onto continuation/combining bytes
+        ColorGlyphMockRasterizer cm_rast;
+        GlyphCache cm_cache(cm_rast, backend.gpu(), 256, 4);
+        TextLayout cm_tl = cm_cache.layout_text("e\xCC\x81z", fk, 1.0f);
+        for (float probe_x = 0.0f; probe_x <= 30.0f; probe_x += 1.5f) {
+            const size_t hit_b = cm_tl.character_index_for_point({probe_x, 4.0f});
+            CHECK((hit_b == 0 || hit_b == 3 || hit_b == 4));
+        }
+
+        // Multiline paragraph with empty middle line and trailing newline: "AB\n\nCD\n"
+        const std::string ml = "AB\n\nCD\n";
+        TextLayout ml_tl = cm_cache.layout_text_wrapped(ml, fk, 1.0f, 200.0f);
+        CHECK(ml_tl.line_count == 4);
+        const float lh = ml_tl.line_height;
+        CHECK(ml_tl.character_index_for_point({10.0f, lh * 1.4f}) == 3); // Empty line 1 -> byte 3!
+        CHECK(ml_tl.character_index_for_point({0.0f, lh * 2.4f}) == 4);  // Start of "CD" on line 2 -> byte 4
+        CHECK(ml_tl.character_index_for_point({5.0f, lh * 3.4f}) == 7);  // Trailing empty line 3 -> byte 7!
+
+        Rect empty_caret = ml_tl.bounds_for_range(3, 3);
+        CHECK_NEAR(empty_caret.x, 0.0f, 0.05f);
+        CHECK_NEAR(empty_caret.y, lh, 0.05f);
+        CHECK_NEAR(empty_caret.w, 0.0f, 0.05f);
+
+        // Reversed range bounds normalization
+        Rect fwd_bounds = ml_tl.bounds_for_range(0, 6);
+        Rect rev_bounds = ml_tl.bounds_for_range(6, 0);
+        CHECK_NEAR(fwd_bounds.x, rev_bounds.x, 0.01f);
+        CHECK_NEAR(fwd_bounds.y, rev_bounds.y, 0.01f);
+        CHECK_NEAR(fwd_bounds.w, rev_bounds.w, 0.01f);
+        CHECK_NEAR(fwd_bounds.h, rev_bounds.h, 0.01f);
+    }
+
+    // 3) Multi-span `StyledText` (mixed font sizes, colors, background pill, mid-word wrap cohesion) & `InteractiveText`
+    {
+        ColorGlyphMockRasterizer mock;
+        GlyphCache cache(mock, backend.gpu(), 256, 4);
+
+        auto rich = styled_text()
+            .family("TestSans")
+            .size(12.0f)
+            .color(rgb(0xCCCCCC))
+            .span("Brush ")
+            .span("24px", TextSpanStyle{}.font_size(24.0f).bold().fg(rgb(0x00FF00)).bg(rgb(0x220044), 3.0f))
+            .span(" Ready", TextSpanStyle{}.with_underline(true, rgb(0xFF0080)));
+
+        LayoutTree ltree;
+        LayoutContext lcx{ltree, &cache, 1.0f};
+        LayoutNodeId rid = rich.request_layout(kInvalidLayoutNode, lcx);
+        ltree.compute(rid, {320.0f, 200.0f});
+
+        const TextLayout& rtl = rich.last_layout();
+        CHECK(rtl.line_count == 1);
+        // Line height must expand to accommodate the 24px span (`24 * 1.25 = 30.0f > 12 * 1.25 = 15.0f`)
+        CHECK(rtl.size.height >= 29.5f);
+        CHECK(rtl.background_quads.size() == 1);
+        CHECK(rtl.styled_decorations.size() == 1);
+
+        // Mid-word highlight cohesion: "Say PrismaUI" where "Prisma" and "UI" have distinct styles
+        // must wrap "PrismaUI" together onto line 1 rather than splitting between "Prisma" and "UI".
+        auto glued = styled_text()
+            .family("TestSans")
+            .size(20.0f)
+            .wrap(115.0f) // "Say " is 48px, "PrismaUI" is 8 * 12 = 96px -> 144px > 115px, so whole word wraps!
+            .span("Say ")
+            .span("Prisma", TextSpanStyle{}.fg(rgb(0xFFFFFF)))
+            .span("UI", TextSpanStyle{}.fg(rgb(0x3B82F6)).bold());
+        LayoutTree wtree;
+        LayoutContext wcx{wtree, &cache, 1.0f};
+        LayoutNodeId wrid = glued.request_layout(kInvalidLayoutNode, wcx);
+        wtree.compute(wrid, {115.0f, 200.0f});
+        const TextLayout& wtl = glued.last_layout();
+        CHECK(wtl.line_count == 2);
+        CHECK(wtl.lines[1].byte_start == 4); // "PrismaUI" starts intact at byte 4 on line 1!
+
+        // `InteractiveText` link click & character hover
+        int link_clicks = 0;
+        std::optional<size_t> hovered_byte{};
+        auto itext = interactive_text()
+            .id("doc-links")
+            .family("TestSans")
+            .size(16.0f)
+            .span("Open ")
+            .span_link("Canvas", TextSpanStyle{}.fg(rgb(0x60A5FA)).with_underline(),
+                       [&](const ClickEvent&, Window&) { ++link_clicks; })
+            .span(" panel")
+            .on_character_hover([&](std::optional<size_t> idx, const MouseMoveEvent&) {
+                hovered_byte = idx;
+            });
+
+        LayoutTree itree;
+        LayoutContext icx{itree, &cache, 1.0f};
+        LayoutNodeId irid = itext.request_layout(kInvalidLayoutNode, icx);
+        itree.compute(irid, {320.0f, 60.0f});
+        Rect ibounds = itree.bounds(irid);
+
+        // Compute center point of "Canvas" [5..11)
+        Rect link_rect = itext.last_layout().bounds_for_range(5, 11);
+        Vec2 link_center{ibounds.x + link_rect.x + link_rect.w * 0.5f, ibounds.y + link_rect.h * 0.5f};
+
+        HitboxRegistry hbs;
+        DeferredOverlayQueue dq;
+        PrepaintContext pcx{itree, hbs, link_center, 0, 0, false, {0, 0, 320, 60}, {0, 0}, &cache, 1.0f, 0, {}, &dq, {0, 0, 320, 60}};
+        itext.prepaint(ibounds, win, pcx);
+
+        const Hitbox* thb = hbs.find_by_id(element_id("doc-links"));
+        CHECK(thb != nullptr);
+        if (thb) {
+            CHECK(thb->cursor == CursorKind::Hand);
+            MouseMoveEvent mme{};
+            mme.position = link_center;
+            if (thb->on_mouse_move) thb->on_mouse_move(mme);
+            REQUIRE(hovered_byte.has_value());
+            REQUIRE(*hovered_byte >= 5);
+            CHECK(*hovered_byte < 11);
+
+            ClickEvent ce_prefix{{ibounds.x + 2.0f, ibounds.y + 4.0f}, {}, false, 1};
+            if (thb->on_click) thb->on_click(ce_prefix, win);
+            CHECK(link_clicks == 0); // Clicking "Open " does not trigger "Canvas" link!
+
+            ClickEvent ce_link{link_center, {}, false, 1};
+            if (thb->on_click) thb->on_click(ce_link, win);
+            CHECK(link_clicks == 1);
+        }
+    }
+
+    // 4) `TextInputHandler` / `TextBufferInputHandler` bidirectional IME preedit, commit, geometry & RetainedView safety
+    {
+        ColorGlyphMockRasterizer mock;
+        GlyphCache cache(mock, backend.gpu(), 256, 4);
+
+        ViewHandle<RetainedTextEditorView> vh = win.create_view<RetainedTextEditorView>();
+        RetainedTextEditorView* view = win.get_view(vh);
+        CHECK(view != nullptr);
+        view->focus = win.create_focus_handle();
+        view->handler.set_text("Layer ");
+        view->focus.focus(win);
+
+        auto pump_frame = [&]() {
+            ElementPtr root = win.retained_view(vh).size_full().into_any();
+            LayoutTree lt;
+            LayoutContext lcx{lt, &cache, 1.0f};
+            LayoutNodeId rid = root->request_layout(kInvalidLayoutNode, lcx);
+            lt.compute(rid, {320.0f, 80.0f});
+
+            HitboxRegistry hbs;
+            DeferredOverlayQueue dq;
+            PrepaintContext pcx{lt, hbs, {0, 0}, 0, win.focused_id(), true,
+                                {0, 0, 320, 80}, {0, 0}, &cache, 1.0f, 0, {}, &dq, {0, 0, 320, 80}};
+            root->prepaint(lt.bounds(rid), win, pcx);
+
+            Scene sc;
+            sc.clear({0, 0, 320, 80});
+            PaintContext paint_cx{lt, backend.gpu(), 1.0f, {0, 0}, 0.016f, nullptr, &cache, {}, &hbs, &dq, 0};
+            root->paint(lt.bounds(rid), sc, paint_cx);
+            return hbs;
+        };
+
+        // Frame 1: builds RetainedView
+        HitboxRegistry hbs1 = pump_frame();
+        const Hitbox* fhb1 = hbs1.find_by_id(view->focus.id);
+        REQUIRE(fhb1 != nullptr);
+        CHECK(fhb1->text_input_handler == &view->handler);
+        CHECK(view->render_count() == 1);
+
+        // Frame 2: clean RetainedView skips `render()` & `prepaint()`, replaying cached Hitbox with `text_input_handler` intact!
+        HitboxRegistry hbs2 = pump_frame();
+        const Hitbox* fhb2 = hbs2.find_by_id(view->focus.id);
+        CHECK(view->render_count() == 1);
+        REQUIRE(fhb2 != nullptr);
+        CHECK(fhb2->text_input_handler == &view->handler);
+
+        // Start IME preedit ("nihon" -> "にほん") at end of "Layer "
+        view->handler.replace_and_mark_text_in_range(
+            std::nullopt, "\xE3\x81\xAB\xE3\x81\xBB\xE3\x82\x93", TextRange{3, 9}, win);
+        CHECK(view->handler.text() == "Layer \xE3\x81\xAB\xE3\x81\xBB\xE3\x82\x93");
+        CHECK(view->handler.marked_text_range().has_value());
+        REQUIRE(view->handler.marked_text_range()->start == 6);
+        CHECK(view->handler.marked_text_range()->end == 15);
+        CHECK(view->handler.selected_text_range()->range == (TextRange{9, 15}));
+
+        // Update preedit ("日本") replacing the active marked range automatically
+        view->handler.replace_and_mark_text_in_range(std::nullopt, "\xE6\x97\xA5\xE6\x9C\xAC", std::nullopt, win);
+        CHECK(view->handler.text() == "Layer \xE6\x97\xA5\xE6\x9C\xAC");
+        CHECK(view->handler.marked_text_range() == (TextRange{6, 12}));
+
+        // Commit IME string ("日本🎨") -> clears marked range and places caret at byte 16
+        view->handler.replace_text_in_range(std::nullopt, "\xE6\x97\xA5\xE6\x9C\xAC\xF0\x9F\x8E\xA8", win);
+        CHECK(!view->handler.marked_text_range().has_value());
+        CHECK(view->handler.text() == "Layer \xE6\x97\xA5\xE6\x9C\xAC\xF0\x9F\x8E\xA8");
+        CHECK(view->handler.selected_text_range()->head() == 16);
+
+        // Invalidate subtree to re-layout committed text and query window-space bounds + point hit-test
+        view->invalidate_subtree();
+        pump_frame();
+        auto caret_win_rect = view->handler.bounds_for_range({16, 16});
+        CHECK(caret_win_rect.has_value());
+        REQUIRE(caret_win_rect->x > 8.0f);
+        CHECK(caret_win_rect->y >= 8.0f);
+        auto hit_start = view->handler.character_index_for_point({8.5f, 12.0f});
+        REQUIRE(hit_start.has_value());
+        CHECK(*hit_start == 0);
+
+        // Backspace deletes the entire 4-byte emoji U+1F3A8 cleanly without corrupting UTF-8
+        CHECK(view->handler.delete_backward(win));
+        CHECK(view->handler.text() == "Layer \xE6\x97\xA5\xE6\x9C\xAC");
+        CHECK(utf8_is_char_boundary(view->handler.text(), view->handler.selected_text_range()->head()));
+    }
+}
+
+TEST_CASE("Multi-chord keymap, compiled ContextPredicate, tab_index ordering and outbound OS file drag", "[input][keymap][dnd]") {
+    SoftwareBackend backend;
+    backend.resize(400, 240);
+    HeadlessWindow win(backend.gpu());
+
+    // 1) Multi-chord sequences, modifier-only passthrough, Escape cancel, and timeout reset
+    {
+        ActionRegistry reg;
+        int comment_hits = 0;
+        int uncomment_hits = 0;
+        int quick_g_hits = 0;
+
+        reg.bind_key(KeyBinding("ctrl-k ctrl-c", "editor::comment_line", "Editor"));
+        reg.bind_key(KeyBinding("ctrl-k ctrl-u", "editor::uncomment_line", "Editor"));
+        reg.bind_key(KeyBinding("g g", "nav::scroll_top", "Editor"));
+        reg.on_action("editor::comment_line", [&](Window&) { ++comment_hits; });
+        reg.on_action("editor::uncomment_line", [&](Window&) { ++uncomment_hits; });
+        reg.on_action("nav::scroll_top", [&](Window&) { ++quick_g_hits; });
+
+        Modifiers ctrl_m{};
+        ctrl_m.ctrl = true;
+        const std::vector<KeyContext> ctx_stack = {KeyContext("Workspace"), KeyContext("Editor")};
+
+        // Chord 1: Ctrl+K enters Pending state without dispatching yet
+        KeyMatchResult r1 = reg.match_key_chain(KeyEvent{'K', true, ctrl_m, false}, win, ctx_stack);
+        REQUIRE(r1.status == KeyMatchStatus::Pending);
+        CHECK(r1.consumed());
+        CHECK(reg.has_pending_chords());
+        CHECK(reg.format_pending_chords() == "ctrl-k");
+        REQUIRE(comment_hits == 0);
+        CHECK(uncomment_hits == 0);
+
+        // Bare modifier keydown between chords must NOT clear pending chord prefix
+        KeyMatchResult r_mod = reg.match_key_chain(KeyEvent{key::Control, true, ctrl_m, false}, win, ctx_stack);
+        CHECK(r_mod.status == KeyMatchStatus::None);
+        CHECK(reg.has_pending_chords());
+
+        // Chord 2: Ctrl+C completes the sequence and dispatches `editor::comment_line`
+        KeyMatchResult r2 = reg.match_key_chain(KeyEvent{'C', true, ctrl_m, false}, win, ctx_stack);
+        REQUIRE(r2.status == KeyMatchStatus::Dispatched);
+        CHECK(r2.action == "editor::comment_line");
+        CHECK(!reg.has_pending_chords());
+        CHECK(comment_hits == 1);
+
+        // Escape while pending cancels the sequence cleanly and consumes Escape
+        CHECK(reg.match_key_chain(KeyEvent{'K', true, ctrl_m, false}, win, ctx_stack).status == KeyMatchStatus::Pending);
+        KeyMatchResult r_esc = reg.match_key_chain(KeyEvent{key::Escape, true, {}, false}, win, ctx_stack);
+        REQUIRE(r_esc.status == KeyMatchStatus::Cancelled);
+        CHECK(r_esc.consumed());
+        CHECK(!reg.has_pending_chords());
+
+        // Timeout expiration resets stale pending chord automatically
+        reg.set_chord_timeout_ms(10);
+        CHECK(reg.match_key_chain(KeyEvent{'K', true, ctrl_m, false}, win, ctx_stack).status == KeyMatchStatus::Pending);
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        // Now 'G' starts fresh as chord 1 of "g g" instead of failing as "ctrl-k g"
+        KeyMatchResult rg1 = reg.match_key_chain(KeyEvent{'G', true, {}, false}, win, ctx_stack);
+        REQUIRE(rg1.status == KeyMatchStatus::Pending);
+        CHECK(reg.format_pending_chords() == "g");
+        KeyMatchResult rg2 = reg.match_key_chain(KeyEvent{'G', true, {}, false}, win, ctx_stack);
+        REQUIRE(rg2.status == KeyMatchStatus::Dispatched);
+        CHECK(quick_g_hits == 1);
+    }
+
+    // 2) Boolean context predicates (`&&`, `||`, `!`, `==`, `!=`, `>`) + single-key studio shortcuts & `unbind`
+    {
+        ActionRegistry reg;
+        std::string last_action;
+
+        reg.bind_key(KeyBinding("b", "tool::brush", "Canvas && !TextEditing && !Modal"));
+        reg.bind_key(KeyBinding("[", "brush::shrink", "Canvas && !TextEditing"));
+        reg.bind_key(KeyBinding("]", "brush::grow", "Canvas && !TextEditing"));
+        reg.bind_key(KeyBinding("m", "mask::invert", "Workspace > Canvas && (mode == mask || mode == stencil) && lock != true"));
+
+        reg.on_action("tool::brush", [&](Window&) { last_action = "brush"; });
+        reg.on_action("brush::shrink", [&](Window&) { last_action = "shrink"; });
+        reg.on_action("brush::grow", [&](Window&) { last_action = "grow"; });
+        reg.on_action("mask::invert", [&](Window&) { last_action = "mask_invert"; });
+
+        const std::vector<KeyContext> canvas_paint = {
+            KeyContext("Workspace Modal"),
+            KeyContext("Canvas !Modal mode=mask lock=false")
+        };
+        // Inner `!Modal` clears outer `Modal`; `b`, `[`, `]`, and `m` all match!
+        REQUIRE(reg.handle_key_chain(KeyEvent{'B', true, {}, false}, win, canvas_paint));
+        CHECK(last_action == "brush");
+        REQUIRE(reg.handle_key_chain(KeyEvent{key::BracketLeft, true, {}, false}, win, canvas_paint));
+        CHECK(last_action == "shrink");
+        REQUIRE(reg.handle_key_chain(KeyEvent{key::BracketRight, true, {}, false}, win, canvas_paint));
+        CHECK(last_action == "grow");
+        REQUIRE(reg.handle_key_chain(KeyEvent{'M', true, {}, false}, win, canvas_paint));
+        CHECK(last_action == "mask_invert");
+
+        // Focusing an inner numeric input pushes `TextEditing`: single-key tool shortcuts yield immediately
+        std::vector<KeyContext> numeric_focused = canvas_paint;
+        numeric_focused.emplace_back("TextEditing");
+        last_action.clear();
+        CHECK(!reg.handle_key_chain(KeyEvent{'B', true, {}, false}, win, numeric_focused));
+        CHECK(!reg.handle_key_chain(KeyEvent{key::BracketLeft, true, {}, false}, win, numeric_focused));
+        CHECK(last_action.empty());
+
+        // `unbind_key` disables default shortcut at same/inner scope; subsequent user binding re-binds it
+        reg.unbind_key("b", "Canvas");
+        KeyMatchResult unb = reg.match_key_chain(KeyEvent{'B', true, {}, false}, win, canvas_paint);
+        REQUIRE(unb.status == KeyMatchStatus::Unbound);
+        CHECK(!unb.consumed());
+
+        reg.on_action("tool::airbrush", [&](Window&) { last_action = "airbrush"; });
+        reg.bind_key(KeyBinding("b", "tool::airbrush", "Canvas"));
+        REQUIRE(reg.handle_key_chain(KeyEvent{'B', true, {}, false}, win, canvas_paint));
+        CHECK(last_action == "airbrush");
+    }
+
+    // 3) Explicit `tab_index` focus ordering (`> 0` ascending -> `0` in tree order -> `< 0` click-only)
+    {
+        FocusHandle fh_second = win.create_focus_handle().tab_index(2);
+        FocusHandle fh_click_only = win.create_focus_handle().tab_index(-1);
+
+        auto root = div().flex().flex_row().w(400).h(80)
+            .child(div().id("zero-first").tab_stop(true).w(40).h(30))
+            .child(div().track_focus(fh_click_only).role(Role::Panel).aria_label("Canvas Host").w(40).h(30))
+            .child(div().track_focus(fh_second).w(40).h(30))
+            .child(div().id("pos-1a").tab_index(1).w(40).h(30))
+            .child(div().id("zero-second").tab_index(0).w(40).h(30))
+            .child(div().id("pos-1b").tab_index(1).w(40).h(30));
+
+        LayoutTree layout;
+        LayoutContext lcx{layout, nullptr, 1.0f};
+        LayoutNodeId rid = root.request_layout(kInvalidLayoutNode, lcx);
+        layout.compute(rid, {400, 80});
+
+        HitboxRegistry hitboxes;
+        PrepaintContext pcx{layout, hitboxes, {-10.0f, -10.0f}, 0, fh_click_only.id, true, {0, 0, 400, 80}};
+        root.prepaint(layout.bounds(rid), win, pcx);
+
+        const Hitbox* neg_hb = hitboxes.find_by_id(fh_click_only.id);
+        CHECK(neg_hb != nullptr);
+        CHECK(neg_hb->is_click_focusable());
+        CHECK(!neg_hb->is_sequential_tab_stop());
+        CHECK(neg_hb->tab_index == -1);
+
+        const std::vector<uint64_t> expected_order = {
+            element_id("pos-1a"),
+            element_id("pos-1b"),
+            fh_second.id,
+            element_id("zero-first"),
+            element_id("zero-second")
+        };
+        CHECK(hitboxes.tab_order() == expected_order);
+
+        uint64_t cur = 0;
+        for (uint64_t expected_id : expected_order) {
+            cur = hitboxes.next_focus_id(cur, false);
+            CHECK(cur == expected_id);
+        }
+        // Wrap around forward & backward
+        CHECK(hitboxes.next_focus_id(expected_order.back(), false) == expected_order.front());
+        CHECK(hitboxes.next_focus_id(expected_order.front(), true) == expected_order.back());
+
+        auto a11y = build_accessibility_tree(hitboxes, fh_click_only.id);
+        bool saw_neg_a11y = false;
+        for (const auto& n : a11y) {
+            if (n.id == fh_click_only.id) {
+                saw_neg_a11y = true;
+                REQUIRE(n.focusable);
+                REQUIRE(!n.tab_stop);
+                REQUIRE(n.tab_index == -1);
+                CHECK(n.focused);
+            }
+        }
+        CHECK(saw_neg_a11y);
+    }
+
+    // 4) Outbound OS file drag (`on_drag_files` lazy 4 DIP hysteresis + `Window::start_file_drag`)
+    {
+        int generator_runs = 0;
+        ExternalDragResult callback_result = ExternalDragResult::Unsupported;
+
+        auto root = div().w(200).h(100)
+            .child(
+                div().id("layer-export-chip").w(120).h(36)
+                    .on_drag_files(
+                        [&](const DragStartEvent&, Window&) -> FileDragOptions {
+                            ++generator_runs;
+                            return FileDragOptions{
+                                {"/tmp/layer_albedo.png", "/tmp/layer_normal.png"},
+                                "2 Exported Layers",
+                                true
+                            };
+                        },
+                        [&](ExternalDragResult res, Window&) {
+                            callback_result = res;
+                        }
+                    )
+            );
+
+        LayoutTree layout;
+        LayoutContext lcx{layout, nullptr, 1.0f};
+        LayoutNodeId rid = root.request_layout(kInvalidLayoutNode, lcx);
+        layout.compute(rid, {200, 100});
+
+        HitboxRegistry hitboxes;
+        PrepaintContext pcx{layout, hitboxes, {20.0f, 15.0f}, 0, 0, false, {0, 0, 200, 100}};
+        root.prepaint(layout.bounds(rid), win, pcx);
+
+        DragController& dc = win.drag_controller();
+        dc.handle_mouse_down({20.0f, 15.0f}, {}, hitboxes);
+        // Sub-hysteresis movement (2 DIPs < 4 DIPs): lazy file export must NOT trigger yet!
+        CHECK(!dc.handle_mouse_move({22.0f, 15.0f}, true, {}, hitboxes, win));
+        REQUIRE(generator_runs == 0);
+        CHECK(win.external_drag_calls_ == 0);
+
+        // Crossing 4 DIP hysteresis triggers lazy export once and hands off directly to OS drag
+        CHECK(dc.handle_mouse_move({28.0f, 15.0f}, true, {}, hitboxes, win));
+        CHECK(generator_runs == 1);
+        CHECK(win.external_drag_calls_ == 1);
+        CHECK(!dc.is_dragging());
+        CHECK(win.last_file_drag_.paths.size() == 2);
+        CHECK(win.last_file_drag_.paths[0] == "/tmp/layer_albedo.png");
+        CHECK(win.last_file_drag_.allow_move);
+        CHECK(callback_result == ExternalDragResult::Copied);
+
+#ifdef _WIN32
+        // Exercise Win32 OLE CF_HDROP IDataObject + IDropSource + DoDragDrop path on headless Windows
+        WindowOptions wopts{};
+        wopts.width = 160;
+        wopts.height = 120;
+        wopts.backend = PreferredBackend::Software;
+        UiSurface surf;
+        if (surf.create_standalone(wopts, [](Window&) -> ElementPtr {
+                return div().size_full().into_any();
+            })) {
+            ExternalDragResult wres = surf.window()->start_file_drag({"C:/temp/test_layer.png"});
+            CHECK((wres == ExternalDragResult::Cancelled || wres == ExternalDragResult::Copied));
+        }
+#endif
+    }
+}
+
+
