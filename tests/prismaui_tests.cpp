@@ -2548,6 +2548,88 @@ void test_cpp20_retained_tree_zero_copy_canvas_and_shared_device() {
 #endif
 }
 
+void test_thorvg_svg_and_lottie_vector_cache() {
+    if (!has_vector_rasterizer()) return;
+
+    SoftwareBackend backend;
+    backend.resize(128, 128);
+    HeadlessWindow win(backend);
+    VectorCache cache(backend.gpu(), 16);
+
+    const std::string svg_markup =
+        R"(<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">)"
+        R"(<rect x="0" y="0" width="64" height="64" fill="#2288FF"/>)"
+        R"(<circle cx="32" cy="32" r="16" fill="#FF3344"/>)"
+        R"(</svg>)";
+
+    auto render_vec = [&](Element&& elem) {
+        LayoutTree layout;
+        LayoutContext lcx{layout};
+        auto root_id = elem.request_layout(kInvalidLayoutNode, lcx);
+        layout.compute(root_id, {128, 128});
+        Scene sc;
+        sc.clear({0, 0, 128, 128});
+        PaintContext pcx{layout, backend.gpu(), 1.0f, {}};
+        pcx.vectors = &cache;
+        elem.paint(layout.bounds(root_id), sc, pcx);
+        backend.invalidate_all();
+        backend.render(sc, rgb(0x101010), 1.0f);
+    };
+
+    // 1) First render rasterizes SVG once at physical 64x64
+    render_vec(svg_string("badge-svg", svg_markup).size(64));
+    CHECK(cache.rasterize_count() == 1);
+    uint32_t corner_px = backend.pixel_bgra(6, 6);
+    uint32_t center_px = backend.pixel_bgra(32, 32);
+    CHECK(((corner_px >> 0) & 0xFFu) > 220);  // Blue background (#2288FF)
+    CHECK(((center_px >> 16) & 0xFFu) > 220); // Red circle (#FF3344)
+
+    // 2) Second render hits GPU texture cache with ZERO extra CPU rasterizations
+    render_vec(svg_string("badge-svg", svg_markup).size(64));
+    CHECK(cache.rasterize_count() == 1);
+
+    // 3) Real Lottie JSON animation: green box sliding from x=16 (frame 0) to x=48 (frame 30)
+    const std::string lottie_json = R"JSON({
+        "v":"5.7.4","fr":60,"ip":0,"op":60,"w":64,"h":64,"nm":"Slide","ddd":0,"assets":[],
+        "layers":[{
+            "ddd":0,"ind":1,"ty":4,"nm":"Box","sr":1,
+            "ks":{
+                "o":{"a":0,"k":100},
+                "r":{"a":0,"k":0},
+                "p":{"a":1,"k":[
+                    {"t":0,"s":[16,32,0],"e":[48,32,0]},
+                    {"t":30,"s":[48,32,0]}
+                ]},
+                "a":{"a":0,"k":[0,0,0]},
+                "s":{"a":0,"k":[100,100,100]}
+            },
+            "shapes":[
+                {"ty":"rc","p":{"a":0,"k":[0,0]},"s":{"a":0,"k":[20,20]},"r":{"a":0,"k":0}},
+                {"ty":"fl","c":{"a":0,"k":[0.1,0.9,0.2,1]},"o":{"a":0,"k":100}}
+            ],
+            "ip":0,"op":60,"st":0
+        }]
+    })JSON";
+
+    std::span<const uint8_t> lot_span(
+        reinterpret_cast<const uint8_t*>(lottie_json.data()), lottie_json.size());
+    VectorAssetInfo info = cache.probe("slide-lot", lot_span, VectorFormat::Lottie);
+    CHECK(info.is_animated);
+    CHECK(info.total_frames >= 59.0f);
+
+    render_vec(lottie_string("slide-lot", lottie_json, 0.0f).size(64));
+    uint32_t f0_left = backend.pixel_bgra(16, 32);
+    uint32_t f0_right = backend.pixel_bgra(48, 32);
+    CHECK(((f0_left >> 8) & 0xFFu) > 180);   // Green box at x=16 on frame 0
+    CHECK(((f0_right >> 8) & 0xFFu) < 40);   // Background at x=48 on frame 0
+
+    render_vec(lottie_string("slide-lot", lottie_json, 30.0f).size(64));
+    uint32_t f30_left = backend.pixel_bgra(16, 32);
+    uint32_t f30_right = backend.pixel_bgra(48, 32);
+    CHECK(((f30_left >> 8) & 0xFFu) < 40);   // Background at x=16 on frame 30
+    CHECK(((f30_right >> 8) & 0xFFu) > 180); // Green box moved to x=48 on frame 30
+}
+
 } // namespace
 
 int main() {
@@ -2580,9 +2662,10 @@ int main() {
     test_shaping_memory_fonts_lru_subpixel_color_and_ime();
     test_compositing_paths_vulkan_and_desktop_apis();
     test_cpp20_retained_tree_zero_copy_canvas_and_shared_device();
+    test_thorvg_svg_and_lottie_vector_cache();
 
     if (g_failed == 0) {
-        std::printf("PrismaUI tests: ALL PASSED (27/27)\n");
+        std::printf("PrismaUI tests: ALL PASSED (28/28)\n");
         return 0;
     }
     std::fprintf(stderr, "PrismaUI tests: %d FAILED\n", g_failed);
