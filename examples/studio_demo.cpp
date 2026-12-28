@@ -135,8 +135,33 @@ int run_studio_demo(PreferredBackend preferred) {
     opts.title = "PrismaUI Studio Demo";
     opts.width = 1360;
     opts.height = 820;
+    opts.min_size = Size{640.0f, 420.0f};
+    opts.decorations = WindowDecorations::ClientSide;
     opts.clear_color = Theme::dark().bg_surface;
     opts.backend = preferred;
+
+    static constexpr std::string_view kLogoSvg =
+        R"(<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">)"
+        R"(<polygon points="12,2 22,19 2,19" fill="#3B82F6"/>)"
+        R"(<polygon points="12,6 18,17 6,17" fill="#93C5FD" fill-opacity="0.75"/>)"
+        R"(</svg>)";
+    static constexpr std::string_view kMinSvg =
+        R"(<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 12">)"
+        R"(<rect x="1" y="6" width="10" height="1.2" fill="#FFFFFF"/>)"
+        R"(</svg>)";
+    static constexpr std::string_view kMaxSvg =
+        R"(<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 12">)"
+        R"(<rect x="1.5" y="1.5" width="9" height="9" fill="none" stroke="#FFFFFF" stroke-width="1.2"/>)"
+        R"(</svg>)";
+    static constexpr std::string_view kRestoreSvg =
+        R"(<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 12">)"
+        R"(<rect x="3.2" y="1.4" width="7.2" height="7.2" fill="none" stroke="#FFFFFF" stroke-width="1.1"/>)"
+        R"(<rect x="1.4" y="3.4" width="7.2" height="7.2" fill="#1E1E24" stroke="#FFFFFF" stroke-width="1.1"/>)"
+        R"(</svg>)";
+    static constexpr std::string_view kCloseSvg =
+        R"(<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 12">)"
+        R"(<path d="M2 2 L10 10 M10 2 L2 10" stroke="#FFFFFF" stroke-width="1.3" stroke-linecap="round"/>)"
+        R"(</svg>)";
 
     return run_app(opts, [&](Window& win) -> ElementPtr {
         if (!actions_bound) {
@@ -155,23 +180,46 @@ int run_studio_demo(PreferredBackend preferred) {
                 }
                 w.notify();
             });
+            win.set_menus({
+                {"File", {
+                    MenuItemSpec::action("Clear Canvas", "canvas::clear"),
+                    MenuItemSpec::separator(),
+                    MenuItemSpec::action("Quit", "app::quit", "secondary-q")
+                }},
+                {"View", {
+                    MenuItemSpec::action("Reset View", "canvas::reset_view", "secondary-0"),
+                    MenuItemSpec::action("Toggle Theme", "app::toggle_theme", "secondary-t")
+                }}
+            });
         }
         const Theme theme = dark_theme ? Theme::dark() : Theme::light();
+        const bool win_focused = win.is_window_focused();
+        const bool is_max = win.is_maximized();
+        const Color caption_icon_col = win_focused ? theme.text : theme.text_muted;
 
         auto root = div()
             .flex().flex_col().size_full().bg(theme.bg_surface)
-            // Top bar with hover closure, string IDs, roles, and shortcuts
+            .border(is_max ? 0.0f : 1.0f, win_focused ? theme.border : theme.border_subtle)
+            // Custom Client-Side Titlebar (replaces OS default titlebar: drag handle, Snap Layouts, custom buttons)
             .child(
-                div().flex().flex_row().w_full().h(34)
-                    .bg_gradient_v(theme.bg_elevated, theme.bg_panel)
-                    .border_1(theme.border_subtle).px_3().items_center().gap_2()
-                    .child(div().size(14).rounded_sm().bg(theme.accent).shadow_sm())
-                    .child(text("PrismaUI Studio").size(13).bold().color(theme.text))
-                    .child(div().flex_1())
+                div().flex().flex_row().w_full().h(36)
+                    .bg(win_focused ? theme.bg_elevated : theme.bg_panel)
+                    .border_b(1.0f, theme.border_subtle)
+                    .pl(12.0f).items_center().gap_2()
+                    // Left app identity (also draggable)
+                    .child(
+                        div().flex().flex_row().items_center().gap_2().h_full()
+                            .window_control(WindowControlArea::Drag)
+                            .child(svg_string("app-logo", kLogoSvg).size(16))
+                            .child(text("PrismaUI Studio").size(13).bold().color(caption_icon_col))
+                    )
+                    // Flexible center window drag handle (double-click to maximize, Aero Snap supported)
+                    .child(div().flex_1().h_full().window_control(WindowControlArea::Drag))
+                    // Utility controls right inside the custom titlebar
                     .child(
                         div().id("theme-toggle").role(Role::Button).aria_label("Toggle dark or light theme")
                             .tab_stop(true).px_3().h(22).rounded_md()
-                            .flex().items_center().justify_center()
+                            .flex().flex_row().items_center().justify_center()
                             .bg(theme.bg_control).border_1(theme.border)
                             .hover([&](StyleRef& s) { s.bg(theme.bg_hover).border_color(theme.border_strong); })
                             .transition().cursor_pointer()
@@ -182,11 +230,35 @@ int run_studio_demo(PreferredBackend preferred) {
                             })
                     )
                     .child(
-                        div().id("backend-badge").px_3().h(22).rounded_md()
-                            .flex().items_center().justify_center()
+                        div().id("backend-badge").px_3().h(22).rounded_md().mr(8.0f)
+                            .flex().flex_row().items_center().justify_center()
                             .bg(theme.bg_control).border_1(theme.border_subtle)
                             .text_size(11).text_color(theme.text_muted)
                             .child(win.gpu().backend_name())
+                    )
+                    // Custom Window Caption Controls (Minimize / Maximize with Win11 Snap Layouts / Close)
+                    .child(
+                        div().id("win-minimize").role(Role::Button).aria_label("Minimize")
+                            .w(44).h_full().flex().flex_row().items_center().justify_center()
+                            .hover_bg(theme.bg_hover).transition_fast()
+                            .child(svg_string("cap-min", kMinSvg).size(11).tint(caption_icon_col))
+                            .on_click([](ClickEvent&, Window& w) { w.minimize_window(); })
+                    )
+                    .child(
+                        div().id("win-maximize").role(Role::Button).aria_label(is_max ? "Restore" : "Maximize")
+                            .window_control(WindowControlArea::Maximize)
+                            .w(44).h_full().flex().flex_row().items_center().justify_center()
+                            .hover_bg(theme.bg_hover).transition_fast()
+                            .child(svg_string(is_max ? "cap-restore" : "cap-max", is_max ? kRestoreSvg : kMaxSvg)
+                                       .size(11).tint(caption_icon_col))
+                            .on_click([](ClickEvent&, Window& w) { w.toggle_maximize_window(); })
+                    )
+                    .child(
+                        div().id("win-close").role(Role::Button).aria_label("Close")
+                            .w(46).h_full().flex().flex_row().items_center().justify_center()
+                            .hover_bg(rgb(0xC42B1C)).transition_fast()
+                            .child(svg_string("cap-close", kCloseSvg).size(11).tint(caption_icon_col))
+                            .on_click([](ClickEvent&, Window& w) { w.quit(); })
                     )
             )
             // Main 3-column studio workspace (Left Panel | Splitter | Custom Canvas | Splitter | Right Panel)
