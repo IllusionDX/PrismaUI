@@ -4,7 +4,8 @@ namespace pui::gl3_shaders {
 
 // Pure GLSL 1.30 (OpenGL 3.0+) shaders shared across Windows (WGL) and Linux (GLX/EGL).
 // Supports dual nested rounded SDF clip intersection, premultiplied vs straight alpha textures,
-// 4-corner SDF quads, analytical shadows, IGN micro-dither, and median-of-3 MSDF icons.
+// 4-corner SDF quads, outer & inset analytical shadows, IGN micro-dither, median-of-3 MSDF icons,
+// and anti-aliased vector triangle meshes (`PathBuilder`).
 
 inline constexpr const char* kQuadVS = R"GLSL(
 #version 130
@@ -99,7 +100,30 @@ void main() {
     float clipA = roundedClipAlpha(vScreenPx);
     if (clipA <= 0.001) discard;
 
+    if (vParams.z > 1.5) {
+        // Inset analytical shadow (vParams.z == 2.0, vParams.x == spread_px, vParams.y == blur_px)
+        vec2 outerHalf = vRect.zw * 0.5;
+        vec2 outerCenter = vRect.xy + outerHalf;
+        float dOuter = sdRoundedBox4(vScreenPx - outerCenter, outerHalf, vRadii);
+        float outerMask = clamp(0.5 - dOuter / 0.75, 0.0, 1.0);
+        if (outerMask <= 0.001) discard;
+        float t = 1.0;
+        if (vInnerRect.z > 0.0 && vInnerRect.w > 0.0) {
+            vec2 cavHalf = vInnerRect.zw * 0.5;
+            vec2 cavCenter = vInnerRect.xy + cavHalf;
+            vec4 cavRadii = max(vRadii - vec4(vParams.x), vec4(0.0));
+            float dCav = sdRoundedBox4(vScreenPx - cavCenter, cavHalf, cavRadii);
+            float sigma = max(0.5, vParams.y * 0.5);
+            t = clamp(0.5 + 0.5 * tanh(dCav / (sigma * 1.15)), 0.0, 1.0);
+        }
+        float alpha = vBgStart.a * t * outerMask * clipA;
+        if (alpha <= 0.001) discard;
+        oColor = vec4(vBgStart.rgb * alpha, alpha);
+        return;
+    }
+
     if (vParams.z > 0.5) {
+        // Outer analytical drop shadow (vParams.z == 1.0)
         vec2 halfSize = vInnerRect.zw * 0.5;
         vec2 center = vInnerRect.xy + halfSize;
         float d = sdRoundedBox4(vScreenPx - center, halfSize, vRadii);
@@ -321,6 +345,57 @@ void main() {
     float cov = clamp(max(0.5, uThickness * 0.5) + 0.5 - dist, 0.0, 1.0) * uColor.a * clipA;
     if (cov <= 0.001) discard;
     oColor = vec4(uColor.rgb * cov, cov);
+}
+)GLSL";
+
+inline constexpr const char* kMeshVS = R"GLSL(
+#version 130
+in vec2 aPos;
+in vec4 aColor;
+uniform vec2 uViewport;
+out vec2 vScreenPx;
+out vec4 vColor;
+void main() {
+    vec2 ndc = vec2((aPos.x / uViewport.x) * 2.0 - 1.0, 1.0 - (aPos.y / uViewport.y) * 2.0);
+    gl_Position = vec4(ndc, 0.0, 1.0);
+    vScreenPx = aPos;
+    vColor = aColor;
+}
+)GLSL";
+
+inline constexpr const char* kMeshFS = R"GLSL(
+#version 130
+in vec2 vScreenPx;
+in vec4 vColor;
+uniform vec4 uClipRect;
+uniform vec4 uClipRadii;
+uniform vec4 uOuterClipRect;
+uniform vec4 uOuterClipRadii;
+out vec4 oColor;
+
+float sdRoundedBox4(vec2 p, vec2 b, vec4 r) {
+    vec2 rr = (p.x > 0.0) ? r.xy : r.zw;
+    float rad = (p.y > 0.0) ? rr.y : rr.x;
+    rad = min(rad, min(b.x, b.y));
+    vec2 q = abs(p) - b + rad;
+    return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - rad;
+}
+
+float singleClipAlpha(vec2 screenPx, vec4 crect, vec4 cradii) {
+    float maxR = max(max(cradii.x, cradii.y), max(cradii.z, cradii.w));
+    if (maxR <= 0.25) return 1.0;
+    vec2 halfSize = crect.zw * 0.5;
+    vec2 center = crect.xy + halfSize;
+    float d = sdRoundedBox4(screenPx - center, halfSize, cradii);
+    return clamp(0.5 - d / 0.75, 0.0, 1.0);
+}
+
+void main() {
+    float clipA = singleClipAlpha(vScreenPx, uClipRect, uClipRadii) *
+                  singleClipAlpha(vScreenPx, uOuterClipRect, uOuterClipRadii);
+    float a = vColor.a * clipA;
+    if (a <= 0.001) discard;
+    oColor = vec4(vColor.rgb * a, a);
 }
 )GLSL";
 

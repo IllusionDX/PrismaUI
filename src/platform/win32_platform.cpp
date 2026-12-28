@@ -6,6 +6,7 @@
 #include "../gfx/d3d11_backend.h"
 #include "../gfx/gl3_backend.h"
 #include "../gfx/software_backend.h"
+#include "../gfx/vulkan_backend.h"
 #include "dwrite_rasterizer.h"
 #include "win32_window.h"
 
@@ -17,18 +18,28 @@ std::unique_ptr<PlatformWindow> create_platform_window() {
 
 std::unique_ptr<Renderer> create_platform_renderer(PlatformWindow& window, PreferredBackend preferred) {
     HWND hwnd = static_cast<HWND>(window.native_handle());
+    if (preferred == PreferredBackend::Vulkan) {
+        auto vk = std::make_unique<VulkanBackend>();
+        if (vk->initialize_win32(GetModuleHandleW(nullptr), hwnd, window.phys_width(), window.phys_height())) {
+            return vk;
+        }
+    }
     if (preferred == PreferredBackend::OpenGL3) {
         auto gl3 = std::make_unique<GL3Backend>();
         if (gl3->initialize(hwnd, window.phys_width(), window.phys_height())) {
             return gl3;
         }
     }
-    if (preferred == PreferredBackend::Auto || preferred == PreferredBackend::D3D11) {
+    if (preferred == PreferredBackend::Auto || preferred == PreferredBackend::D3D11 || preferred == PreferredBackend::Vulkan) {
         auto d3d = std::make_unique<D3D11Backend>();
         if (d3d->initialize(hwnd, window.phys_width(), window.phys_height())) {
             return d3d;
         }
         if (preferred == PreferredBackend::Auto) {
+            auto vk = std::make_unique<VulkanBackend>();
+            if (vk->initialize_win32(GetModuleHandleW(nullptr), hwnd, window.phys_width(), window.phys_height())) {
+                return vk;
+            }
             auto gl3 = std::make_unique<GL3Backend>();
             if (gl3->initialize(hwnd, window.phys_width(), window.phys_height())) {
                 return gl3;

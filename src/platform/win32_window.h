@@ -15,6 +15,7 @@ public:
     Win32Window();
     ~Win32Window() override;
 
+    void configure_window_style(WindowDecorations decorations, WindowKind kind, bool always_on_top) override;
     bool create_toplevel(const std::string& title, int dip_w, int dip_h,
                          PlatformWindowCallbacks cbs) override;
     bool create_embedded(void* native_parent, int dip_w, int dip_h,
@@ -22,8 +23,12 @@ public:
     void set_bounds(int dip_w, int dip_h) override;
     void show() override;
     void close() override;
+    void minimize() override;
+    void toggle_maximize() override;
+    void start_system_move() override;
     void set_cursor(CursorKind kind) override;
     void set_capture(bool capture) override;
+    void set_pointer_lock(bool locked) override;
     void set_wintab_enabled(bool enabled) override;
     void set_text_input_rect(Rect cursor_dip) override;
     void invalidate() override;
@@ -37,6 +42,7 @@ public:
     bool is_embedded() const override { return is_child_; }
 
     WindowAppearance appearance() const override;
+    std::vector<MonitorInfo> monitors() const override;
     std::string clipboard_text() const override;
     void set_clipboard_text(std::string_view text) const override;
 
@@ -71,6 +77,10 @@ private:
     Vec2 last_mouse_{};
     bool has_last_mouse_ = false;
     Rect ime_cursor_rect_{};
+    WindowDecorations decorations_ = WindowDecorations::ServerSide;
+    WindowKind kind_ = WindowKind::Normal;
+    bool always_on_top_ = false;
+    POINT pointer_lock_anchor_screen_{};
     PlatformWindowCallbacks cbs_{};
 };
 

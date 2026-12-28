@@ -89,6 +89,24 @@ void main() {
                   singleClipAlpha(vScreenPx, uOuterClipRect, uOuterClipRadii);
     if (clipA <= 0.001) discard;
 
+    if (vParams.z > 1.5) {
+        vec2 ohs = vRect.zw * 0.5;
+        float dOuter = sdRoundedBox4(vScreenPx - (vRect.xy + ohs), ohs, vRadii);
+        float outerMask = clamp(0.5 - dOuter / 0.75, 0.0, 1.0);
+        if (outerMask <= 0.001) discard;
+        float t = 1.0;
+        if (vInnerRect.z > 0.0 && vInnerRect.w > 0.0) {
+            vec2 chs = vInnerRect.zw * 0.5;
+            vec4 cRad = max(vRadii - vec4(vParams.x), vec4(0.0));
+            float dCav = sdRoundedBox4(vScreenPx - (vInnerRect.xy + chs), chs, cRad);
+            float sigma = max(0.5, vParams.y * 0.5);
+            t = clamp(0.5 + 0.5 * tanh(dCav / (sigma * 1.15)), 0.0, 1.0);
+        }
+        float alpha = vBgStart.a * t * outerMask * clipA;
+        if (alpha <= 0.001) discard;
+        oColor = vec4(vBgStart.rgb * alpha, alpha);
+        return;
+    }
     if (vParams.z > 0.5) {
         vec2 halfSize = vInnerRect.zw * 0.5;
         float d = sdRoundedBox4(vScreenPx - (vInnerRect.xy + halfSize), halfSize, vRadii);
@@ -660,21 +678,33 @@ void WebGL2Backend::render(const Scene& scene, Color clear_color, float dpi_scal
                 const auto& s = cmd.shadow;
                 float blur = std::max(0.0f, s.shadow.blur * dpi_scale);
                 float spread = s.shadow.spread * dpi_scale;
-                float pad = blur * 2.0f + 2.0f;
-                float ix = (s.bounds.x + s.shadow.offset.x) * dpi_scale - spread;
-                float iy = (s.bounds.y + s.shadow.offset.y) * dpi_scale - spread;
-                float iw = std::max(1.0f, s.bounds.w * dpi_scale + spread * 2.0f);
-                float ih = std::max(1.0f, s.bounds.h * dpi_scale + spread * 2.0f);
-                float rect[4] = {ix - pad, iy - pad, iw + pad * 2.0f, ih + pad * 2.0f};
-                float inner[4] = {ix, iy, iw, ih};
                 float bg0[4] = {s.shadow.color.r, s.shadow.color.g, s.shadow.color.b, s.shadow.color.a};
                 float zero4[4] = {0, 0, 0, 0};
-                float rad[4] = {std::max(0.0f, s.corner_radii.tr * dpi_scale + spread),
-                                std::max(0.0f, s.corner_radii.br * dpi_scale + spread),
-                                std::max(0.0f, s.corner_radii.tl * dpi_scale + spread),
-                                std::max(0.0f, s.corner_radii.bl * dpi_scale + spread)};
-                float prm[4] = {0.0f, blur, 1.0f, 0.0f};
-                emit_quad_verts(rect, inner, bg0, zero4, zero4, rad, prm);
+                if (s.shadow.inset) {
+                    float rect[4] = {s.bounds.x * dpi_scale, s.bounds.y * dpi_scale, s.bounds.w * dpi_scale, s.bounds.h * dpi_scale};
+                    float inner[4] = {(s.bounds.x + s.shadow.offset.x) * dpi_scale + spread,
+                                      (s.bounds.y + s.shadow.offset.y) * dpi_scale + spread,
+                                      std::max(0.0f, s.bounds.w * dpi_scale - spread * 2.0f),
+                                      std::max(0.0f, s.bounds.h * dpi_scale - spread * 2.0f)};
+                    float rad[4] = {std::max(0.0f, s.corner_radii.tr * dpi_scale), std::max(0.0f, s.corner_radii.br * dpi_scale),
+                                    std::max(0.0f, s.corner_radii.tl * dpi_scale), std::max(0.0f, s.corner_radii.bl * dpi_scale)};
+                    float prm[4] = {spread, blur, 2.0f, 0.0f};
+                    emit_quad_verts(rect, inner, bg0, zero4, zero4, rad, prm);
+                } else {
+                    float pad = blur * 2.0f + 2.0f;
+                    float ix = (s.bounds.x + s.shadow.offset.x) * dpi_scale - spread;
+                    float iy = (s.bounds.y + s.shadow.offset.y) * dpi_scale - spread;
+                    float iw = std::max(1.0f, s.bounds.w * dpi_scale + spread * 2.0f);
+                    float ih = std::max(1.0f, s.bounds.h * dpi_scale + spread * 2.0f);
+                    float rect[4] = {ix - pad, iy - pad, iw + pad * 2.0f, ih + pad * 2.0f};
+                    float inner[4] = {ix, iy, iw, ih};
+                    float rad[4] = {std::max(0.0f, s.corner_radii.tr * dpi_scale + spread),
+                                    std::max(0.0f, s.corner_radii.br * dpi_scale + spread),
+                                    std::max(0.0f, s.corner_radii.tl * dpi_scale + spread),
+                                    std::max(0.0f, s.corner_radii.bl * dpi_scale + spread)};
+                    float prm[4] = {0.0f, blur, 1.0f, 0.0f};
+                    emit_quad_verts(rect, inner, bg0, zero4, zero4, rad, prm);
+                }
             }
         } else if (cmd.kind == PrimitiveKind::TextureQuad || cmd.kind == PrimitiveKind::MsdfIcon) {
             if (!quad_verts_.empty()) flush_quad_batch(q_cs);

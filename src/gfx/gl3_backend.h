@@ -68,18 +68,39 @@ private:
         float params[4];
     };
 
+    struct MeshVertex {
+        float pos[2];
+        float color[4];
+    };
+
     struct GpuTextureEntry {
         GLuint gl_id = 0;
         int width = 0;
         int height = 0;
     };
 
+    struct LayerFbo {
+        GLuint fbo = 0;
+        GLuint tex = 0;
+        int width = 0;
+        int height = 0;
+    };
+
+    struct ActiveLayer {
+        size_t pool_index = 0;
+        float opacity = 1.0f;
+        ClipStatePx parent_clip{};
+    };
+
     bool load_gl_procs();
     bool create_pipelines();
+    void destroy_layer_pool();
+    bool ensure_layer_fbo(size_t idx);
     void make_current() const;
     void bind_ui_state();
     void flush_quad_batch(const ClipStatePx& cs);
     void flush_tex_batch(const ClipStatePx& cs, GLuint tex_id, bool nearest, bool is_msdf);
+    void flush_mesh_batch(const ClipStatePx& cs);
     void emit_quad_verts(const float rect[4], const float inner_rect[4],
                          const float bg0[4], const float bg1[4],
                          const float border[4], const float radii[4], const float params[4]);
@@ -101,10 +122,12 @@ private:
     GLuint tex_prog_ = 0;
     GLuint msdf_prog_ = 0;
     GLuint line_prog_ = 0;
+    GLuint mesh_prog_ = 0;
 
     GLuint quad_vao_ = 0, quad_vbo_ = 0;
     GLuint tex_vao_ = 0, tex_vbo_ = 0;
     GLuint line_vao_ = 0, line_vbo_ = 0;
+    GLuint mesh_vao_ = 0, mesh_vbo_ = 0;
 
     GLint u_quad_viewport_ = -1, u_quad_clip_rect_ = -1, u_quad_clip_radii_ = -1;
     GLint u_quad_outer_rect_ = -1, u_quad_outer_radii_ = -1;
@@ -115,9 +138,13 @@ private:
     GLint u_line_viewport_ = -1, u_line_clip_rect_ = -1, u_line_clip_radii_ = -1;
     GLint u_line_outer_rect_ = -1, u_line_outer_radii_ = -1;
     GLint u_line_seg_ = -1, u_line_color_ = -1, u_line_thickness_ = -1;
+    GLint u_mesh_viewport_ = -1, u_mesh_clip_rect_ = -1, u_mesh_clip_radii_ = -1;
+    GLint u_mesh_outer_rect_ = -1, u_mesh_outer_radii_ = -1;
 
     std::vector<QuadVertex> quad_verts_;
     std::vector<TexVertex> tex_verts_;
+    std::vector<MeshVertex> mesh_verts_;
+    std::vector<LayerFbo> layer_pool_;
 
     uint64_t next_tex_id_ = 1;
     std::unordered_map<uint64_t, GpuTextureEntry> textures_;

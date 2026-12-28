@@ -6,6 +6,7 @@
 #include <cstring>
 
 #include "../gfx/software_backend.h"
+#include "../gfx/vulkan_backend.h"
 #if defined(PRISMAUI_HAS_GLX) || defined(PRISMAUI_HAS_EGL)
 #include "../gfx/gl3_linux_backend.h"
 #endif
@@ -23,7 +24,6 @@ namespace pui {
 
 namespace {
 
-/// Minimal null-safe fallback rasterizer if FreeType2 was not found at configure time.
 class NullFontRasterizer final : public FontRasterizer {
 public:
     FontMetrics measure_font(const FontKey& font, float) override {
@@ -63,9 +63,15 @@ std::unique_ptr<PlatformWindow> create_platform_window() {
 }
 
 std::unique_ptr<Renderer> create_platform_renderer(PlatformWindow& window, PreferredBackend preferred) {
-    (void)preferred;
 #ifdef PRISMAUI_HAS_WAYLAND
     if (auto* wl = dynamic_cast<WaylandWindow*>(&window)) {
+        if (preferred == PreferredBackend::Vulkan || preferred == PreferredBackend::Auto) {
+            auto vk = std::make_unique<VulkanBackend>();
+            if (vk->initialize_wayland(wl->wl_display_handle(), wl->wl_surface_handle(),
+                                       wl->phys_width(), wl->phys_height())) {
+                return vk;
+            }
+        }
 #ifdef PRISMAUI_HAS_EGL
         if (preferred != PreferredBackend::Software) {
             if (auto* egl_win = wl->ensure_egl_window()) {
@@ -89,6 +95,13 @@ std::unique_ptr<Renderer> create_platform_renderer(PlatformWindow& window, Prefe
 
 #ifdef PRISMAUI_HAS_X11
     if (auto* x11 = dynamic_cast<X11Window*>(&window)) {
+        if (preferred == PreferredBackend::Vulkan || preferred == PreferredBackend::Auto) {
+            auto vk = std::make_unique<VulkanBackend>();
+            if (vk->initialize_x11(x11->x11_display(), x11->x11_window(),
+                                   x11->phys_width(), x11->phys_height())) {
+                return vk;
+            }
+        }
 #ifdef PRISMAUI_HAS_GLX
         if (preferred != PreferredBackend::Software) {
             auto gl3 = std::make_unique<GL3LinuxBackend>();
@@ -106,6 +119,7 @@ std::unique_ptr<Renderer> create_platform_renderer(PlatformWindow& window, Prefe
     }
 #endif
 
+    (void)preferred;
     auto soft = std::make_unique<SoftwareBackend>(window.native_handle());
     soft->resize(window.phys_width(), window.phys_height());
     return soft;

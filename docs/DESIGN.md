@@ -1,76 +1,68 @@
 # PrismaUI — Architecture & Design
 
 ## Overview
-PrismaUI is a standalone C++17 declarative UI engine with zero external third-party dependencies. It combines a fluent C++17 element tree, a 2-pass Flexbox engine, a single-pass atomic renderer with a shared `GpuContext`, and clean cross-platform OS abstractions.
+PrismaUI is a standalone C++17 low-level declarative UI primitives engine and cross-platform OS/GPU abstraction layer with zero third-party runtime bloat in core. Rather than shipping opinionated high-level widgets, core `prismaui` provides mechanical primitives, retained state/entity reactivity, multi-script text shaping, vector paths, and hardware-accelerated compositing so applications and audio/creative plugins can build bespoke interfaces with zero global state.
 
 ## Layer Architecture
 ```
-+-------------------------------------------------------------------+
-|  User Application / Plugin (Studio Editor, VST3, Custom Widgets)  |
-+-------------------------------------------------------------------+
-|  Declarative Primitives (include/prismaui/ui/)                    |
-|  div()  |  canvas(prepaint, paint)  |  text()  |  icon()  | View  |
-+-------------------------------------------------------------------+
-|  Core Engine (100% OS-agnostic)                                   |
-|  Flexbox (2-pass) | Scene | GlyphCache | MsdfAtlas | Actions      |
-|  HitboxRegistry   | TransitionStore    | Theme     | UiSurface    |
-+-------------------------------------------------------------------+
-|  Platform & Graphics Abstractions                                 |
-|  PlatformWindow              | Renderer + GpuContext               | FontRasterizer                |
-|  [Win32 / Cocoa / X11 /      | [D3D11 / Metal / GL3 / WebGPU /     | [DirectWrite / CoreText /     |
-|   Wayland / Wasm]            |  WebGL2 / Software CPU]             |  FreeType / Wasm Canvas2D]    |
-+-------------------------------------------------------------------+
++-----------------------------------------------------------------------+
+|  User Application / Audio & Creative Plugins (20+ Coexisting Windows) |
++-----------------------------------------------------------------------+
+|  Declarative Primitives (include/prismaui/ui/)                        |
+|  div() | text() | icon() | canvas() | virtual_list() | deferred()     |
+|  anchored() | FocusHandle | use_state<T> | Entity<T> | PathBuilder    |
++-----------------------------------------------------------------------+
+|  Core Engine (100% OS-agnostic, Zero Global State / Singletons)       |
+|  FrameArena (Destructor-Safe) | StateStore (GC) | EntityStore         |
+|  2-Pass Flexbox (Wrap/Basis/Aspect) | Scene (Clips/Layers/Affine2D)   |
+|  GlyphCache (LRU Multi-Page Subpixel/Color) | MsdfAtlas | Hitboxes    |
+|  Capture/Bubble Dispatch | KeyContext | DragController | A11y Tree    |
++-----------------------------------------------------------------------+
+|  Platform & Graphics Abstractions (src/platform/, src/gfx/)           |
+|  PlatformWindow              | Renderer + GpuContext                  |
+|  [Win32 / Cocoa / X11 /      | [Vulkan 1.1 / D3D11 / Metal / GL3 /    |
+|   Wayland / Wasm]            |  WebGPU / WebGL2 / Software SIMD CPU]  |
+|  FontRasterizer + Complex Text Shaping + IME (TextInputClient)        |
+|  [DirectWrite / CoreText / HarfBuzz + FreeType + Fontconfig / Wasm]   |
++-----------------------------------------------------------------------+
 ```
 
 ## Atomic Frame Pipeline
-1. **Build**: `RenderRootFn` / `View::render(Window&)` builds the declarative element tree.
-2. **Layout**: 2-pass Flexbox (`measure_pass` + `arrange_pass`) computes `Rect` bounds, `content_height`, and out-of-flow `absolute` clamped rects.
-3. **Prepaint**: Walks tree with nested `clip_rect` and `scroll_offset`, registering Z-ordered `Hitbox`es (cursor, roles, focusable stops, mouse/wheel/key/text/dismiss handlers).
-4. **Paint**: Walks tree emitting atomic `SceneCommand`s (`Quad`, `Shadow`, `TextureQuad`, `MsdfIcon`, `Line`, `CpuFramebuffer`, `CustomGpuDraw`) with nested `push_clip`/`pop_clip`.
-5. **Render & Present**: Single-pass D3D11 (instanced FL10+ Vertex Buffers, SDF rounded rects with 4 independent radii, analytical drop shadows, IGN micro-dithered gradients, median-of-3 MSDF icons) or Software CPU backend.
-6. **Idle Sleep**: When no transitions or pending redraws exist, the loop sleeps via `PlatformWindow::wait_events()` at 0% CPU/GPU.
+1. **Build**: `RenderRootFn` / `View::render(Window&)` constructs the declarative element tree (with optional zero-heap allocation in `FrameArena` via `child_in` / `ArenaAllocator<T>`) while sweeping unused ephemeral `StateStore` slots at frame end.
+2. **Layout**: 2-pass Flexbox (`measure_pass` + `arrange_pass`) resolves `flex_basis`, percentage sizing inside `Auto` containers, multi-line `flex_wrap`, `align_self`, `align_content`, `aspect_ratio`, `left`/`top`/`right`/`bottom` anchors, 2D `content_size` scroll metrics, and O(visible) `VirtualList`.
+3. **Prepaint**: Traverses the in-flow tree followed by Z-ordered deferred `Portal` overlays (`deferred`, `anchored`), tracking nested clips, 2D scroll offsets, hierarchical `key_context` stacks, CSD `WindowControlArea` regions, semantic `AccessibilityNode` roles, and interactive `Hitbox`es.
+4. **Paint**: Emits atomic `SceneCommand`s (`Quad`, `Shadow` outer & inset, `TextureQuad`, `MsdfIcon`, `Line`, `TriangleMesh`, `CpuFramebuffer`, `PushLayer`/`PopLayer`, `CustomGpuDraw`) with dual nested rounded SDF clipping, per-side borders, and `Affine2D` transform stacks.
+5. **Render & Present**: Executes the display list in a single atomic pass on Vulkan 1.1 (`VkSwapchainKHR` / headless), D3D11 (FL10_0+ instanced VBs), Metal, OpenGL 3.0+ (WGL/GLX/EGL), WebGPU, WebGL2, or SSE2 SIMD Software CPU with dirty-rect partial presentation.
+6. **Idle Sleep**: When no exponential-damping transitions or queued redraws are active, `App::run()` multiplexes all open windows via OS wait primitives (`MsgWaitForMultipleObjects` / POSIX `poll()` over X11, Wayland, and wakeup pipes) at 0% CPU/GPU.
 
-## Current Roadmap
+## Implemented Architecture Waves
 
-### Priority 1 — Instanced Batching for Text & MSDF Icons (D3D11)
-- [x] Batch contiguous `TextureQuad` commands (same SRV, sampler, scissor) into a single `DrawInstanced` call via classic FL10+ per-instance Vertex Buffer.
-- [x] Batch contiguous `MsdfIcon` commands (same SRV, scissor) into a single `DrawInstanced` call.
+### Wave 1 — Cross-Platform Build Integrity, Dual Rounded SDF Clipping & Safe OS Process Isolation
+- [x] Dual nested rounded SDF clipping (`clip_rect`/`clip_radii` + `outer_clip_rect`/`outer_clip_radii`) across all GPU shaders and Software CPU rasterizer.
+- [x] Topmost Z-order `:hover` resolution honoring `HitboxBehavior::BlockMouse` overlays, automatic structural sibling IDs, and exact sub-rect partial texture updates (`update_rgba8_texture` stride/offset).
+- [x] Safe POSIX `fork()` + `execvp()` native Linux file dialogs (`zenity`/`kdialog` with zero shell interpolation) and multi-window `poll()` event multiplexing across N concurrent X11/Wayland surfaces.
 
-### Priority 2 — Cross-Platform `PlatformWindow` / `Window` Completions
-- [x] Thread-safe `post_to_ui(fn)` + `PlatformWindow::wake_event_loop()` for audio/worker threads.
-- [x] OS Drag & Drop (`on_file_drop(std::vector<std::string>)`) behind `PlatformWindow`.
-- [x] Native file dialogs (`open_file_dialog`, `save_file_dialog`) behind `PlatformWindow`.
+### Wave 2 — Arena Destructors, Retained State, Reactive Entities, FocusHandles & Capture/Bubble
+- [x] Destructor-safe `FrameArena` (`std::pmr`-style LIFO destructor chain for non-trivially-destructible objects, `ArenaAllocator<T>`, `make_arena_element<T>`, `div().child_in(arena, ...)`).
+- [x] Per-window `StateStore` (`window.use_state<T>`, `use_persisted_state<T>`) with automatic end-of-frame mark-and-sweep garbage collection of unmounted element states.
+- [x] Generational `EntityStore` (`Entity<T>`, `create_entity`, `read_entity`, `update_entity`, `notify_entity`, `observe`/`unobserve`) for decoupled model-to-view reactivity.
+- [x] Explicit `FocusHandle`, `track_focus`, `on_focus`/`on_blur`, hierarchical `key_context` matching on `KeyBinding`, and 2-phase `Capture` -> `Bubble` mouse/wheel/key propagation with `stop_propagation()`.
 
-### Priority 3 — Multi-Window `App` & Low-Level Text Primitives
-- [x] `App` event loop managing N `UiSurface` instances concurrently with shared idle sleep.
-- [x] `TextLayout::hit_test_x(float x)` (byte offset mapping per glyph for userland text editors).
-- [x] `GlyphCache::layout_text_wrapped(...)` & `layout_text_elided(...)` + DirectWrite font fallback chain.
+### Wave 3 — Full Flexbox Engine, Virtualization, Deferred Portals & Typed Drag-and-Drop
+- [x] Complete Flexbox layout: `flex_basis` (`px`, `%`, `auto`, `content`), percentage resolution, `FlexWrap::Wrap`, `AlignSelf`, `AlignContent`, `aspect_ratio`, `right`/`bottom` offsets, horizontal + 2D scrolling (`overflow_x_scroll`, `overflow_scroll`, `content_size`).
+- [x] `virtual_list(id, count, item_extent, builder)` with uniform and variable item heights, overscan windowing, and `ScrollHandle::scroll_to_item`.
+- [x] `deferred(child, priority)` and `anchored(child)` out-of-tree portal layers escaping ancestor `overflow_hidden` clips while hit-testing above underlying content and Auto-clamping to the viewport.
+- [x] Per-window typed internal Drag & Drop (`DragPayload`, `div().draggable<T>(...)`, `on_drag`, `on_drag_over`, `on_drop`, `drag_over_bg`, `drag_over_border`, and automatic cursor ghost overlay).
 
-### Priority 4 — Visual & Native Behavior Polish
-- [x] Premultiplied alpha pipeline in D3D11, OpenGL 3.0+, and Software backends (eliminates dark edge halos).
-- [x] Rounded SDF clipping (`Scene::push_clip(Rect, Corners)`) across D3D11, OpenGL 3.0+, and Software backends.
-- [x] Dynamic per-monitor DPI cache invalidation (`WM_DPICHANGED`), keyboard-only `:focus-visible`, and capture-locked native cursors.
-- [x] SSE2 SIMD span rasterizer + automatic dirty-rect partial present (Win32 GDI `BitBlt`, X11 `XPutImage`, Wayland `wl_shm`).
+### Wave 4 — Complex Text Shaping, In-Memory Fonts, Multi-Page Subpixel/Color Atlas & IME
+- [x] Multi-script text shaping (`HarfBuzz + FreeType` on Linux, `IDWriteTextAnalyzer` on Windows, `CTLine` on macOS) supporting kerning, ligatures, combining marks, RTL/BiDi runs, cluster-aware `hit_test_x` / `x_for_byte_offset`, and `letter_spacing` / `tabular_nums` (`tnum`).
+- [x] Per-instance in-memory `.ttf`/`.otf` registration (`register_font_bytes`, zero temporary files or global font mutation).
+- [x] Multi-page LRU `GlyphCache` supporting grayscale (`A8`), LCD subpixel (`LCD_RGB`), and BGRA color emoji (`ColorBGRA8`) glyphs without mid-frame atlas texture thrashing.
+- [x] Cross-platform IME composition (`ImeCompositionEvent` preedit + selection + commit, `window.set_text_input_rect` routed to Win32 `ImmSetCandidateWindow`, X11 `XIC`, Wayland, and Cocoa `NSTextInputClient`).
 
-### Priority 5 — Cross-Platform Linux & OpenGL 3.0/3.1 Backends
-- [x] Windows WGL OpenGL 3.0/3.1 backend (`GL3Backend`) + shared GLSL 1.30 shaders (`src/gfx/gl3_shaders.h`).
-- [x] Linux X11 windowing (`X11Window`) with standalone + embedded VST3 child window support, wakeup `pipe()` idle sleep, DPI, cursors, clipboard, and dialogs.
-- [x] Linux Wayland windowing (`WaylandWindow`) with `xdg_wm_base`, `wl_seat` pointer/keyboard, `wl_subsurface`, `wl_shm` partial damage blit, and `wl_egl_window`.
-- [x] Linux FreeType2 + Fontconfig rasterizer (`FreeTypeFontRasterizer`) with per-instance `FT_Library`/`FcConfig` and missing-glyph fallback chain.
-- [x] Linux OpenGL 3.0/3.1 backend (`GL3LinuxBackend`) supporting GLX on X11 and EGL on Wayland, plus runtime `WAYLAND_DISPLAY` -> X11 selection in `linux_platform.cpp`.
-
-### Priority 6 — Unified Stylus/Pointer Input & Recoverable Error Handling
-- [x] Unified `PointerEvent` (`Mouse`/`Pen`/`Eraser`/`Touch`, `pressure`, `tilt_x`, `tilt_y`, `twist`, `timestamp_us`, and chronological `coalesced` high-frequency sample batches) exposed via `div().on_pointer(...)`.
-- [x] Native Windows Ink (`WM_POINTER` + `GetPointerPenInfoHistory`) + dynamic opt-in WinTab (`LoadLibraryW("wintab32.dll")` when `WindowOptions::enable_wintab = true`) with automatic synthetic mouse suppression.
-- [x] Linux X11 XInput2 (`libXi`) stylus/eraser/touch support (`pressure`, `tilt_x`, `tilt_y`, `twist`, hot-plug via `XI_HierarchyChanged`, zero duplicate core mouse events).
-- [x] Recoverable `Status` + per-instance `LogCallback` (no C++ exceptions, no global crash handlers in core) with automatic `DeviceLost` fallback from D3D11 to Software GDI.
-
-### Priority 7 — WebAssembly (Emscripten) with WebGPU & WebGL2
-- [x] `WasmWindow` (`<canvas>` mount, `requestAnimationFrame` via `PlatformWindow::run_custom_loop`, DPR scaling, mouse/wheel/touch/keyboard, Canvas2D dirty-rect fallback).
-- [x] `WasmFontRasterizer` (offscreen Canvas2D native browser font rasterizer with zero bundled font binaries).
-- [x] `WebGL2Backend` (GLSL ES 3.00) and `WebGPUBackend` (WGSL) with full SDF/MSDF/premultiplied-alpha parity and `WebGPU -> WebGL2 -> Software` automatic fallback in `wasm_platform.cpp`.
-
-### Priority 8 — Native macOS (Cocoa + CoreText + Metal)
-- [x] `CocoaWindow` (`NSWindow` + `PrismaNSView` standalone & embedded DAW `NSView*` for VST3/AU, Retina `backingScaleFactor`, `NSEventSubtypeTabletPoint` pressure/tilt/eraser, Drag & Drop, `NSPasteboard`, `NSOpenPanel`/`NSSavePanel`, `CGImage` software present).
-- [x] `CoreTextFontRasterizer` (per-instance `CTFontRef` cache, native SF Pro system UI mapping, `CTFontCreateForString` fallback chain, exact physical Retina glyph rasterization).
-- [x] `MetalBackend` (MSL shaders compiled at runtime, 4-corner SDF quads/shadows, IGN micro-dither, MSDF median-of-3, premultiplied alpha, rounded SDF clipping, `Metal -> Software` fallback in `macos_platform.mm`).
+### Wave 5 — Group Compositing, 2D Transforms, Vector Paths, Vulkan 1.1 & Desktop/Plugin APIs
+- [x] True offscreen group-opacity layers (`Scene::push_layer`/`pop_layer`, `div().layer_opacity(a)`) eliminating alpha double-bleed across Vulkan 1.1, D3D11, OpenGL 3, Metal, WebGPU, WebGL2, and Software CPU.
+- [x] 2D affine transforms (`Affine2D`, `Scene::push_transform`, `div().transform(...)`, `div().rotate(...)`), per-side border widths (`border_widths`, `border_t/r/b/l`), and analytical SDF inner shadows (`ShadowSpec::inset`, `div().shadow_inset(...)`).
+- [x] Hardware-ready vector `PathBuilder` (`move_to`, `line_to`, `quad_to`, `cubic_to`, `arc`, `arc_to`, `rect`, `rounded_rect`, `circle`, `close`) with subpixel anti-aliased fringe stroke/fill tessellation (`Miter`/`Bevel`/`Round` joins, `Butt`/`Square`/`Round` caps, `NonZero`/`EvenOdd` winding).
+- [x] Native Khronos Vulkan 1.1 backend (`VulkanBackend`, per-instance dynamic loader, precompiled SPIR-V 1.0 shaders, Win32/X11/Wayland `VkSwapchainKHR` + headless offscreen rendering & RGBA8 readback).
+- [x] Desktop & plugin windowing primitives: client-side decorations (`WindowDecorations::ClientSide`, `WindowControlArea` native resize/snap/drag on Win32/X11/Wayland), `WindowKind`, multi-monitor DPI enumeration (`monitors()`), infinite rotary knob pointer lock (`set_pointer_lock`), and semantic accessibility tree (`AccessibilityNode`, `build_accessibility_tree`).

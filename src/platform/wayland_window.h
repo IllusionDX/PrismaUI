@@ -35,6 +35,9 @@ public:
     void set_bounds(int dip_w, int dip_h) override;
     void show() override;
     void close() override;
+    void minimize() override;
+    void toggle_maximize() override;
+    void start_system_move() override;
     void set_cursor(CursorKind kind) override;
     void set_capture(bool capture) override;
     void invalidate() override;
@@ -131,6 +134,7 @@ private:
     bool is_child_ = false;
     bool anim_timer_ = false;
     bool configured_ = false;
+    bool maximized_ = false;
 
     CursorKind cursor_ = CursorKind::Default;
     uint32_t last_pointer_enter_serial_ = 0;

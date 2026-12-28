@@ -5,13 +5,14 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-option(PRISMAUI_HEADLESS_ONLY "Build PrismaUI with headless Software backend only (skip native X11/Wayland discovery)" OFF)
+option(PRISMAUI_HEADLESS_ONLY "Build PrismaUI with headless Software/Vulkan backend only (skip native X11/Wayland discovery)" OFF)
 
 add_library(prismaui STATIC
     src/input/actions.cpp
     src/input/dnd.cpp
     src/layout/flexbox.cpp
     src/gfx/msdf_atlas.cpp
+    src/gfx/path.cpp
     src/gfx/software_backend.cpp
     src/text/glyph_cache.cpp
     src/text/text_shaper.cpp
@@ -43,6 +44,7 @@ elseif (WIN32)
     target_sources(prismaui PRIVATE
         src/gfx/d3d11_backend.cpp
         src/gfx/gl3_backend.cpp
+        src/gfx/vulkan_backend.cpp
         src/platform/dwrite_rasterizer.cpp
         src/platform/win32_platform.cpp
         src/platform/win32_window.cpp
@@ -76,8 +78,10 @@ elseif (APPLE)
     )
 elseif (UNIX)
     target_sources(prismaui PRIVATE
+        src/gfx/vulkan_backend.cpp
         src/platform/linux_platform.cpp
     )
+    target_link_libraries(prismaui PUBLIC ${CMAKE_DL_LIBS})
 
     find_package(PkgConfig QUIET)
     if (PKG_CONFIG_FOUND AND NOT PRISMAUI_HEADLESS_ONLY)

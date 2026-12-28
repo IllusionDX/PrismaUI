@@ -40,6 +40,9 @@ struct WindowOptions {
     int height = 760;
     Color clear_color = rgb(0x141414);
     PreferredBackend backend = PreferredBackend::Auto;
+    WindowDecorations decorations = WindowDecorations::ServerSide;
+    WindowKind kind = WindowKind::Normal;
+    bool always_on_top = false;
     bool vsync = true;
     bool enable_wintab = false;
     LogCallback log_callback;
@@ -48,6 +51,9 @@ struct WindowOptions {
 using RenderRootFn = std::function<ElementPtr(Window&)>;
 using FileDropHandler = std::function<void(const std::vector<std::string>&, Window&)>;
 using DeviceLostHandler = std::function<void(Window&)>;
+
+/// Builds a hierarchical semantic accessibility tree from a frame's `HitboxRegistry` snapshot.
+std::vector<AccessibilityNode> build_accessibility_tree(const HitboxRegistry& hitboxes, uint64_t focused_id = 0);
 
 class Window {
 public:
@@ -63,6 +69,31 @@ public:
     virtual void capture_mouse(uint64_t hitbox_id) = 0;
     virtual void release_mouse() = 0;
     virtual uint64_t captured_hitbox() const = 0;
+
+    /// Enables/disables infinite rotary pointer lock (hides cursor and streams unbounded relative mouse deltas).
+    virtual void set_pointer_lock(bool locked) { local_pointer_locked_ = locked; }
+    virtual bool is_pointer_locked() const { return local_pointer_locked_; }
+
+    /// Native desktop window actions (used by custom CSD titlebar controls).
+    virtual void minimize_window() {}
+    virtual void toggle_maximize_window() {}
+    virtual void start_window_drag() {}
+
+    /// Enumerates connected displays with physical bounds, work area, and per-monitor DPI scale.
+    virtual std::vector<MonitorInfo> monitors() const {
+        Size vp = viewport_size();
+        float s = dpi_scale();
+        MonitorInfo m{};
+        m.name = "Primary";
+        m.bounds_px = {0.0f, 0.0f, vp.width * s, vp.height * s};
+        m.work_area_px = m.bounds_px;
+        m.dpi_scale = s;
+        m.is_primary = true;
+        return {m};
+    }
+
+    /// Returns the semantic accessibility tree built from the active frame's `Role` / `aria_label` elements.
+    virtual std::vector<AccessibilityNode> accessibility_tree() const { return {}; }
 
     virtual uint64_t focused_id() const { return local_focused_id_; }
     virtual void set_focus(uint64_t id) {
@@ -188,6 +219,7 @@ protected:
     uint64_t next_focus_handle_id_ = 1;
     uint64_t local_focused_id_ = 0;
     Rect local_ime_rect_{};
+    bool local_pointer_locked_ = false;
 };
 
 inline bool FocusHandle::is_focused(const Window& window) const {

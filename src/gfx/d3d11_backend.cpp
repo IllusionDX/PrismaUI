@@ -117,6 +117,27 @@ float4 PSUber(UberVSOut inp) : SV_Target {
     float clipA = roundedClipAlpha(inp.screenPx);
     if (clipA <= 0.001) discard;
 
+    if (inp.params.z > 1.5) {
+        // Inset analytical shadow (params.z == 2.0, params.x == spread_px, params.y == blur_px)
+        float2 outerHalf = inp.rect.zw * 0.5;
+        float2 outerCenter = inp.rect.xy + outerHalf;
+        float dOuter = sdRoundedBox4(inp.screenPx - outerCenter, outerHalf, inp.radii);
+        float outerMask = saturate(0.5 - dOuter / 0.75);
+        if (outerMask <= 0.001) discard;
+        float t = 1.0;
+        if (inp.inner_rect.z > 0.0 && inp.inner_rect.w > 0.0) {
+            float2 cavHalf = inp.inner_rect.zw * 0.5;
+            float2 cavCenter = inp.inner_rect.xy + cavHalf;
+            float4 cavRadii = max(inp.radii - inp.params.xxxx, float4(0.0, 0.0, 0.0, 0.0));
+            float dCav = sdRoundedBox4(inp.screenPx - cavCenter, cavHalf, cavRadii);
+            float sigma = max(0.5, inp.params.y * 0.5);
+            t = saturate(0.5 + 0.5 * tanh(dCav / (sigma * 1.15)));
+        }
+        float alpha = inp.bg_start.a * t * outerMask * clipA;
+        if (alpha <= 0.001) discard;
+        return float4(inp.bg_start.rgb * alpha, alpha);
+    }
+
     if (inp.params.z > 0.5) {
         float2 halfSize = inp.inner_rect.zw * 0.5;
         float2 center = inp.inner_rect.xy + halfSize;
@@ -221,6 +242,36 @@ float4 PSMsdfInst(TexVSOut inp) : SV_Target {
     return float4(inp.tint.rgb * alpha, alpha);
 }
 
+struct MeshVSIn {
+    float2 pos   : MESH_POS;
+    float4 color : MESH_COLOR;
+};
+
+struct MeshVSOut {
+    float4 pos      : SV_Position;
+    float2 screenPx : TEXCOORD0;
+    float4 color    : TEXCOORD1;
+};
+
+MeshVSOut VSMesh(MeshVSIn inp) {
+    float2 ndc = float2(
+        (inp.pos.x / uViewport.x) * 2.0 - 1.0,
+        1.0 - (inp.pos.y / uViewport.y) * 2.0
+    );
+    MeshVSOut o;
+    o.pos = float4(ndc, 0.0, 1.0);
+    o.screenPx = inp.pos;
+    o.color = inp.color;
+    return o;
+}
+
+float4 PSMesh(MeshVSOut inp) : SV_Target {
+    float clipA = roundedClipAlpha(inp.screenPx);
+    float a = inp.color.a * clipA;
+    if (a <= 0.001) discard;
+    return float4(inp.color.rgb * a, a);
+}
+
 struct VSOut {
     float4 pos   : SV_Position;
     float2 local : TEXCOORD0;
@@ -286,6 +337,7 @@ inline bool corners_equal(const Corners& a, const Corners& b) {
 } // namespace
 
 D3D11Backend::~D3D11Backend() {
+    layer_pool_.clear();
     destroy_texture(cpu_upload_tex_);
     textures_.clear();
 }
@@ -341,6 +393,7 @@ bool D3D11Backend::initialize(HWND hwnd, int phys_w, int phys_h) {
     if (!create_pipelines()) return false;
     if (!ensure_instance_capacity(512)) return false;
     if (!ensure_tex_instance_capacity(512)) return false;
+    if (!ensure_mesh_vertex_capacity(1024)) return false;
     return true;
 }
 
@@ -349,6 +402,37 @@ bool D3D11Backend::create_render_target() {
     ComPtr<ID3D11Texture2D> backbuffer;
     if (FAILED(swap_chain_->GetBuffer(0, IID_PPV_ARGS(&backbuffer)))) return false;
     return SUCCEEDED(device_->CreateRenderTargetView(backbuffer.Get(), nullptr, &rtv_));
+}
+
+bool D3D11Backend::ensure_layer_target(size_t idx) {
+    if (!device_) return false;
+    while (layer_pool_.size() <= idx) {
+        layer_pool_.push_back({});
+    }
+    LayerTarget& lt = layer_pool_[idx];
+    if (lt.tex && lt.rtv && lt.srv && lt.width == width_ && lt.height == height_) {
+        return true;
+    }
+    lt = {};
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = static_cast<UINT>(width_);
+    td.Height = static_cast<UINT>(height_);
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+
+    if (FAILED(device_->CreateTexture2D(&td, nullptr, &lt.tex)) ||
+        FAILED(device_->CreateRenderTargetView(lt.tex.Get(), nullptr, &lt.rtv)) ||
+        FAILED(device_->CreateShaderResourceView(lt.tex.Get(), nullptr, &lt.srv))) {
+        lt = {};
+        return false;
+    }
+    lt.width = width_;
+    lt.height = height_;
+    return true;
 }
 
 bool D3D11Backend::create_pipelines() {
@@ -360,12 +444,14 @@ bool D3D11Backend::create_pipelines() {
         return SUCCEEDED(hr);
     };
 
-    ComPtr<ID3DBlob> vs_uber, ps_uber, vs_tex_inst, ps_tex_inst, ps_msdf_inst, vs_quad, ps_tex, ps_line;
+    ComPtr<ID3DBlob> vs_uber, ps_uber, vs_tex_inst, ps_tex_inst, ps_msdf_inst, vs_mesh, ps_mesh, vs_quad, ps_tex, ps_line;
     if (!compile("VSUber", "vs_4_0", vs_uber) ||
         !compile("PSUber", "ps_4_0", ps_uber) ||
         !compile("VSTexInst", "vs_4_0", vs_tex_inst) ||
         !compile("PSTexInst", "ps_4_0", ps_tex_inst) ||
         !compile("PSMsdfInst", "ps_4_0", ps_msdf_inst) ||
+        !compile("VSMesh", "vs_4_0", vs_mesh) ||
+        !compile("PSMesh", "ps_4_0", ps_mesh) ||
         !compile("VSMain", "vs_4_0", vs_quad) ||
         !compile("PSTexture", "ps_4_0", ps_tex) ||
         !compile("PSLine", "ps_4_0", ps_line)) {
@@ -377,6 +463,8 @@ bool D3D11Backend::create_pipelines() {
         FAILED(device_->CreateVertexShader(vs_tex_inst->GetBufferPointer(), vs_tex_inst->GetBufferSize(), nullptr, &tex_inst_vs_)) ||
         FAILED(device_->CreatePixelShader(ps_tex_inst->GetBufferPointer(), ps_tex_inst->GetBufferSize(), nullptr, &tex_inst_ps_)) ||
         FAILED(device_->CreatePixelShader(ps_msdf_inst->GetBufferPointer(), ps_msdf_inst->GetBufferSize(), nullptr, &msdf_inst_ps_)) ||
+        FAILED(device_->CreateVertexShader(vs_mesh->GetBufferPointer(), vs_mesh->GetBufferSize(), nullptr, &mesh_vs_)) ||
+        FAILED(device_->CreatePixelShader(ps_mesh->GetBufferPointer(), ps_mesh->GetBufferSize(), nullptr, &mesh_ps_)) ||
         FAILED(device_->CreateVertexShader(vs_quad->GetBufferPointer(), vs_quad->GetBufferSize(), nullptr, &quad_vs_)) ||
         FAILED(device_->CreatePixelShader(ps_tex->GetBufferPointer(), ps_tex->GetBufferSize(), nullptr, &tex_ps_)) ||
         FAILED(device_->CreatePixelShader(ps_line->GetBufferPointer(), ps_line->GetBufferSize(), nullptr, &line_ps_))) {
@@ -407,6 +495,16 @@ bool D3D11Backend::create_pipelines() {
     if (FAILED(device_->CreateInputLayout(tex_layout_desc, static_cast<UINT>(std::size(tex_layout_desc)),
                                           vs_tex_inst->GetBufferPointer(), vs_tex_inst->GetBufferSize(),
                                           &tex_inst_layout_))) {
+        return false;
+    }
+
+    const D3D11_INPUT_ELEMENT_DESC mesh_layout_desc[] = {
+        {"MESH_POS",   0, DXGI_FORMAT_R32G32_FLOAT,       0, offsetof(MeshVertex, pos),   D3D11_INPUT_PER_VERTEX_DATA, 0},
+        {"MESH_COLOR", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, offsetof(MeshVertex, color), D3D11_INPUT_PER_VERTEX_DATA, 0},
+    };
+    if (FAILED(device_->CreateInputLayout(mesh_layout_desc, static_cast<UINT>(std::size(mesh_layout_desc)),
+                                          vs_mesh->GetBufferPointer(), vs_mesh->GetBufferSize(),
+                                          &mesh_layout_))) {
         return false;
     }
 
@@ -477,6 +575,22 @@ bool D3D11Backend::ensure_tex_instance_capacity(size_t count) {
     return true;
 }
 
+bool D3D11Backend::ensure_mesh_vertex_capacity(size_t count) {
+    if (count <= mesh_vertex_capacity_) return true;
+    size_t cap = std::max<size_t>(1024, mesh_vertex_capacity_ * 2);
+    while (cap < count) cap *= 2;
+    mesh_vb_.Reset();
+
+    D3D11_BUFFER_DESC bd{};
+    bd.ByteWidth = static_cast<UINT>(cap * sizeof(MeshVertex));
+    bd.Usage = D3D11_USAGE_DYNAMIC;
+    bd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+    bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    if (FAILED(device_->CreateBuffer(&bd, nullptr, &mesh_vb_))) return false;
+    mesh_vertex_capacity_ = cap;
+    return true;
+}
+
 void D3D11Backend::resize(int phys_w, int phys_h) {
     int nw = std::max(1, phys_w);
     int nh = std::max(1, phys_h);
@@ -487,12 +601,13 @@ void D3D11Backend::resize(int phys_w, int phys_h) {
 
     context_->OMSetRenderTargets(0, nullptr, nullptr);
     rtv_.Reset();
+    layer_pool_.clear();
     swap_chain_->ResizeBuffers(0, static_cast<UINT>(width_), static_cast<UINT>(height_), DXGI_FORMAT_UNKNOWN, 0);
     create_render_target();
 }
 
-void D3D11Backend::bind_ui_state() {
-    ID3D11RenderTargetView* rtvs[] = {rtv_.Get()};
+void D3D11Backend::bind_ui_state(ID3D11RenderTargetView* active_rtv) {
+    ID3D11RenderTargetView* rtvs[] = {active_rtv};
     context_->OMSetRenderTargets(1, rtvs, nullptr);
 
     D3D11_VIEWPORT vp{0.0f, 0.0f, static_cast<float>(width_), static_cast<float>(height_), 0.0f, 1.0f};
@@ -540,6 +655,7 @@ void D3D11Backend::flush_quad_batch(const ClipStatePx& cs) {
     UINT stride = sizeof(QuadInstance);
     UINT offset = 0;
     ID3D11Buffer* vbs[] = {instance_vb_.Get()};
+    context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
     context_->RSSetScissorRects(1, &cs.scissor);
     context_->IASetInputLayout(uber_layout_.Get());
     context_->IASetVertexBuffers(0, 1, vbs, &stride, &offset);
@@ -589,6 +705,7 @@ void D3D11Backend::flush_tex_batch(const ClipStatePx& cs, ID3D11ShaderResourceVi
     ID3D11ShaderResourceView* srvs[] = {srv};
     ID3D11SamplerState* samps[] = {(nearest && !is_msdf) ? point_sampler_.Get() : linear_sampler_.Get()};
 
+    context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
     context_->RSSetScissorRects(1, &cs.scissor);
     context_->IASetInputLayout(tex_inst_layout_.Get());
     context_->IASetVertexBuffers(0, 1, vbs, &stride, &offset);
@@ -605,6 +722,51 @@ void D3D11Backend::flush_tex_batch(const ClipStatePx& cs, ID3D11ShaderResourceVi
     tex_batch_.clear();
 }
 
+void D3D11Backend::flush_mesh_batch(const ClipStatePx& cs) {
+    if (mesh_batch_.empty()) return;
+    if (!ensure_mesh_vertex_capacity(mesh_batch_.size())) {
+        mesh_batch_.clear();
+        return;
+    }
+
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    if (SUCCEEDED(context_->Map(mesh_vb_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+        std::memcpy(mapped.pData, mesh_batch_.data(), mesh_batch_.size() * sizeof(MeshVertex));
+        context_->Unmap(mesh_vb_.Get(), 0);
+    }
+
+    DrawParamsCB cb{};
+    cb.viewport[0] = static_cast<float>(width_);
+    cb.viewport[1] = static_cast<float>(height_);
+    cb.clip_rect[0] = cs.r0_rect.x; cb.clip_rect[1] = cs.r0_rect.y;
+    cb.clip_rect[2] = cs.r0_rect.w; cb.clip_rect[3] = cs.r0_rect.h;
+    cb.clip_radii[0] = cs.r0_radii.tr; cb.clip_radii[1] = cs.r0_radii.br;
+    cb.clip_radii[2] = cs.r0_radii.tl; cb.clip_radii[3] = cs.r0_radii.bl;
+    cb.outer_clip_rect[0] = cs.r1_rect.x; cb.outer_clip_rect[1] = cs.r1_rect.y;
+    cb.outer_clip_rect[2] = cs.r1_rect.w; cb.outer_clip_rect[3] = cs.r1_rect.h;
+    cb.outer_clip_radii[0] = cs.r1_radii.tr; cb.outer_clip_radii[1] = cs.r1_radii.br;
+    cb.outer_clip_radii[2] = cs.r1_radii.tl; cb.outer_clip_radii[3] = cs.r1_radii.bl;
+    if (SUCCEEDED(context_->Map(cb_params_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+        std::memcpy(mapped.pData, &cb, sizeof(cb));
+        context_->Unmap(cb_params_.Get(), 0);
+    }
+
+    UINT stride = sizeof(MeshVertex);
+    UINT offset = 0;
+    ID3D11Buffer* vbs[] = {mesh_vb_.Get()};
+    context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    context_->RSSetScissorRects(1, &cs.scissor);
+    context_->IASetInputLayout(mesh_layout_.Get());
+    context_->IASetVertexBuffers(0, 1, vbs, &stride, &offset);
+    context_->VSSetShader(mesh_vs_.Get(), nullptr, 0);
+    context_->PSSetShader(mesh_ps_.Get(), nullptr, 0);
+
+    context_->Draw(static_cast<UINT>(mesh_batch_.size()), 0);
+    ++last_draw_calls_;
+    context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+    mesh_batch_.clear();
+}
+
 void D3D11Backend::render(const Scene& scene, Color clear_color, float dpi_scale) {
     if (!rtv_ || !context_) return;
 
@@ -612,7 +774,8 @@ void D3D11Backend::render(const Scene& scene, Color clear_color, float dpi_scale
     float ca = clear_color.a > 0.0f ? clear_color.a : 1.0f;
     const float clear_rgba[4] = {clear_color.r * ca, clear_color.g * ca, clear_color.b * ca, ca};
     context_->ClearRenderTargetView(rtv_.Get(), clear_rgba);
-    bind_ui_state();
+    ID3D11RenderTargetView* current_rtv = rtv_.Get();
+    bind_ui_state(current_rtv);
 
     auto update_cb = [&](const DrawParamsCB& cb) {
         D3D11_MAPPED_SUBRESOURCE mapped{};
@@ -630,11 +793,22 @@ void D3D11Backend::render(const Scene& scene, Color clear_color, float dpi_scale
 
     quad_batch_.clear();
     tex_batch_.clear();
+    mesh_batch_.clear();
     ClipStatePx batch_cs{};
     ClipStatePx tex_cs{};
+    ClipStatePx mesh_cs{};
     ID3D11ShaderResourceView* tex_srv = nullptr;
     bool tex_nearest = false;
     bool tex_is_msdf = false;
+    std::vector<ActiveLayer> active_layers;
+
+    auto flush_all = [&]() {
+        flush_quad_batch(batch_cs);
+        flush_tex_batch(tex_cs, tex_srv, tex_nearest, tex_is_msdf);
+        flush_mesh_batch(mesh_cs);
+    };
+
+    const auto& scene_mesh = scene.mesh_vertices();
 
     for (const auto& cmd : scene.commands()) {
         Rect cmd_clip_px{
@@ -648,8 +822,6 @@ void D3D11Backend::render(const Scene& scene, Color clear_color, float dpi_scale
             std::min<LONG>(static_cast<LONG>(width_), static_cast<LONG>(std::ceil(cmd_clip_px.right()))),
             std::min<LONG>(static_cast<LONG>(height_), static_cast<LONG>(std::ceil(cmd_clip_px.bottom())))
         };
-        if (cs.scissor.right <= cs.scissor.left || cs.scissor.bottom <= cs.scissor.top) continue;
-
         cs.r0_rect = {cmd.clip_rect.x * dpi_scale, cmd.clip_rect.y * dpi_scale,
                       cmd.clip_rect.w * dpi_scale, cmd.clip_rect.h * dpi_scale};
         cs.r0_radii = {cmd.clip_radii.tl * dpi_scale, cmd.clip_radii.tr * dpi_scale,
@@ -659,10 +831,49 @@ void D3D11Backend::render(const Scene& scene, Color clear_color, float dpi_scale
         cs.r1_radii = {cmd.outer_clip_radii.tl * dpi_scale, cmd.outer_clip_radii.tr * dpi_scale,
                        cmd.outer_clip_radii.br * dpi_scale, cmd.outer_clip_radii.bl * dpi_scale};
 
-        if (cmd.kind == PrimitiveKind::Quad || cmd.kind == PrimitiveKind::Shadow) {
-            if (!tex_batch_.empty()) {
-                flush_tex_batch(tex_cs, tex_srv, tex_nearest, tex_is_msdf);
+        if (cmd.kind == PrimitiveKind::PushLayer) {
+            flush_all();
+            const size_t slot = active_layers.size();
+            if (ensure_layer_target(slot)) {
+                ID3D11ShaderResourceView* null_srv[] = {nullptr};
+                context_->PSSetShaderResources(0, 1, null_srv);
+                current_rtv = layer_pool_[slot].rtv.Get();
+                const float zero_rgba[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                context_->ClearRenderTargetView(current_rtv, zero_rgba);
+                bind_ui_state(current_rtv);
+                active_layers.push_back({slot, std::clamp(cmd.layer.opacity, 0.0f, 1.0f), cs});
             }
+            continue;
+        }
+        if (cmd.kind == PrimitiveKind::PopLayer) {
+            flush_all();
+            if (!active_layers.empty()) {
+                ActiveLayer popped = active_layers.back();
+                active_layers.pop_back();
+                current_rtv = active_layers.empty() ? rtv_.Get() : layer_pool_[active_layers.back().pool_index].rtv.Get();
+                bind_ui_state(current_rtv);
+                if (popped.opacity > 0.0f &&
+                    popped.parent_clip.scissor.right > popped.parent_clip.scissor.left &&
+                    popped.parent_clip.scissor.bottom > popped.parent_clip.scissor.top) {
+                    TexInstance inst{};
+                    inst.rect[0] = 0.0f; inst.rect[1] = 0.0f;
+                    inst.rect[2] = static_cast<float>(width_); inst.rect[3] = static_cast<float>(height_);
+                    inst.uv_rect[0] = 0.0f; inst.uv_rect[1] = 0.0f;
+                    inst.uv_rect[2] = 1.0f; inst.uv_rect[3] = 1.0f;
+                    inst.tint[0] = 1.0f; inst.tint[1] = 1.0f; inst.tint[2] = 1.0f; inst.tint[3] = popped.opacity;
+                    inst.params[3] = 2.0f; // Premultiplied
+                    tex_batch_.push_back(inst);
+                    flush_tex_batch(popped.parent_clip, layer_pool_[popped.pool_index].srv.Get(), true, false);
+                }
+            }
+            continue;
+        }
+
+        if (cs.scissor.right <= cs.scissor.left || cs.scissor.bottom <= cs.scissor.top) continue;
+
+        if (cmd.kind == PrimitiveKind::Quad || cmd.kind == PrimitiveKind::Shadow) {
+            if (!tex_batch_.empty()) flush_tex_batch(tex_cs, tex_srv, tex_nearest, tex_is_msdf);
+            if (!mesh_batch_.empty()) flush_mesh_batch(mesh_cs);
             if (!quad_batch_.empty() && !clip_equal(batch_cs, cs)) {
                 flush_quad_batch(batch_cs);
             }
@@ -672,27 +883,44 @@ void D3D11Backend::render(const Scene& scene, Color clear_color, float dpi_scale
                 const auto& sp = cmd.shadow;
                 float blur_px = std::max(0.0f, sp.shadow.blur * dpi_scale);
                 float spread_px = sp.shadow.spread * dpi_scale;
-                float pad = blur_px * 2.0f + 2.0f;
-                float bx = (sp.bounds.x + sp.shadow.offset.x) * dpi_scale - spread_px;
-                float by = (sp.bounds.y + sp.shadow.offset.y) * dpi_scale - spread_px;
-                float bw = std::max(1.0f, sp.bounds.w * dpi_scale + spread_px * 2.0f);
-                float bh = std::max(1.0f, sp.bounds.h * dpi_scale + spread_px * 2.0f);
-
                 QuadInstance inst{};
-                inst.rect[0] = bx - pad; inst.rect[1] = by - pad;
-                inst.rect[2] = bw + pad * 2.0f; inst.rect[3] = bh + pad * 2.0f;
-                inst.inner_rect[0] = bx; inst.inner_rect[1] = by;
-                inst.inner_rect[2] = bw; inst.inner_rect[3] = bh;
                 inst.bg_start[0] = sp.shadow.color.r;
                 inst.bg_start[1] = sp.shadow.color.g;
                 inst.bg_start[2] = sp.shadow.color.b;
                 inst.bg_start[3] = sp.shadow.color.a;
-                inst.radii[0] = std::max(0.0f, sp.corner_radii.tr * dpi_scale + spread_px);
-                inst.radii[1] = std::max(0.0f, sp.corner_radii.br * dpi_scale + spread_px);
-                inst.radii[2] = std::max(0.0f, sp.corner_radii.tl * dpi_scale + spread_px);
-                inst.radii[3] = std::max(0.0f, sp.corner_radii.bl * dpi_scale + spread_px);
-                inst.params[1] = blur_px;
-                inst.params[2] = 1.0f;
+                if (sp.shadow.inset) {
+                    inst.rect[0] = sp.bounds.x * dpi_scale;
+                    inst.rect[1] = sp.bounds.y * dpi_scale;
+                    inst.rect[2] = sp.bounds.w * dpi_scale;
+                    inst.rect[3] = sp.bounds.h * dpi_scale;
+                    inst.inner_rect[0] = (sp.bounds.x + sp.shadow.offset.x) * dpi_scale + spread_px;
+                    inst.inner_rect[1] = (sp.bounds.y + sp.shadow.offset.y) * dpi_scale + spread_px;
+                    inst.inner_rect[2] = std::max(0.0f, sp.bounds.w * dpi_scale - spread_px * 2.0f);
+                    inst.inner_rect[3] = std::max(0.0f, sp.bounds.h * dpi_scale - spread_px * 2.0f);
+                    inst.radii[0] = std::max(0.0f, sp.corner_radii.tr * dpi_scale);
+                    inst.radii[1] = std::max(0.0f, sp.corner_radii.br * dpi_scale);
+                    inst.radii[2] = std::max(0.0f, sp.corner_radii.tl * dpi_scale);
+                    inst.radii[3] = std::max(0.0f, sp.corner_radii.bl * dpi_scale);
+                    inst.params[0] = spread_px;
+                    inst.params[1] = blur_px;
+                    inst.params[2] = 2.0f;
+                } else {
+                    float pad = blur_px * 2.0f + 2.0f;
+                    float bx = (sp.bounds.x + sp.shadow.offset.x) * dpi_scale - spread_px;
+                    float by = (sp.bounds.y + sp.shadow.offset.y) * dpi_scale - spread_px;
+                    float bw = std::max(1.0f, sp.bounds.w * dpi_scale + spread_px * 2.0f);
+                    float bh = std::max(1.0f, sp.bounds.h * dpi_scale + spread_px * 2.0f);
+                    inst.rect[0] = bx - pad; inst.rect[1] = by - pad;
+                    inst.rect[2] = bw + pad * 2.0f; inst.rect[3] = bh + pad * 2.0f;
+                    inst.inner_rect[0] = bx; inst.inner_rect[1] = by;
+                    inst.inner_rect[2] = bw; inst.inner_rect[3] = bh;
+                    inst.radii[0] = std::max(0.0f, sp.corner_radii.tr * dpi_scale + spread_px);
+                    inst.radii[1] = std::max(0.0f, sp.corner_radii.br * dpi_scale + spread_px);
+                    inst.radii[2] = std::max(0.0f, sp.corner_radii.tl * dpi_scale + spread_px);
+                    inst.radii[3] = std::max(0.0f, sp.corner_radii.bl * dpi_scale + spread_px);
+                    inst.params[1] = blur_px;
+                    inst.params[2] = 1.0f;
+                }
                 quad_batch_.push_back(inst);
             } else {
                 const auto& q = cmd.quad;
@@ -732,9 +960,8 @@ void D3D11Backend::render(const Scene& scene, Color clear_color, float dpi_scale
         }
 
         if (cmd.kind == PrimitiveKind::TextureQuad || cmd.kind == PrimitiveKind::MsdfIcon) {
-            if (!quad_batch_.empty()) {
-                flush_quad_batch(batch_cs);
-            }
+            if (!quad_batch_.empty()) flush_quad_batch(batch_cs);
+            if (!mesh_batch_.empty()) flush_mesh_batch(mesh_cs);
             const bool is_msdf = (cmd.kind == PrimitiveKind::MsdfIcon);
             const TextureHandle& th = is_msdf ? cmd.msdf_icon.texture : cmd.tex_quad.texture;
             if (!owns_texture(th)) continue;
@@ -786,8 +1013,27 @@ void D3D11Backend::render(const Scene& scene, Color clear_color, float dpi_scale
             continue;
         }
 
-        flush_quad_batch(batch_cs);
-        flush_tex_batch(tex_cs, tex_srv, tex_nearest, tex_is_msdf);
+        if (cmd.kind == PrimitiveKind::TriangleMesh) {
+            if (!quad_batch_.empty()) flush_quad_batch(batch_cs);
+            if (!tex_batch_.empty()) flush_tex_batch(tex_cs, tex_srv, tex_nearest, tex_is_msdf);
+            if (!mesh_batch_.empty() && !clip_equal(mesh_cs, cs)) {
+                flush_mesh_batch(mesh_cs);
+            }
+            mesh_cs = cs;
+            const uint32_t first = cmd.mesh.first_vertex;
+            const uint32_t cnt = cmd.mesh.vertex_count;
+            if (static_cast<size_t>(first) + static_cast<size_t>(cnt) <= scene_mesh.size()) {
+                for (uint32_t i = 0; i < cnt; ++i) {
+                    const PathVertex& pv = scene_mesh[first + i];
+                    mesh_batch_.push_back({{pv.pos.x * dpi_scale, pv.pos.y * dpi_scale},
+                                           {pv.color.r, pv.color.g, pv.color.b, pv.color.a}});
+                }
+            }
+            continue;
+        }
+
+        flush_all();
+        context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
         context_->RSSetScissorRects(1, &cs.scissor);
         context_->IASetInputLayout(nullptr);
 
@@ -871,7 +1117,7 @@ void D3D11Backend::render(const Scene& scene, Color clear_color, float dpi_scale
                         static_cast<float>(cs.scissor.bottom - cs.scissor.top)
                     };
                     cmd.custom_draw(*this, b_px, c_px);
-                    bind_ui_state();
+                    bind_ui_state(current_rtv);
                 }
                 break;
             }
@@ -879,8 +1125,26 @@ void D3D11Backend::render(const Scene& scene, Color clear_color, float dpi_scale
         }
     }
 
-    flush_quad_batch(batch_cs);
-    flush_tex_batch(tex_cs, tex_srv, tex_nearest, tex_is_msdf);
+    flush_all();
+    while (!active_layers.empty()) {
+        ActiveLayer popped = active_layers.back();
+        active_layers.pop_back();
+        current_rtv = active_layers.empty() ? rtv_.Get() : layer_pool_[active_layers.back().pool_index].rtv.Get();
+        bind_ui_state(current_rtv);
+        if (popped.opacity > 0.0f &&
+            popped.parent_clip.scissor.right > popped.parent_clip.scissor.left &&
+            popped.parent_clip.scissor.bottom > popped.parent_clip.scissor.top) {
+            TexInstance inst{};
+            inst.rect[0] = 0.0f; inst.rect[1] = 0.0f;
+            inst.rect[2] = static_cast<float>(width_); inst.rect[3] = static_cast<float>(height_);
+            inst.uv_rect[0] = 0.0f; inst.uv_rect[1] = 0.0f;
+            inst.uv_rect[2] = 1.0f; inst.uv_rect[3] = 1.0f;
+            inst.tint[0] = 1.0f; inst.tint[1] = 1.0f; inst.tint[2] = 1.0f; inst.tint[3] = popped.opacity;
+            inst.params[3] = 2.0f;
+            tex_batch_.push_back(inst);
+            flush_tex_batch(popped.parent_clip, layer_pool_[popped.pool_index].srv.Get(), true, false);
+        }
+    }
 }
 
 Status D3D11Backend::present(bool vsync) {
@@ -954,7 +1218,6 @@ bool D3D11Backend::update_rgba8_texture(TextureHandle tex, int x, int y, int w, 
     if (eff_stride == rw * 4) {
         context_->UpdateSubresource(it->second.texture.Get(), 0, &box, src_base, static_cast<UINT>(rw * 4), 0);
     } else {
-        // Tightly repack rows so drivers never read past the caller's last partial row!
         upload_repack_.resize(static_cast<size_t>(rw) * rh * 4);
         for (int row = 0; row < rh; ++row) {
             std::memcpy(upload_repack_.data() + static_cast<size_t>(row) * rw * 4,

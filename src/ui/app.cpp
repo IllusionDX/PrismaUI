@@ -22,6 +22,79 @@
 
 namespace pui {
 
+std::vector<AccessibilityNode> build_accessibility_tree(const HitboxRegistry& hitboxes, uint64_t focused_id) {
+    const auto& all = hitboxes.all();
+    std::vector<AccessibilityNode> flat;
+    flat.reserve(all.size());
+    for (const auto& hb : all) {
+        if (hb.role == Role::None && hb.aria_label.empty() && !hb.tab_stop) continue;
+        AccessibilityNode node{};
+        node.id = hb.id;
+        node.parent_id = hb.parent_id;
+        node.role = hb.role;
+        node.label = hb.aria_label;
+        node.bounds = hb.bounds;
+        node.focused = (hb.id != 0 && hb.id == focused_id);
+        node.tab_stop = hb.tab_stop;
+        flat.push_back(std::move(node));
+    }
+
+    auto attach_children = [&](auto& self, AccessibilityNode& parent) -> void {
+        for (size_t i = 0; i < flat.size(); ++i) {
+            if (flat[i].id != 0 && flat[i].parent_id == parent.id && flat[i].id != parent.id) {
+                AccessibilityNode child = flat[i];
+                self(self, child);
+                parent.children.push_back(std::move(child));
+            }
+        }
+    };
+
+    auto has_semantic_ancestor = [&](uint64_t pid) -> bool {
+        uint64_t cur = pid;
+        size_t guard = 0;
+        while (cur != 0 && guard++ < all.size()) {
+            for (const auto& fn : flat) {
+                if (fn.id == cur) return true;
+            }
+            const Hitbox* phb = hitboxes.find_by_id(cur);
+            if (!phb || phb->parent_id == cur) break;
+            cur = phb->parent_id;
+        }
+        return false;
+    };
+
+    std::vector<AccessibilityNode> roots;
+    for (const auto& n : flat) {
+        if (!has_semantic_ancestor(n.parent_id)) {
+            AccessibilityNode root = n;
+            // Attach descendants whose nearest semantic ancestor is `root.id`
+            for (const auto& cand : flat) {
+                if (cand.id == root.id) continue;
+                uint64_t cur = cand.parent_id;
+                uint64_t nearest = 0;
+                size_t guard = 0;
+                while (cur != 0 && guard++ < all.size()) {
+                    bool found_sem = false;
+                    for (const auto& fn : flat) {
+                        if (fn.id == cur) { nearest = cur; found_sem = true; break; }
+                    }
+                    if (found_sem) break;
+                    const Hitbox* phb = hitboxes.find_by_id(cur);
+                    if (!phb || phb->parent_id == cur) break;
+                    cur = phb->parent_id;
+                }
+                if (nearest == root.id) {
+                    AccessibilityNode child = cand;
+                    attach_children(attach_children, child);
+                    root.children.push_back(std::move(child));
+                }
+            }
+            roots.push_back(std::move(root));
+        }
+    }
+    return roots;
+}
+
 struct UiSurface::Impl final : public Window {
     std::unique_ptr<PlatformWindow> plat;
     std::unique_ptr<Renderer> renderer;
@@ -90,6 +163,23 @@ struct UiSurface::Impl final : public Window {
 
     uint64_t captured_hitbox() const override { return captured_id; }
     uint64_t focused_id() const override { return focused_id_val; }
+
+    void set_pointer_lock(bool locked) override {
+        local_pointer_locked_ = locked;
+        if (plat) plat->set_pointer_lock(locked);
+    }
+    bool is_pointer_locked() const override {
+        return plat ? plat->is_pointer_locked() : local_pointer_locked_;
+    }
+    void minimize_window() override { if (plat) plat->minimize(); }
+    void toggle_maximize_window() override { if (plat) plat->toggle_maximize(); }
+    void start_window_drag() override { if (plat) plat->start_system_move(); }
+    std::vector<MonitorInfo> monitors() const override {
+        return plat ? plat->monitors() : Window::monitors();
+    }
+    std::vector<AccessibilityNode> accessibility_tree() const override {
+        return build_accessibility_tree(hitboxes, focused_id_val);
+    }
 
     bool register_font_bytes(const uint8_t* data, size_t size, std::string alias) override {
         if (!font_rasterizer) return false;
@@ -276,6 +366,12 @@ struct UiSurface::Impl final : public Window {
             needs_redraw = true;
             if (plat->is_embedded()) plat->invalidate();
         };
+        cbs.on_window_control_test = [this](Vec2 dip_pos) -> WindowControlArea {
+            if (const Hitbox* top = hitboxes.top_hit(dip_pos)) {
+                return top->window_control;
+            }
+            return WindowControlArea::None;
+        };
         cbs.on_mouse_down = [this](MouseDownEvent& ev) {
             mouse_pos = ev.position;
             pressed_id = 0;
@@ -309,6 +405,17 @@ struct UiSurface::Impl final : public Window {
                     }
                 }
 
+                if (!ev.handled && ev.button == MouseButton::Left) {
+                    const Hitbox* top_hb = stack.front();
+                    if (top_hb->window_control == WindowControlArea::Drag && !top_hb->on_click && !top_hb->on_mouse_down) {
+                        if (ev.click_count == 2) {
+                            plat->toggle_maximize();
+                        } else {
+                            plat->start_system_move();
+                        }
+                        ev.handled = true;
+                    }
+                }
                 if (!ev.handled) {
                     ev.phase = EventPhase::Bubble;
                     for (const Hitbox* hb : stack) {
@@ -779,6 +886,9 @@ bool UiSurface::create_standalone(const WindowOptions& options, RenderRootFn ren
     impl_->opts = options;
     impl_->render_fn = std::move(render_root);
     impl_->plat = create_platform_window();
+    if (impl_->plat) {
+        impl_->plat->configure_window_style(options.decorations, options.kind, options.always_on_top);
+    }
     if (!impl_->plat || !impl_->plat->create_toplevel(options.title, options.width, options.height, impl_->make_callbacks())) {
         impl_->last_status = Status::error(StatusCode::PlatformError, "Failed to create top-level platform window");
         impl_->log(LogLevel::Error, impl_->last_status.message);
