@@ -8,7 +8,7 @@ A lightweight, retained declarative **ISO C++20** UI engine designed for high-re
 
 - **Retained Declarative C++20 Tree:** Pure C++20 API (`div()`, `canvas()`, `text()`, `styled_text()`, `interactive_text()`, `icon()`, `svg()`, `lottie()`, `virtual_list()`, `deferred()`) with `RetainedView` subtree memoization, `StateStore` with automatic GC, `EntityStore`, destructor-safe `FrameArena`, and zero global singletons.
 - **Rich Typography, Glyph Hit-Testing & Native IME Protocol:** Multi-span `StyledText` and `InteractiveText` (mixed font sizes/weights, per-span foreground/background highlights, underlines, clickable links, and hover tracking), grapheme- and ligature-aware `TextLayout::character_index_for_point` / `bounds_for_range`, and bidirectional `TextInputHandler` (`NSTextInputClient` on macOS, Win32 IMM32 `IMR_QUERYCHARPOSITION` / `IMR_RECONVERTSTRING`, and X11/Wayland preedit).
-- **Complete Layout & Input Primitives:** Two-pass Flexbox (`wrap`, `basis`, `%`, `aspect_ratio`, 2D scroll), `VirtualList`, viewport-clamped portals, typed Drag & Drop, `FocusHandle`, Capture/Bubble event dispatch, `ActionRegistry`, and unified `PointerEvent` with coalesced high-frequency stylus/tablet samples (`WM_POINTER`, opt-in dynamic WinTab, XInput2, Cocoa tablet events).
+- **Complete Layout & Input Primitives:** Two-pass Flexbox (`wrap`, `basis`, `%`, `aspect_ratio`, 2D scroll), `VirtualList`, viewport-clamped portals, internal & outbound OS file Drag & Drop (`CF_HDROP`, `NSDraggingSession`, `XdndSelection`), `FocusHandle` with explicit `tab_index` ordering, Capture/Bubble event dispatch, multi-chord `ActionRegistry` with boolean `ContextPredicate` expressions & `unbind`, and unified `PointerEvent` with coalesced high-frequency stylus/tablet samples (`WM_POINTER`, opt-in dynamic WinTab, XInput2, Cocoa tablet events).
 - **Zero-Copy GPU Canvas & Shared Multi-Window Device:** Shared `GpuContext` with `RGBA16F` / `RGBA8` / `BGRA8` textures & render targets, `enqueue_gpu_pre_pass` GPU callbacks before the swapchain render pass, `import_native_texture`, `SharedGpuDevice` across floating OS windows, and optional `native_viewport_host`.
 - **Multi-Backend Atomic Rendering:**
   | Platform | Windowing | Graphics Backends | Text & Vectors |
@@ -61,7 +61,7 @@ ThorVG v1.1.4 (SVG + Lottie) is fetched automatically via [CPM.cmake](cmake/CPM.
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --config Release
 
-# Run automated test suite (30 suites)
+# Run automated test suite (31 suites)
 ctest --test-dir build -C Release --output-on-failure
 ```
 
