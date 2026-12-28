@@ -13,10 +13,6 @@
 
 namespace pui {
 
-/// OpenGL 3.0 / 3.1 (GLSL 130) atomic single-pass renderer with zero external loader dependencies.
-/// Uses per-instance-owned WGL context & function pointers (zero singletons, VST3-safe) and
-/// dynamic triangle-batch VBOs for 1-draw-call batching of quads, shadows, glyphs, and MSDF icons
-/// on any OpenGL 3.0/3.1+ GPU (including Intel HD 2000/3000).
 class GL3Backend final : public Renderer, public GpuContext {
 public:
     GL3Backend();
@@ -24,13 +20,11 @@ public:
 
     bool initialize(HWND hwnd, int phys_w, int phys_h);
 
-    // Renderer
     GpuContext& gpu() override { return *this; }
     void resize(int phys_w, int phys_h) override;
     void render(const Scene& scene, Color clear_color, float dpi_scale) override;
     Status present(bool vsync) override;
 
-    // GpuContext
     GpuBackendKind backend_kind() const override { return GpuBackendKind::OpenGL3; }
     const char* backend_name() const override { return backend_label_.c_str(); }
     void* native_device() const override { return hglrc_; }
@@ -47,23 +41,31 @@ public:
 private:
     struct GLProcs;
 
+    struct ClipStatePx {
+        Rect scissor{};
+        Rect r0_rect{};
+        Corners r0_radii{};
+        Rect r1_rect{};
+        Corners r1_radii{};
+    };
+
     struct QuadVertex {
-        float pos[2];         // screen px
-        float uv[2];          // 0..1 corner
-        float rect[4];        // x, y, w, h
-        float inner_rect[4];  // shadow inner box
-        float bg_start[4];    // rgba
-        float bg_end[4];      // rgba
-        float border_color[4];// rgba
-        float radii[4];       // tr, br, tl, bl
-        float params[4];      // bw, blur, mode(0=quad,1=shadow), grad_dir
+        float pos[2];
+        float uv[2];
+        float rect[4];
+        float inner_rect[4];
+        float bg_start[4];
+        float bg_end[4];
+        float border_color[4];
+        float radii[4];
+        float params[4];
     };
 
     struct TexVertex {
-        float pos[2];    // screen px
-        float uv[2];     // atlas uv
-        float tint[4];   // rgba
-        float params[4]; // px_range, atlas_w, atlas_h, is_msdf
+        float pos[2];
+        float uv[2];
+        float tint[4];
+        float params[4];
     };
 
     struct GpuTextureEntry {
@@ -76,8 +78,8 @@ private:
     bool create_pipelines();
     void make_current() const;
     void bind_ui_state();
-    void flush_quad_batch(Rect clip_px, Corners clip_radii_px);
-    void flush_tex_batch(Rect clip_px, Corners clip_radii_px, GLuint tex_id, bool nearest, bool is_msdf);
+    void flush_quad_batch(const ClipStatePx& cs);
+    void flush_tex_batch(const ClipStatePx& cs, GLuint tex_id, bool nearest, bool is_msdf);
     void emit_quad_verts(const float rect[4], const float inner_rect[4],
                          const float bg0[4], const float bg1[4],
                          const float border[4], const float radii[4], const float params[4]);
@@ -100,18 +102,18 @@ private:
     GLuint msdf_prog_ = 0;
     GLuint line_prog_ = 0;
 
-    GLuint quad_vao_ = 0;
-    GLuint quad_vbo_ = 0;
-    GLuint tex_vao_ = 0;
-    GLuint tex_vbo_ = 0;
-    GLuint line_vao_ = 0;
-    GLuint line_vbo_ = 0;
+    GLuint quad_vao_ = 0, quad_vbo_ = 0;
+    GLuint tex_vao_ = 0, tex_vbo_ = 0;
+    GLuint line_vao_ = 0, line_vbo_ = 0;
 
-    // Uniform locations
     GLint u_quad_viewport_ = -1, u_quad_clip_rect_ = -1, u_quad_clip_radii_ = -1;
-    GLint u_tex_viewport_ = -1, u_tex_clip_rect_ = -1, u_tex_clip_radii_ = -1, u_tex_sampler_ = -1;
-    GLint u_msdf_viewport_ = -1, u_msdf_clip_rect_ = -1, u_msdf_clip_radii_ = -1, u_msdf_sampler_ = -1;
+    GLint u_quad_outer_rect_ = -1, u_quad_outer_radii_ = -1;
+    GLint u_tex_viewport_ = -1, u_tex_clip_rect_ = -1, u_tex_clip_radii_ = -1;
+    GLint u_tex_outer_rect_ = -1, u_tex_outer_radii_ = -1, u_tex_sampler_ = -1;
+    GLint u_msdf_viewport_ = -1, u_msdf_clip_rect_ = -1, u_msdf_clip_radii_ = -1;
+    GLint u_msdf_outer_rect_ = -1, u_msdf_outer_radii_ = -1, u_msdf_sampler_ = -1;
     GLint u_line_viewport_ = -1, u_line_clip_rect_ = -1, u_line_clip_radii_ = -1;
+    GLint u_line_outer_rect_ = -1, u_line_outer_radii_ = -1;
     GLint u_line_seg_ = -1, u_line_color_ = -1, u_line_thickness_ = -1;
 
     std::vector<QuadVertex> quad_verts_;

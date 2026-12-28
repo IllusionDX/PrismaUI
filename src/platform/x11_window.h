@@ -3,10 +3,17 @@
 #if defined(__linux__) && defined(PRISMAUI_HAS_X11)
 
 #include <X11/Xlib.h>
+#ifdef Status
+#undef Status
+#endif
+#ifdef None
+#undef None
+#endif
 #include <cstdint>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <vector>
 #include "prismaui/platform/platform_window.h"
 
 namespace pui {
@@ -49,6 +56,7 @@ public:
     void wake_event_loop() const override;
     void pump_events() override;
     void wait_events() override;
+    void collect_poll_fds(std::vector<int>& out_fds) const override;
 
 private:
     bool init_common(int dip_w, int dip_h, ::Window parent, bool embedded,
@@ -58,6 +66,7 @@ private:
     void scan_xi2_devices();
     void handle_xi2_event(const void* cookie_data, int evtype);
     void handle_event(XEvent& ev);
+    std::string read_selection_property(::Window win, Atom prop) const;
 
     struct XiDeviceInfo {
         PointerType type = PointerType::Mouse;
@@ -84,7 +93,22 @@ private:
     Atom atom_clipboard_ = 0;
     Atom atom_utf8_ = 0;
     Atom atom_targets_ = 0;
+    Atom atom_clip_prop_ = 0;
+    Atom atom_incr_ = 0;
+
+    // XDND v5 atoms & state
     Atom atom_xdnd_aware_ = 0;
+    Atom atom_xdnd_enter_ = 0;
+    Atom atom_xdnd_position_ = 0;
+    Atom atom_xdnd_status_ = 0;
+    Atom atom_xdnd_drop_ = 0;
+    Atom atom_xdnd_finished_ = 0;
+    Atom atom_xdnd_selection_ = 0;
+    Atom atom_xdnd_action_copy_ = 0;
+    Atom atom_uri_list_ = 0;
+    Atom atom_xdnd_prop_ = 0;
+    ::Window xdnd_source_ = 0;
+    long xdnd_version_ = 5;
 
     int wake_pipe_[2] = {-1, -1};
     int phys_w_ = 1280;
@@ -96,6 +120,7 @@ private:
     bool anim_timer_ = false;
     CursorKind cursor_ = CursorKind::Default;
     ::Cursor active_xcursor_ = 0;
+    ::Cursor hidden_xcursor_ = 0;
     Vec2 last_mouse_{};
     bool has_last_mouse_ = false;
     mutable std::string owned_clipboard_;

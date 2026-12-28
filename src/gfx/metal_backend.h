@@ -12,7 +12,8 @@ namespace pui {
 
 /// Native macOS Metal atomic single-pass renderer.
 /// Full feature parity with D3D11/OpenGL3/WebGPU: 4-corner SDF quads, analytical shadows,
-/// IGN micro-dithered gradients, median-of-3 MSDF icons, premultiplied alpha, and rounded SDF clipping.
+/// IGN micro-dithered gradients, median-of-3 MSDF icons, premultiplied alpha, lines, CPU framebuffers,
+/// and dual nested rounded SDF clipping.
 /// Zero singletons: owns its `MTLDevice`, `MTLCommandQueue`, and pipelines per instance (VST3-safe).
 class MetalBackend final : public Renderer, public GpuContext {
 public:
@@ -30,8 +31,9 @@ public:
     // GpuContext
     GpuBackendKind backend_kind() const override { return GpuBackendKind::Metal; }
     const char* backend_name() const override { return "Metal"; }
-    void* native_device() const override;  // id<MTLDevice>
-    void* native_context() const override; // id<MTLCommandQueue>
+    void* native_device() const override;          // id<MTLDevice>
+    void* native_context() const override;         // id<MTLCommandQueue>
+    void* active_render_encoder() const override;  // id<MTLRenderCommandEncoder> during CustomGpuDraw
 
     TextureHandle create_rgba8_texture(int width, int height, const uint8_t* initial_rgba8) override;
     bool update_rgba8_texture(TextureHandle tex, int x, int y, int w, int h,

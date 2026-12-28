@@ -11,11 +11,12 @@ namespace pui {
 
 namespace {
 
-Modifiers wasm_mods(EM_BOOL shift, EM_BOOL ctrl, EM_BOOL alt) {
+Modifiers wasm_mods(EM_BOOL shift, EM_BOOL ctrl, EM_BOOL alt, EM_BOOL meta) {
     Modifiers m{};
     m.shift = shift != 0;
     m.ctrl  = ctrl != 0;
     m.alt   = alt != 0;
+    m.super = meta != 0;
     return m;
 }
 
@@ -174,9 +175,7 @@ void WasmWindow::set_cursor(CursorKind kind) {
     }, canvas_selector_.c_str(), css);
 }
 
-void WasmWindow::set_capture(bool) {
-    // Window-level mousemove/mouseup listeners already keep drags alive outside the canvas
-}
+void WasmWindow::set_capture(bool) {}
 
 void WasmWindow::invalidate() {}
 void WasmWindow::set_animation_timer(bool) {}
@@ -216,7 +215,6 @@ void WasmWindow::wait_events() {}
 bool WasmWindow::run_custom_loop(std::function<void()> tick) {
     tick_fn_ = std::move(tick);
     loop_registered_ = true;
-    // 0 fps = browser requestAnimationFrame (VSync-locked, power-friendly)
     emscripten_set_main_loop_arg(s_raf_cb, this, 0, EM_TRUE);
     return true;
 }
@@ -243,7 +241,6 @@ void WasmWindow::present_canvas2d_bgra8(const uint32_t* pixels, int w, int h,
             for (var x = 0; x < dw; ++x) {
                 var si = srow + x * 4;
                 var di = drow + x * 4;
-                // BGRA8 -> RGBA8 for Canvas2D ImageData
                 dst[di]     = src[si + 2];
                 dst[di + 1] = src[si + 1];
                 dst[di + 2] = src[si];
@@ -257,7 +254,7 @@ void WasmWindow::present_canvas2d_bgra8(const uint32_t* pixels, int w, int h,
 EM_BOOL WasmWindow::on_mouse_cb(int type, const EmscriptenMouseEvent* e) {
     if (!e) return EM_FALSE;
     Vec2 pos{static_cast<float>(e->targetX), static_cast<float>(e->targetY)};
-    Modifiers mods = wasm_mods(e->shiftKey, e->ctrlKey, e->altKey);
+    Modifiers mods = wasm_mods(e->shiftKey, e->ctrlKey, e->altKey, e->metaKey);
 
     if (type == EMSCRIPTEN_EVENT_MOUSEDOWN) {
         last_mouse_ = pos;
@@ -306,8 +303,9 @@ EM_BOOL WasmWindow::on_wheel_cb(const EmscriptenWheelEvent* e) {
     if (!e || !cbs_.on_mouse_wheel) return EM_FALSE;
     MouseWheelEvent ev{};
     ev.position = {static_cast<float>(e->mouse.targetX), static_cast<float>(e->mouse.targetY)};
+    ev.delta_x = static_cast<float>(-e->deltaX) / 100.0f;
     ev.delta_y = static_cast<float>(-e->deltaY) / 100.0f;
-    ev.mods = wasm_mods(e->mouse.shiftKey, e->mouse.ctrlKey, e->mouse.altKey);
+    ev.mods = wasm_mods(e->mouse.shiftKey, e->mouse.ctrlKey, e->mouse.altKey, e->mouse.metaKey);
     cbs_.on_mouse_wheel(ev);
     return EM_TRUE;
 }
@@ -329,20 +327,20 @@ EM_BOOL WasmWindow::on_touch_cb(int type, const EmscriptenTouchEvent* e) {
     pe.sample.position = {static_cast<float>(tp.targetX), static_cast<float>(tp.targetY)};
     pe.sample.pressure = (pe.buttons_mask & pointer_buttons::Left) ? 1.0f : 0.0f;
     pe.coalesced.push_back(pe.sample);
-    pe.mods = wasm_mods(e->shiftKey, e->ctrlKey, e->altKey);
+    pe.mods = wasm_mods(e->shiftKey, e->ctrlKey, e->altKey, e->metaKey);
     cbs_.on_pointer(pe);
     return EM_TRUE;
 }
 
 EM_BOOL WasmWindow::on_key_cb(int type, const EmscriptenKeyboardEvent* e) {
     if (!e) return EM_FALSE;
-    Modifiers mods = wasm_mods(e->shiftKey, e->ctrlKey, e->altKey);
+    Modifiers mods = wasm_mods(e->shiftKey, e->ctrlKey, e->altKey, e->metaKey);
     uint32_t kc = dom_key_to_keycode(e->key, e->keyCode);
     if (cbs_.on_key && kc != 0) {
         KeyEvent ke{kc, type == EMSCRIPTEN_EVENT_KEYDOWN, mods, false};
         cbs_.on_key(ke);
     }
-    if (type == EMSCRIPTEN_EVENT_KEYDOWN && !mods.ctrl && !mods.alt && cbs_.on_text_input) {
+    if (type == EMSCRIPTEN_EVENT_KEYDOWN && !mods.ctrl && !mods.alt && !mods.super && cbs_.on_text_input) {
         if (e->key[0] != '\0' && e->key[1] == '\0') {
             unsigned char ch = static_cast<unsigned char>(e->key[0]);
             if (ch >= 0x20u && ch != 0x7Fu) {

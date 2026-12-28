@@ -23,14 +23,13 @@ void TextElement::prepaint(Rect /*bounds*/, Window& /*window*/, PrepaintContext&
 
 void TextElement::paint(Rect bounds, Scene& scene, PaintContext& cx) {
     if (!cx.glyphs || color_.is_transparent()) return;
-    TextureHandle atlas = cx.glyphs->atlas_texture();
-    if (!atlas.valid()) return;
 
-    // Snap text origin to physical pixel grid so every cached glyph lands 1:1 on physical pixels
     float ox = std::round(bounds.x * cx.dpi_scale) / cx.dpi_scale;
     float oy = std::round(bounds.y * cx.dpi_scale) / cx.dpi_scale;
 
     for (const auto& g : cached_layout_.glyphs) {
+        TextureHandle atlas = cx.glyphs->atlas_texture(g.page_index);
+        if (!atlas.valid()) continue;
         Rect r{ox + g.bounds.x, oy + g.bounds.y, g.bounds.w, g.bounds.h};
         scene.paint_texture(r, atlas, g.uv_rect, /*nearest_filter=*/true, color_);
     }

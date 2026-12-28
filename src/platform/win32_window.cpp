@@ -29,6 +29,7 @@ Modifiers read_modifiers() {
     m.shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
     m.ctrl  = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
     m.alt   = (GetKeyState(VK_MENU) & 0x8000) != 0;
+    m.super = ((GetKeyState(VK_LWIN) & 0x8000) != 0) || ((GetKeyState(VK_RWIN) & 0x8000) != 0);
     return m;
 }
 
@@ -61,7 +62,6 @@ constexpr wchar_t kWinClassName[] = L"PrismaUIWindowClass";
 constexpr UINT_PTR kAnimTimerId = 1;
 constexpr UINT kMsgWakeLoop = WM_APP + 1;
 
-// Minimal Wintab 1.4 ABI constants & structs (loaded dynamically via LoadLibraryW(L"wintab32.dll"))
 constexpr UINT kWT_PACKET = 0x7FF0u;
 constexpr UINT kWT_PROXIMITY = 0x7FF5u;
 constexpr UINT kWTI_DEFSYSCTX = 4u;
@@ -132,7 +132,6 @@ struct WtOrientation {
     int orTwist;
 };
 
-// Exact packet layout matching kPK_STATUS | kPK_TIME | kPK_BUTTONS | kPK_X | kPK_Y | kPK_NORMAL_PRESSURE | kPK_ORIENTATION
 struct WtPacket {
     UINT pkStatus;
     DWORD pkTime;
@@ -150,7 +149,6 @@ using PFN_WTPacketsGet = int(WINAPI*)(HCTX, int, LPVOID);
 using PFN_WTQueueSizeSet = BOOL(WINAPI*)(HCTX, int);
 
 using PFN_GetPointerType = BOOL(WINAPI*)(UINT32, POINTER_INPUT_TYPE*);
-using PFN_GetPointerInfo = BOOL(WINAPI*)(UINT32, POINTER_INFO*);
 using PFN_GetPointerPenInfo = BOOL(WINAPI*)(UINT32, POINTER_PEN_INFO*);
 using PFN_GetPointerPenInfoHistory = BOOL(WINAPI*)(UINT32, UINT32*, POINTER_PEN_INFO*);
 using PFN_GetPointerTouchInfo = BOOL(WINAPI*)(UINT32, POINTER_TOUCH_INFO*);
@@ -161,7 +159,6 @@ uint64_t monotonic_now_us() {
 }
 
 bool is_synthetic_pen_or_touch_mouse() {
-    // Windows tags synthetic mouse messages generated from pen/touch with 0xFF515700
     return (static_cast<uint32_t>(GetMessageExtraInfo()) & 0xFF515700u) == 0xFF515700u;
 }
 
@@ -176,7 +173,7 @@ bool ensure_window_class(HINSTANCE hinst, WNDPROC proc) {
     wc.lpfnWndProc = proc;
     wc.hInstance = hinst;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    wc.hbrBackground = nullptr; // Zero GDI background erase flicker!
+    wc.hbrBackground = nullptr;
     wc.lpszClassName = kWinClassName;
     return RegisterClassExW(&wc) != 0;
 }
@@ -208,11 +205,11 @@ struct Win32Window::WinTabState {
     bool open(HWND hwnd) {
         dll = LoadLibraryW(L"wintab32.dll");
         if (!dll) return false;
-        WTInfoW = reinterpret_cast<PFN_WTInfoW>(GetProcAddress(dll, "WTInfoW"));
-        WTOpenW = reinterpret_cast<PFN_WTOpenW>(GetProcAddress(dll, "WTOpenW"));
-        WTClose = reinterpret_cast<PFN_WTClose>(GetProcAddress(dll, "WTClose"));
-        WTPacketsGet = reinterpret_cast<PFN_WTPacketsGet>(GetProcAddress(dll, "WTPacketsGet"));
-        WTQueueSizeSet = reinterpret_cast<PFN_WTQueueSizeSet>(GetProcAddress(dll, "WTQueueSizeSet"));
+        WTInfoW = reinterpret_cast<PFN_WTInfoW>(reinterpret_cast<void*>(GetProcAddress(dll, "WTInfoW")));
+        WTOpenW = reinterpret_cast<PFN_WTOpenW>(reinterpret_cast<void*>(GetProcAddress(dll, "WTOpenW")));
+        WTClose = reinterpret_cast<PFN_WTClose>(reinterpret_cast<void*>(GetProcAddress(dll, "WTClose")));
+        WTPacketsGet = reinterpret_cast<PFN_WTPacketsGet>(reinterpret_cast<void*>(GetProcAddress(dll, "WTPacketsGet")));
+        WTQueueSizeSet = reinterpret_cast<PFN_WTQueueSizeSet>(reinterpret_cast<void*>(GetProcAddress(dll, "WTQueueSizeSet")));
         if (!WTInfoW || !WTOpenW || !WTClose || !WTPacketsGet) return false;
 
         WtLogContextW lc{};
@@ -220,11 +217,10 @@ struct Win32Window::WinTabState {
 
         lc.lcOptions |= kCXO_SYSTEM | kCXO_MESSAGES;
         lc.lcPktData = kPK_STATUS | kPK_TIME | kPK_BUTTONS | kPK_X | kPK_Y | kPK_NORMAL_PRESSURE | kPK_ORIENTATION;
-        lc.lcPktMode = 0; // absolute
+        lc.lcPktMode = 0;
         lc.lcMoveMask = lc.lcPktData;
         lc.lcBtnUpMask = lc.lcBtnDnMask;
 
-        // Map output range to virtual desktop coordinates (Y-down to match Win32 ScreenToClient)
         lc.lcOutOrgX = GetSystemMetrics(SM_XVIRTUALSCREEN);
         lc.lcOutOrgY = GetSystemMetrics(SM_YVIRTUALSCREEN);
         lc.lcOutExtX = GetSystemMetrics(SM_CXVIRTUALSCREEN);
@@ -290,7 +286,6 @@ bool Win32Window::create_toplevel(const std::string& title, int dip_w, int dip_h
         nullptr, nullptr, hinst, this);
     if (!hwnd_) return false;
 
-    // Dark title bar on Windows 10/11 + OS file drag-and-drop
     BOOL dark = TRUE;
     DwmSetWindowAttribute(hwnd_, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &dark, sizeof(dark));
     DragAcceptFiles(hwnd_, TRUE);
@@ -362,7 +357,7 @@ void Win32Window::close() {
 }
 
 WindowAppearance Win32Window::appearance() const {
-    DWORD value = 0; // 0 = Dark, 1 = Light
+    DWORD value = 0;
     DWORD size = sizeof(value);
     HKEY key = nullptr;
     if (RegOpenKeyExW(HKEY_CURRENT_USER,
@@ -526,14 +521,14 @@ LRESULT CALLBACK Win32Window::static_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam
 
 bool Win32Window::handle_wm_pointer(HWND hwnd, UINT msg, WPARAM wParam) {
     if (!cbs_.on_pointer) return false;
-    if (wintab_ && wintab_in_proximity_) return true; // WinTab owns active stylus stream
+    if (wintab_ && wintab_in_proximity_) return true;
 
     HMODULE user32 = GetModuleHandleW(L"user32.dll");
     if (!user32) return false;
-    auto pGetPointerType = reinterpret_cast<PFN_GetPointerType>(GetProcAddress(user32, "GetPointerType"));
-    auto pGetPointerPenInfo = reinterpret_cast<PFN_GetPointerPenInfo>(GetProcAddress(user32, "GetPointerPenInfo"));
-    auto pGetPointerPenInfoHistory = reinterpret_cast<PFN_GetPointerPenInfoHistory>(GetProcAddress(user32, "GetPointerPenInfoHistory"));
-    auto pGetPointerTouchInfo = reinterpret_cast<PFN_GetPointerTouchInfo>(GetProcAddress(user32, "GetPointerTouchInfo"));
+    auto pGetPointerType = reinterpret_cast<PFN_GetPointerType>(reinterpret_cast<void*>(GetProcAddress(user32, "GetPointerType")));
+    auto pGetPointerPenInfo = reinterpret_cast<PFN_GetPointerPenInfo>(reinterpret_cast<void*>(GetProcAddress(user32, "GetPointerPenInfo")));
+    auto pGetPointerPenInfoHistory = reinterpret_cast<PFN_GetPointerPenInfoHistory>(reinterpret_cast<void*>(GetProcAddress(user32, "GetPointerPenInfoHistory")));
+    auto pGetPointerTouchInfo = reinterpret_cast<PFN_GetPointerTouchInfo>(reinterpret_cast<void*>(GetProcAddress(user32, "GetPointerTouchInfo")));
     if (!pGetPointerType) return false;
 
     const UINT32 pid = GET_POINTERID_WPARAM(wParam);
@@ -579,7 +574,6 @@ bool Win32Window::handle_wm_pointer(HWND hwnd, UINT msg, WPARAM wParam) {
 
         ev.sample = fill_from_pen(pen);
 
-        // Coalesced high-frequency history (Win32 returns newest-first -> reverse to chronological order)
         if (pGetPointerPenInfoHistory && pen.pointerInfo.historyCount > 1) {
             UINT32 count = std::min<UINT32>(pen.pointerInfo.historyCount, 64u);
             std::vector<POINTER_PEN_INFO> hist(count);
@@ -641,7 +635,6 @@ bool Win32Window::handle_wintab_packet(HWND hwnd, WPARAM, LPARAM) {
         s.pressure = std::clamp(
             static_cast<float>(p.pkNormalPressure) / static_cast<float>(std::max<LONG>(1, wintab_->max_pressure)),
             0.0f, 1.0f);
-        // Convert WinTab azimuth/altitude (tenths of a degree) into tilt_x / tilt_y degrees
         constexpr float kDegToRad = 3.14159265f / 180.0f;
         float az_rad = (static_cast<float>(p.pkOrientation.orAzimuth) * 0.1f) * kDegToRad;
         float alt_deg = 90.0f - std::abs(static_cast<float>(p.pkOrientation.orAltitude) * 0.1f);
@@ -697,7 +690,7 @@ LRESULT Win32Window::handle_msg(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             break;
 
         case WM_ERASEBKGND:
-            return 1; // Fully handled by atomic D3D11/Software present.
+            return 1;
 
         case WM_SETCURSOR:
             if (LOWORD(lParam) == HTCLIENT || GetCapture() == hwnd) {
@@ -810,13 +803,29 @@ LRESULT Win32Window::handle_msg(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             return 0;
         }
 
+        case WM_MOUSEHWHEEL: {
+            POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            ScreenToClient(hwnd, &pt);
+            MouseWheelEvent ev{};
+            ev.position = {pt.x / dpi_scale_, pt.y / dpi_scale_};
+            ev.delta_x = -static_cast<float>(GET_WHEEL_DELTA_WPARAM(wParam)) / static_cast<float>(WHEEL_DELTA);
+            ev.mods = read_modifiers();
+            if (cbs_.on_mouse_wheel) cbs_.on_mouse_wheel(ev);
+            return 0;
+        }
+
         case WM_KEYDOWN:
-        case WM_KEYUP: {
+        case WM_KEYUP:
+        case WM_SYSKEYDOWN:
+        case WM_SYSKEYUP: {
             KeyEvent ev{};
             ev.key_code = static_cast<uint32_t>(wParam);
-            ev.pressed = (msg == WM_KEYDOWN);
+            ev.pressed = (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN);
             ev.mods = read_modifiers();
             if (cbs_.on_key) cbs_.on_key(ev);
+            if (msg == WM_SYSKEYDOWN || msg == WM_SYSKEYUP) {
+                return DefWindowProcW(hwnd, msg, wParam, lParam);
+            }
             return 0;
         }
 

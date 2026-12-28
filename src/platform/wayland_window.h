@@ -3,6 +3,9 @@
 #if defined(__linux__) && defined(PRISMAUI_HAS_WAYLAND)
 
 #include <wayland-client.h>
+#ifdef PRISMAUI_HAS_WAYLAND_CURSOR
+#include <wayland-cursor.h>
+#endif
 #ifdef PRISMAUI_HAS_EGL
 #include <wayland-egl.h>
 #endif
@@ -13,6 +16,7 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <vector>
 #include "prismaui/platform/platform_window.h"
 
 namespace pui {
@@ -63,13 +67,14 @@ public:
     void wake_event_loop() const override;
     void pump_events() override;
     void wait_events() override;
+    void collect_poll_fds(std::vector<int>& out_fds) const override;
 
     // Protocol listener hooks (public for C listener structs)
     void on_registry_global(wl_registry* reg, uint32_t name, const char* iface, uint32_t version);
     void on_seat_capabilities(uint32_t caps);
     void on_pointer_enter(uint32_t serial, wl_fixed_t sx, wl_fixed_t sy);
     void on_pointer_motion(wl_fixed_t sx, wl_fixed_t sy);
-    void on_pointer_button(uint32_t button, uint32_t state);
+    void on_pointer_button(uint32_t serial, uint32_t button, uint32_t state);
     void on_pointer_axis(uint32_t axis, wl_fixed_t value);
     void on_keyboard_key(uint32_t key, uint32_t state);
     void on_keyboard_modifiers(uint32_t mods_depressed);
@@ -81,6 +86,7 @@ private:
     void release_shm();
     bool ensure_shm_buffer(int w, int h);
     void update_surface_size(int dip_w, int dip_h);
+    void apply_wayland_cursor();
 
     wl_display* display_ = nullptr;
     wl_registry* registry_ = nullptr;
@@ -92,6 +98,11 @@ private:
     wl_surface* surface_ = nullptr;
     wl_subcompositor* subcompositor_ = nullptr;
     wl_subsurface* subsurface_ = nullptr;
+
+#ifdef PRISMAUI_HAS_WAYLAND_CURSOR
+    wl_cursor_theme* cursor_theme_ = nullptr;
+    wl_surface* cursor_surface_ = nullptr;
+#endif
 
 #ifdef PRISMAUI_HAS_WAYLAND_XDG
     xdg_wm_base* xdg_wm_base_ = nullptr;
@@ -121,6 +132,10 @@ private:
     bool anim_timer_ = false;
     bool configured_ = false;
 
+    CursorKind cursor_ = CursorKind::Default;
+    uint32_t last_pointer_enter_serial_ = 0;
+    uint32_t last_button_serial_ = 0;
+    uint32_t buttons_mask_ = 0;
     Vec2 last_mouse_{};
     bool has_last_mouse_ = false;
     Modifiers mods_{};

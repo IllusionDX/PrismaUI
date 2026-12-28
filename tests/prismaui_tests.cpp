@@ -815,7 +815,11 @@ void test_software_backend_1280x760_studio_frame_performance() {
     double full_ms = std::chrono::duration<double, std::milli>(t1 - t0).count() / kFrames;
     std::printf("  [Bench] SoftwareBackend 1280x760 FULL frame (SSE2): %.2f ms (%.0f FPS)\n",
                 full_ms, 1000.0 / std::max(0.01, full_ms));
+#if defined(__OPTIMIZE__) && !defined(__SANITIZE_ADDRESS__)
     CHECK(full_ms < 16.0);
+#else
+    CHECK(full_ms < 250.0);
+#endif
 
     // 2) Measure dirty-rect partial update (toggling hover color on 1 single 200x28 button!)
     Scene sc_hover = sc;
@@ -855,7 +859,11 @@ void test_software_backend_1280x760_studio_frame_performance() {
     // Verify dirty rect was tightly scoped to the single 200x28 button (not full 1280x760!)
     Rect dr = backend.last_dirty_rect_px();
     CHECK(dr.w <= 205.0f && dr.h <= 32.0f);
+#if defined(__OPTIMIZE__) && !defined(__SANITIZE_ADDRESS__)
     CHECK(dirty_ms < 1.0);
+#else
+    CHECK(dirty_ms < 25.0);
+#endif
 
     // Verify exact pixel update on the hovered button
     backend.render(s_hot, theme.bg_surface, 1.0f);
@@ -1009,6 +1017,167 @@ void test_pointer_event_and_coalesced_samples() {
     CHECK(std::abs(max_pressure - 0.85f) < 1e-4f);
 }
 
+
+void test_wave1_nested_clips_z_hover_auto_id_and_texture_subrect() {
+    SoftwareBackend backend;
+    backend.resize(120, 120);
+    HeadlessWindow win(backend);
+
+    // 1) Nested rounded clip + rectangular inner clip + second rounded clip:
+    //    Outer rounded(24) at [10,10,100,100] -> rect overflow_hidden at [10,10,100,60] -> red fill.
+    //    The rectangular inner clip must NOT erase the parent's top-left/top-right rounded corners!
+    {
+        auto root = div().size_full().bg(rgb(0x101010))
+            .child(
+                div().absolute().left(10).top(10).w(100).h(100).rounded(24).overflow_hidden()
+                    .child(
+                        div().w(100).h(60).overflow_hidden()
+                            .child(div().w(100).h(100).rounded(16).overflow_hidden()
+                                .child(div().size_full().bg(rgb(0xE02020))))
+                    )
+            );
+        LayoutTree layout;
+        LayoutContext lcx{layout};
+        auto root_id = root.request_layout(kInvalidLayoutNode, lcx);
+        layout.compute(root_id, {120, 120});
+        HitboxRegistry hb;
+        PrepaintContext pcx{layout, hb, {}, 0, 0, false, {0, 0, 120, 120}};
+        root.prepaint(layout.bounds(root_id), win, pcx);
+        Scene sc;
+        sc.clear({0, 0, 120, 120});
+        PaintContext paint_cx{layout, backend.gpu(), 1.0f, {}, 0.016f, nullptr, nullptr, {}, &hb};
+        root.paint(layout.bounds(root_id), sc, paint_cx);
+        backend.invalidate_all();
+        backend.render(sc, rgb(0x101010), 1.0f);
+
+        CHECK(backend.pixel_bgra(60, 40) == 0xFFE02020u); // inside all 3 clips -> red
+        CHECK(backend.pixel_bgra(12, 12) == 0xFF101010u); // clipped by outer rounded(24) corner!
+        CHECK(backend.pixel_bgra(60, 80) == 0xFF101010u); // clipped by inner rect h=60!
+    }
+
+    // 2) Z-order :hover occlusion (BlockMouse modal blocks underlying button hover; Passthrough allows it)
+    auto render_hover_with_overlay = [&](bool passthrough) {
+        auto root = div().size_full().bg(rgb(0x101010))
+            .child(
+                div().id("under-btn").w(100).h(100).bg(rgb(0x202020))
+                    .hover([](StyleRef& s) { s.bg(rgb(0x00CC44)); })
+            )
+            .child(
+                (passthrough ? div().inset_0().passthrough(true) : div().inset_0().block_mouse(true))
+            );
+        LayoutTree layout;
+        LayoutContext lcx{layout};
+        auto root_id = root.request_layout(kInvalidLayoutNode, lcx);
+        layout.compute(root_id, {120, 120});
+        HitboxRegistry hb;
+        PrepaintContext pcx{layout, hb, {40, 40}, 0, 0, false, {0, 0, 120, 120}};
+        root.prepaint(layout.bounds(root_id), win, pcx);
+        hb.resolve_hover({40, 40}, 0);
+        Scene sc;
+        sc.clear({0, 0, 120, 120});
+        PaintContext paint_cx{layout, backend.gpu(), 1.0f, {40, 40}, 0.016f, nullptr, nullptr, {}, &hb};
+        root.paint(layout.bounds(root_id), sc, paint_cx);
+        backend.invalidate_all();
+        backend.render(sc, rgb(0x101010), 1.0f);
+        return backend.pixel_bgra(40, 40);
+    };
+    CHECK(render_hover_with_overlay(false) == 0xFF202020u); // absolute overlay blocks hover!
+    CHECK(render_hover_with_overlay(true)  == 0xFF00CC44u); // passthrough overlay allows hover!
+
+    // 3) Auto-ID allocation: div().on_click(...) without .id() registers hitbox and fires click
+    {
+        int clicks = 0;
+        uint32_t seen_clicks = 0;
+        auto root = div().w(80).h(40).on_click([&](ClickEvent& ev, Window&) {
+            ++clicks;
+            seen_clicks = ev.click_count;
+        });
+        LayoutTree layout;
+        LayoutContext lcx{layout};
+        auto root_id = root.request_layout(kInvalidLayoutNode, lcx);
+        layout.compute(root_id, {120, 120});
+        HitboxRegistry hb;
+        PrepaintContext pcx{layout, hb, {20, 20}, 0, 0, false, {0, 0, 120, 120}};
+        root.prepaint(layout.bounds(root_id), win, pcx);
+        const Hitbox* hit = hb.top_hit({20, 20});
+        CHECK(hit != nullptr && hit->id != 0 && static_cast<bool>(hit->on_click));
+        ClickEvent cev{{20, 20}, {}, false, 2};
+        hit->on_click(cev, win);
+        CHECK(clicks == 1 && seen_clicks == 2);
+    }
+
+    // 4) Non-destructive multi-page GlyphCache overflow (page 0 texture stays alive when page 1 allocates)
+    {
+        MockFontRasterizer mock;
+        GlyphCache tiny_cache(mock, backend.gpu(), 128); // 128x128 page forces multi-page spill with 28px glyphs
+        FontKey fk{"TestSans", 28.0f, false};
+        const CachedGlyph& g_a = tiny_cache.get_glyph(fk, 'A', 1.0f);
+        TextureHandle page0_tex = tiny_cache.atlas_texture(g_a.page_index);
+        Rect page0_uv = g_a.uv_rect;
+        CHECK(page0_tex.valid() && g_a.page_index == 0);
+        for (uint32_t cp = 0x100u; cp < 0x160u; ++cp) {
+            (void)tiny_cache.get_glyph(fk, cp, 1.0f);
+        }
+        CHECK(tiny_cache.page_count() >= 2);
+        const CachedGlyph& g_a_after = tiny_cache.get_glyph(fk, 'A', 1.0f);
+        CHECK(tiny_cache.atlas_texture(g_a_after.page_index).id == page0_tex.id);
+        CHECK_NEAR(g_a_after.uv_rect.x, page0_uv.x, 1e-6f);
+    }
+
+    // 5) Sub-rect strided update_rgba8_texture (no last-row OOB read!) + Premultiplied AlphaMode + device_epoch
+    {
+        TextureHandle tex = backend.create_rgba8_texture(8, 8, nullptr);
+        CHECK(backend.owns_texture(tex));
+        // Tightly allocated buffer for 4 rows of stride 64, except last row only needs 4*4=16 bytes if safe!
+        // Allocate exact (3 * 64 + 16) bytes so any OOB read past row 3's 4 pixels triggers ASan immediately!
+        std::vector<uint8_t> sub_buf(3 * 64 + 4 * 4, 0);
+        for (int r = 0; r < 4; ++r) {
+            for (int c = 0; c < 4; ++c) {
+                size_t idx = static_cast<size_t>(r) * 64 + static_cast<size_t>(c) * 4;
+                // Premultiplied 50% red: R=128, G=0, B=0, A=128
+                sub_buf[idx + 0] = 128;
+                sub_buf[idx + 1] = 0;
+                sub_buf[idx + 2] = 0;
+                sub_buf[idx + 3] = 128;
+            }
+        }
+        CHECK(backend.update_rgba8_texture(tex, 2, 2, 4, 4, sub_buf.data(), 64));
+
+        Scene sc;
+        sc.clear({0, 0, 16, 16});
+        sc.paint_texture({0, 0, 16, 16}, tex, {0.25f, 0.25f, 0.5f, 0.5f}, true,
+                         {1, 1, 1, 1}, AlphaMode::Premultiplied);
+        backend.resize(16, 16);
+        backend.invalidate_all();
+        backend.render(sc, {0, 0, 0, 1}, 1.0f);
+        // Premultiplied R=128 over black = 128 (whereas straight alpha would wrongly double-darken to ~64!)
+        uint32_t px_val = backend.pixel_bgra(8, 8);
+        uint8_t r_ch = static_cast<uint8_t>((px_val >> 16) & 0xFFu);
+        CHECK(r_ch >= 126 && r_ch <= 130);
+
+        // Simulate DeviceLost epoch bump -> stale texture handle rejected cleanly
+        backend.set_device_epoch(backend.device_epoch() + 1);
+        CHECK(!backend.owns_texture(tex));
+        CHECK(!backend.update_rgba8_texture(tex, 0, 0, 1, 1, sub_buf.data(), 4));
+    }
+
+    // 6) Modifiers::super & context-priority ActionRegistry
+    {
+        ActionRegistry reg;
+        std::string fired;
+        reg.on_action("global.k", [&](Window&) { fired = "global"; });
+        reg.on_action("editor.k", [&](Window&) { fired = "editor"; });
+        reg.bind_key({"super-k", "global.k", ""});
+        reg.bind_key({"super-k", "editor.k", "Editor"});
+
+        Modifiers super_mod{};
+        super_mod.super = true;
+        KeyEvent kev{'K', true, super_mod, false};
+        CHECK(reg.handle_key(kev, win, "Editor") && fired == "editor");
+        CHECK(reg.handle_key(kev, win, "") && fired == "global");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1035,9 +1204,10 @@ int main() {
     test_rounded_sdf_clip_elision_and_focus_visible();
     test_status_and_log_callback();
     test_pointer_event_and_coalesced_samples();
+    test_wave1_nested_clips_z_hover_auto_id_and_texture_subrect();
 
     if (g_failed == 0) {
-        std::printf("PrismaUI tests: ALL PASSED (21/21)\n");
+        std::printf("PrismaUI tests: ALL PASSED (22/22)\n");
         return 0;
     }
     std::fprintf(stderr, "PrismaUI tests: %d FAILED\n", g_failed);

@@ -12,11 +12,6 @@
 
 namespace pui {
 
-/// Direct3D 11 atomic single-pass renderer with:
-/// - Instanced SDF uber-shader for rounded rects (independent 4 corners), crisp pixel-snapped borders,
-///   vertical/horizontal gradients with IGN micro-dither, and analytical single-pass drop shadows.
-/// - Shared ID3D11Device lent to user code so custom canvases, textures, and shaders draw zero-copy
-///   in the exact same frame pass.
 class D3D11Backend final : public Renderer, public GpuContext {
 public:
     D3D11Backend() = default;
@@ -24,13 +19,11 @@ public:
 
     bool initialize(HWND hwnd, int phys_w, int phys_h);
 
-    // Renderer
     GpuContext& gpu() override { return *this; }
     void resize(int phys_w, int phys_h) override;
     void render(const Scene& scene, Color clear_color, float dpi_scale) override;
     Status present(bool vsync) override;
 
-    // GpuContext
     GpuBackendKind backend_kind() const override { return GpuBackendKind::D3D11; }
     const char* backend_name() const override { return "Direct3D 11"; }
     void* native_device() const override { return device_.Get(); }
@@ -51,32 +44,37 @@ private:
         int height = 0;
     };
 
-    // Per-instance payload for the instanced SDF uber-shader (StructuredBuffer<QuadInstance>).
-    struct QuadInstance {
-        float rect[4];         // screen px: x, y, w, h (expanded for shadows)
-        float inner_rect[4];   // for shadows: original box x, y, w, h; unused for normal quads
-        float bg_start[4];     // rgba
-        float bg_end[4];       // rgba
-        float border_color[4]; // rgba
-        float radii[4];        // tr, br, tl, bl (px)
-        float params[4];       // border_width, blur_sigma, mode (0=quad, 1=shadow), grad_dir (0=none,1=v,2=h)
+    struct ClipStatePx {
+        D3D11_RECT scissor{0, 0, 0, 0};
+        Rect r0_rect{};
+        Corners r0_radii{};
+        Rect r1_rect{};
+        Corners r1_radii{};
     };
 
-    // Per-instance payload for instanced TextureQuad & MsdfIcon batching (FL10_0+ classic VB).
+    struct QuadInstance {
+        float rect[4];
+        float inner_rect[4];
+        float bg_start[4];
+        float bg_end[4];
+        float border_color[4];
+        float radii[4];
+        float params[4];
+    };
+
     struct TexInstance {
-        float rect[4];    // screen px: x, y, w, h
-        float uv_rect[4]; // u0, v0, u1, v1
-        float tint[4];    // r, g, b, a
-        float params[4];  // msdf_px_range, atlas_w, atlas_h, is_msdf (0=tex, 1=msdf)
+        float rect[4];
+        float uv_rect[4];
+        float tint[4];
+        float params[4]; // x=px_range, y=atlas_w, z=atlas_h, w=mode (0=straight, 1=msdf, 2=premul)
     };
 
     bool create_render_target();
     bool create_pipelines();
     bool ensure_instance_capacity(size_t count);
     bool ensure_tex_instance_capacity(size_t count);
-    void flush_quad_batch(const D3D11_RECT& scissor, Rect clip_px, Corners clip_radii_px);
-    void flush_tex_batch(const D3D11_RECT& scissor, Rect clip_px, Corners clip_radii_px,
-                         ID3D11ShaderResourceView* srv, bool nearest, bool is_msdf);
+    void flush_quad_batch(const ClipStatePx& cs);
+    void flush_tex_batch(const ClipStatePx& cs, ID3D11ShaderResourceView* srv, bool nearest, bool is_msdf);
     void bind_ui_state();
 
     HWND hwnd_ = nullptr;
@@ -107,6 +105,7 @@ private:
     Microsoft::WRL::ComPtr<ID3D11Buffer> tex_instance_vb_;
     size_t tex_instance_capacity_ = 0;
     std::vector<TexInstance> tex_batch_;
+    std::vector<uint8_t> upload_repack_;
 
     Microsoft::WRL::ComPtr<ID3D11BlendState> blend_state_;
     Microsoft::WRL::ComPtr<ID3D11RasterizerState> raster_state_;

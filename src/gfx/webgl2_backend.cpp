@@ -59,6 +59,8 @@ flat in vec4 vParams;
 
 uniform vec4 uClipRect;
 uniform vec4 uClipRadii;
+uniform vec4 uOuterClipRect;
+uniform vec4 uOuterClipRadii;
 out vec4 oColor;
 
 float sdRoundedBox4(vec2 p, vec2 b, vec4 r) {
@@ -71,19 +73,20 @@ float sdRoundedBox4(vec2 p, vec2 b, vec4 r) {
 
 float ignDither(vec2 pixelPos) {
     vec3 magic = vec3(0.06711056, 0.00583715, 52.9829189);
-    return (fract(magic.z * fract(dot(pixelPos, magic.xy))) - 0.5) / 255.0;
+    return (fract(magic.z * fract(dot(floor(pixelPos), magic.xy))) - 0.5) / 255.0;
 }
 
-float roundedClipAlpha(vec2 screenPx) {
-    float maxR = max(max(uClipRadii.x, uClipRadii.y), max(uClipRadii.z, uClipRadii.w));
+float singleClipAlpha(vec2 screenPx, vec4 crect, vec4 cradii) {
+    float maxR = max(max(cradii.x, cradii.y), max(cradii.z, cradii.w));
     if (maxR <= 0.25) return 1.0;
-    vec2 halfSize = uClipRect.zw * 0.5;
-    float d = sdRoundedBox4(screenPx - (uClipRect.xy + halfSize), halfSize, uClipRadii);
+    vec2 halfSize = crect.zw * 0.5;
+    float d = sdRoundedBox4(screenPx - (crect.xy + halfSize), halfSize, cradii);
     return clamp(0.5 - d / 0.75, 0.0, 1.0);
 }
 
 void main() {
-    float clipA = roundedClipAlpha(vScreenPx);
+    float clipA = singleClipAlpha(vScreenPx, uClipRect, uClipRadii) *
+                  singleClipAlpha(vScreenPx, uOuterClipRect, uOuterClipRadii);
     if (clipA <= 0.001) discard;
 
     if (vParams.z > 0.5) {
@@ -152,6 +155,8 @@ flat in vec4 vParams;
 uniform sampler2D uTex;
 uniform vec4 uClipRect;
 uniform vec4 uClipRadii;
+uniform vec4 uOuterClipRect;
+uniform vec4 uOuterClipRadii;
 out vec4 oColor;
 
 float sdRoundedBox4(vec2 p, vec2 b, vec4 r) {
@@ -162,15 +167,27 @@ float sdRoundedBox4(vec2 p, vec2 b, vec4 r) {
     return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - rad;
 }
 
+float singleClipAlpha(vec2 screenPx, vec4 crect, vec4 cradii) {
+    float maxR = max(max(cradii.x, cradii.y), max(cradii.z, cradii.w));
+    if (maxR <= 0.25) return 1.0;
+    vec2 halfSize = crect.zw * 0.5;
+    float d = sdRoundedBox4(screenPx - (crect.xy + halfSize), halfSize, cradii);
+    return clamp(0.5 - d / 0.75, 0.0, 1.0);
+}
+
 void main() {
-    float clipA = 1.0;
-    float maxR = max(max(uClipRadii.x, uClipRadii.y), max(uClipRadii.z, uClipRadii.w));
-    if (maxR > 0.25) {
-        vec2 halfSize = uClipRect.zw * 0.5;
-        clipA = clamp(0.5 - sdRoundedBox4(vScreenPx - (uClipRect.xy + halfSize), halfSize, uClipRadii) / 0.75, 0.0, 1.0);
-        if (clipA <= 0.001) discard;
+    float clipA = singleClipAlpha(vScreenPx, uClipRect, uClipRadii) *
+                  singleClipAlpha(vScreenPx, uOuterClipRect, uOuterClipRadii);
+    if (clipA <= 0.001) discard;
+    vec4 texel = texture(uTex, vUv);
+    if (vParams.w > 1.5) {
+        float scale = vTint.a * clipA;
+        vec4 outC = vec4(texel.rgb * vTint.rgb * scale, texel.a * scale);
+        if (outC.a <= 0.001 && dot(outC.rgb, outC.rgb) <= 0.00001) discard;
+        oColor = outC;
+        return;
     }
-    vec4 t = texture(uTex, vUv) * vTint;
+    vec4 t = texel * vTint;
     float a = t.a * clipA;
     if (a <= 0.001) discard;
     oColor = vec4(t.rgb * a, a);
@@ -187,6 +204,8 @@ flat in vec4 vParams;
 uniform sampler2D uTex;
 uniform vec4 uClipRect;
 uniform vec4 uClipRadii;
+uniform vec4 uOuterClipRect;
+uniform vec4 uOuterClipRadii;
 out vec4 oColor;
 
 float sdRoundedBox4(vec2 p, vec2 b, vec4 r) {
@@ -197,18 +216,22 @@ float sdRoundedBox4(vec2 p, vec2 b, vec4 r) {
     return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - rad;
 }
 
+float singleClipAlpha(vec2 screenPx, vec4 crect, vec4 cradii) {
+    float maxR = max(max(cradii.x, cradii.y), max(cradii.z, cradii.w));
+    if (maxR <= 0.25) return 1.0;
+    vec2 halfSize = crect.zw * 0.5;
+    float d = sdRoundedBox4(screenPx - (crect.xy + halfSize), halfSize, cradii);
+    return clamp(0.5 - d / 0.75, 0.0, 1.0);
+}
+
 float median3(float r, float g, float b) {
     return max(min(r, g), min(max(r, g), b));
 }
 
 void main() {
-    float clipA = 1.0;
-    float maxR = max(max(uClipRadii.x, uClipRadii.y), max(uClipRadii.z, uClipRadii.w));
-    if (maxR > 0.25) {
-        vec2 halfSize = uClipRect.zw * 0.5;
-        clipA = clamp(0.5 - sdRoundedBox4(vScreenPx - (uClipRect.xy + halfSize), halfSize, uClipRadii) / 0.75, 0.0, 1.0);
-        if (clipA <= 0.001) discard;
-    }
+    float clipA = singleClipAlpha(vScreenPx, uClipRect, uClipRadii) *
+                  singleClipAlpha(vScreenPx, uOuterClipRect, uOuterClipRadii);
+    if (clipA <= 0.001) discard;
     vec3 msd = texture(uTex, vUv).rgb;
     float sd = median3(msd.r, msd.g, msd.b);
     vec2 unitRange = vec2(vParams.x, vParams.x) / max(vec2(vParams.y, vParams.z), vec2(1.0, 1.0));
@@ -240,6 +263,8 @@ uniform vec4 uColor;
 uniform float uThickness;
 uniform vec4 uClipRect;
 uniform vec4 uClipRadii;
+uniform vec4 uOuterClipRect;
+uniform vec4 uOuterClipRadii;
 out vec4 oColor;
 
 float sdRoundedBox4(vec2 p, vec2 b, vec4 r) {
@@ -250,14 +275,18 @@ float sdRoundedBox4(vec2 p, vec2 b, vec4 r) {
     return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - rad;
 }
 
+float singleClipAlpha(vec2 screenPx, vec4 crect, vec4 cradii) {
+    float maxR = max(max(cradii.x, cradii.y), max(cradii.z, cradii.w));
+    if (maxR <= 0.25) return 1.0;
+    vec2 halfSize = crect.zw * 0.5;
+    float d = sdRoundedBox4(screenPx - (crect.xy + halfSize), halfSize, cradii);
+    return clamp(0.5 - d / 0.75, 0.0, 1.0);
+}
+
 void main() {
-    float clipA = 1.0;
-    float maxR = max(max(uClipRadii.x, uClipRadii.y), max(uClipRadii.z, uClipRadii.w));
-    if (maxR > 0.25) {
-        vec2 halfSize = uClipRect.zw * 0.5;
-        clipA = clamp(0.5 - sdRoundedBox4(vScreenPx - (uClipRect.xy + halfSize), halfSize, uClipRadii) / 0.75, 0.0, 1.0);
-        if (clipA <= 0.001) discard;
-    }
+    float clipA = singleClipAlpha(vScreenPx, uClipRect, uClipRadii) *
+                  singleClipAlpha(vScreenPx, uOuterClipRect, uOuterClipRadii);
+    if (clipA <= 0.001) discard;
     vec2 a = uSeg.xy, b = uSeg.zw;
     vec2 ab = b - a;
     float t = clamp(dot(vScreenPx - a, ab) / max(dot(ab, ab), 1e-5), 0.0, 1.0);
@@ -374,23 +403,34 @@ bool WebGL2Backend::create_pipelines() {
     line_prog_ = link(kEsLineVS, kEsLineFS);
     if (!quad_prog_ || !tex_prog_ || !msdf_prog_ || !line_prog_) return false;
 
-    u_quad_viewport_   = glGetUniformLocation(quad_prog_, "uViewport");
-    u_quad_clip_rect_  = glGetUniformLocation(quad_prog_, "uClipRect");
-    u_quad_clip_radii_ = glGetUniformLocation(quad_prog_, "uClipRadii");
-    u_tex_viewport_    = glGetUniformLocation(tex_prog_, "uViewport");
-    u_tex_clip_rect_   = glGetUniformLocation(tex_prog_, "uClipRect");
-    u_tex_clip_radii_  = glGetUniformLocation(tex_prog_, "uClipRadii");
-    u_tex_sampler_     = glGetUniformLocation(tex_prog_, "uTex");
-    u_msdf_viewport_   = glGetUniformLocation(msdf_prog_, "uViewport");
-    u_msdf_clip_rect_  = glGetUniformLocation(msdf_prog_, "uClipRect");
-    u_msdf_clip_radii_ = glGetUniformLocation(msdf_prog_, "uClipRadii");
-    u_msdf_sampler_    = glGetUniformLocation(msdf_prog_, "uTex");
-    u_line_viewport_   = glGetUniformLocation(line_prog_, "uViewport");
-    u_line_clip_rect_  = glGetUniformLocation(line_prog_, "uClipRect");
-    u_line_clip_radii_ = glGetUniformLocation(line_prog_, "uClipRadii");
-    u_line_seg_        = glGetUniformLocation(line_prog_, "uSeg");
-    u_line_color_      = glGetUniformLocation(line_prog_, "uColor");
-    u_line_thickness_  = glGetUniformLocation(line_prog_, "uThickness");
+    u_quad_viewport_    = glGetUniformLocation(quad_prog_, "uViewport");
+    u_quad_clip_rect_   = glGetUniformLocation(quad_prog_, "uClipRect");
+    u_quad_clip_radii_  = glGetUniformLocation(quad_prog_, "uClipRadii");
+    u_quad_outer_rect_  = glGetUniformLocation(quad_prog_, "uOuterClipRect");
+    u_quad_outer_radii_ = glGetUniformLocation(quad_prog_, "uOuterClipRadii");
+
+    u_tex_viewport_     = glGetUniformLocation(tex_prog_, "uViewport");
+    u_tex_clip_rect_    = glGetUniformLocation(tex_prog_, "uClipRect");
+    u_tex_clip_radii_   = glGetUniformLocation(tex_prog_, "uClipRadii");
+    u_tex_outer_rect_   = glGetUniformLocation(tex_prog_, "uOuterClipRect");
+    u_tex_outer_radii_  = glGetUniformLocation(tex_prog_, "uOuterClipRadii");
+    u_tex_sampler_      = glGetUniformLocation(tex_prog_, "uTex");
+
+    u_msdf_viewport_    = glGetUniformLocation(msdf_prog_, "uViewport");
+    u_msdf_clip_rect_   = glGetUniformLocation(msdf_prog_, "uClipRect");
+    u_msdf_clip_radii_  = glGetUniformLocation(msdf_prog_, "uClipRadii");
+    u_msdf_outer_rect_  = glGetUniformLocation(msdf_prog_, "uOuterClipRect");
+    u_msdf_outer_radii_ = glGetUniformLocation(msdf_prog_, "uOuterClipRadii");
+    u_msdf_sampler_     = glGetUniformLocation(msdf_prog_, "uTex");
+
+    u_line_viewport_    = glGetUniformLocation(line_prog_, "uViewport");
+    u_line_clip_rect_   = glGetUniformLocation(line_prog_, "uClipRect");
+    u_line_clip_radii_  = glGetUniformLocation(line_prog_, "uClipRadii");
+    u_line_outer_rect_  = glGetUniformLocation(line_prog_, "uOuterClipRect");
+    u_line_outer_radii_ = glGetUniformLocation(line_prog_, "uOuterClipRadii");
+    u_line_seg_         = glGetUniformLocation(line_prog_, "uSeg");
+    u_line_color_       = glGetUniformLocation(line_prog_, "uColor");
+    u_line_thickness_   = glGetUniformLocation(line_prog_, "uThickness");
 
     glGenVertexArrays(1, &quad_vao_);
     glGenBuffers(1, &quad_vbo_);
@@ -484,19 +524,21 @@ void WebGL2Backend::emit_tex_verts(float x, float y, float w, float h,
     }
 }
 
-void WebGL2Backend::flush_quad_batch(Rect clip_px, Corners clip_radii_px) {
+void WebGL2Backend::flush_quad_batch(const ClipStatePx& cs) {
     if (quad_verts_.empty()) return;
-    int sx = std::max(0, static_cast<int>(std::floor(clip_px.x)));
-    int sy = std::max(0, static_cast<int>(std::floor(clip_px.y)));
-    int sx2 = std::min(width_, static_cast<int>(std::ceil(clip_px.right())));
-    int sy2 = std::min(height_, static_cast<int>(std::ceil(clip_px.bottom())));
+    int sx = std::max(0, static_cast<int>(std::floor(cs.scissor.x)));
+    int sy = std::max(0, static_cast<int>(std::floor(cs.scissor.y)));
+    int sx2 = std::min(width_, static_cast<int>(std::ceil(cs.scissor.right())));
+    int sy2 = std::min(height_, static_cast<int>(std::ceil(cs.scissor.bottom())));
     if (sx2 <= sx || sy2 <= sy) { quad_verts_.clear(); return; }
 
     glScissor(sx, height_ - sy2, sx2 - sx, sy2 - sy);
     glUseProgram(quad_prog_);
     glUniform2f(u_quad_viewport_, static_cast<float>(width_), static_cast<float>(height_));
-    glUniform4f(u_quad_clip_rect_, clip_px.x, clip_px.y, clip_px.w, clip_px.h);
-    glUniform4f(u_quad_clip_radii_, clip_radii_px.tr, clip_radii_px.br, clip_radii_px.tl, clip_radii_px.bl);
+    glUniform4f(u_quad_clip_rect_, cs.r0_rect.x, cs.r0_rect.y, cs.r0_rect.w, cs.r0_rect.h);
+    glUniform4f(u_quad_clip_radii_, cs.r0_radii.tr, cs.r0_radii.br, cs.r0_radii.tl, cs.r0_radii.bl);
+    glUniform4f(u_quad_outer_rect_, cs.r1_rect.x, cs.r1_rect.y, cs.r1_rect.w, cs.r1_rect.h);
+    glUniform4f(u_quad_outer_radii_, cs.r1_radii.tr, cs.r1_radii.br, cs.r1_radii.tl, cs.r1_radii.bl);
     glBindVertexArray(quad_vao_);
     glBindBuffer(GL_ARRAY_BUFFER, quad_vbo_);
     glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(quad_verts_.size() * sizeof(QuadVertex)),
@@ -505,12 +547,12 @@ void WebGL2Backend::flush_quad_batch(Rect clip_px, Corners clip_radii_px) {
     quad_verts_.clear();
 }
 
-void WebGL2Backend::flush_tex_batch(Rect clip_px, Corners clip_radii_px, GLuint tex_id, bool nearest, bool is_msdf) {
+void WebGL2Backend::flush_tex_batch(const ClipStatePx& cs, GLuint tex_id, bool nearest, bool is_msdf) {
     if (tex_verts_.empty() || !tex_id) { tex_verts_.clear(); return; }
-    int sx = std::max(0, static_cast<int>(std::floor(clip_px.x)));
-    int sy = std::max(0, static_cast<int>(std::floor(clip_px.y)));
-    int sx2 = std::min(width_, static_cast<int>(std::ceil(clip_px.right())));
-    int sy2 = std::min(height_, static_cast<int>(std::ceil(clip_px.bottom())));
+    int sx = std::max(0, static_cast<int>(std::floor(cs.scissor.x)));
+    int sy = std::max(0, static_cast<int>(std::floor(cs.scissor.y)));
+    int sx2 = std::min(width_, static_cast<int>(std::ceil(cs.scissor.right())));
+    int sy2 = std::min(height_, static_cast<int>(std::ceil(cs.scissor.bottom())));
     if (sx2 <= sx || sy2 <= sy) { tex_verts_.clear(); return; }
 
     glScissor(sx, height_ - sy2, sx2 - sx, sy2 - sy);
@@ -523,14 +565,18 @@ void WebGL2Backend::flush_tex_batch(Rect clip_px, Corners clip_radii_px, GLuint 
     if (is_msdf) {
         glUseProgram(msdf_prog_);
         glUniform2f(u_msdf_viewport_, static_cast<float>(width_), static_cast<float>(height_));
-        glUniform4f(u_msdf_clip_rect_, clip_px.x, clip_px.y, clip_px.w, clip_px.h);
-        glUniform4f(u_msdf_clip_radii_, clip_radii_px.tr, clip_radii_px.br, clip_radii_px.tl, clip_radii_px.bl);
+        glUniform4f(u_msdf_clip_rect_, cs.r0_rect.x, cs.r0_rect.y, cs.r0_rect.w, cs.r0_rect.h);
+        glUniform4f(u_msdf_clip_radii_, cs.r0_radii.tr, cs.r0_radii.br, cs.r0_radii.tl, cs.r0_radii.bl);
+        glUniform4f(u_msdf_outer_rect_, cs.r1_rect.x, cs.r1_rect.y, cs.r1_rect.w, cs.r1_rect.h);
+        glUniform4f(u_msdf_outer_radii_, cs.r1_radii.tr, cs.r1_radii.br, cs.r1_radii.tl, cs.r1_radii.bl);
         glUniform1i(u_msdf_sampler_, 0);
     } else {
         glUseProgram(tex_prog_);
         glUniform2f(u_tex_viewport_, static_cast<float>(width_), static_cast<float>(height_));
-        glUniform4f(u_tex_clip_rect_, clip_px.x, clip_px.y, clip_px.w, clip_px.h);
-        glUniform4f(u_tex_clip_radii_, clip_radii_px.tr, clip_radii_px.br, clip_radii_px.tl, clip_radii_px.bl);
+        glUniform4f(u_tex_clip_rect_, cs.r0_rect.x, cs.r0_rect.y, cs.r0_rect.w, cs.r0_rect.h);
+        glUniform4f(u_tex_clip_radii_, cs.r0_radii.tr, cs.r0_radii.br, cs.r0_radii.tl, cs.r0_radii.bl);
+        glUniform4f(u_tex_outer_rect_, cs.r1_rect.x, cs.r1_rect.y, cs.r1_rect.w, cs.r1_rect.h);
+        glUniform4f(u_tex_outer_radii_, cs.r1_radii.tr, cs.r1_radii.br, cs.r1_radii.tl, cs.r1_radii.bl);
         glUniform1i(u_tex_sampler_, 0);
     }
     glBindVertexArray(tex_vao_);
@@ -546,56 +592,70 @@ void WebGL2Backend::render(const Scene& scene, Color clear_color, float dpi_scal
     quad_verts_.clear();
     tex_verts_.clear();
 
+    float ca = clear_color.a > 0.0f ? clear_color.a : 1.0f;
     glDisable(GL_SCISSOR_TEST);
     glViewport(0, 0, width_, height_);
-    glClearColor(clear_color.r, clear_color.g, clear_color.b, 1.0f);
+    glClearColor(clear_color.r * ca, clear_color.g * ca, clear_color.b * ca, ca);
     glClear(GL_COLOR_BUFFER_BIT);
     bind_ui_state();
 
-    Rect q_clip{0, 0, static_cast<float>(width_), static_cast<float>(height_)};
-    Corners q_radii{};
-    Rect t_clip = q_clip;
-    Corners t_radii{};
+    auto clip_equal = [](const ClipStatePx& a, const ClipStatePx& b) {
+        return rect_close(a.scissor, b.scissor) &&
+               rect_close(a.r0_rect, b.r0_rect) && corners_close(a.r0_radii, b.r0_radii) &&
+               rect_close(a.r1_rect, b.r1_rect) && corners_close(a.r1_radii, b.r1_radii);
+    };
+
+    ClipStatePx q_cs{};
+    ClipStatePx t_cs{};
     GLuint t_id = 0;
     bool t_near = false, t_msdf = false;
 
     auto flush_all = [&]() {
-        flush_quad_batch(q_clip, q_radii);
-        flush_tex_batch(t_clip, t_radii, t_id, t_near, t_msdf);
+        flush_quad_batch(q_cs);
+        flush_tex_batch(t_cs, t_id, t_near, t_msdf);
     };
 
     for (const auto& cmd : scene.commands()) {
-        Rect clip_px{cmd.clip.x * dpi_scale, cmd.clip.y * dpi_scale, cmd.clip.w * dpi_scale, cmd.clip.h * dpi_scale};
-        Corners clip_r{cmd.clip_radii.tl * dpi_scale, cmd.clip_radii.tr * dpi_scale,
-                       cmd.clip_radii.br * dpi_scale, cmd.clip_radii.bl * dpi_scale};
+        ClipStatePx cs{};
+        cs.scissor = {cmd.clip.x * dpi_scale, cmd.clip.y * dpi_scale, cmd.clip.w * dpi_scale, cmd.clip.h * dpi_scale};
+        if (cs.scissor.empty()) continue;
+        cs.r0_rect = {cmd.clip_rect.x * dpi_scale, cmd.clip_rect.y * dpi_scale, cmd.clip_rect.w * dpi_scale, cmd.clip_rect.h * dpi_scale};
+        cs.r0_radii = {cmd.clip_radii.tl * dpi_scale, cmd.clip_radii.tr * dpi_scale, cmd.clip_radii.br * dpi_scale, cmd.clip_radii.bl * dpi_scale};
+        cs.r1_rect = {cmd.outer_clip_rect.x * dpi_scale, cmd.outer_clip_rect.y * dpi_scale, cmd.outer_clip_rect.w * dpi_scale, cmd.outer_clip_rect.h * dpi_scale};
+        cs.r1_radii = {cmd.outer_clip_radii.tl * dpi_scale, cmd.outer_clip_radii.tr * dpi_scale, cmd.outer_clip_radii.br * dpi_scale, cmd.outer_clip_radii.bl * dpi_scale};
 
         if (cmd.kind == PrimitiveKind::Quad || cmd.kind == PrimitiveKind::Shadow) {
-            flush_tex_batch(t_clip, t_radii, t_id, t_near, t_msdf);
-            if (!quad_verts_.empty() && (!rect_close(clip_px, q_clip) || !corners_close(clip_r, q_radii))) {
-                flush_quad_batch(q_clip, q_radii);
+            if (!tex_verts_.empty()) flush_tex_batch(t_cs, t_id, t_near, t_msdf);
+            if (!quad_verts_.empty() && !clip_equal(q_cs, cs)) {
+                flush_quad_batch(q_cs);
             }
-            q_clip = clip_px; q_radii = clip_r;
+            q_cs = cs;
             if (cmd.kind == PrimitiveKind::Quad) {
                 const auto& q = cmd.quad;
                 float x = q.bounds.x * dpi_scale, y = q.bounds.y * dpi_scale;
                 float w = q.bounds.w * dpi_scale, h = q.bounds.h * dpi_scale;
                 if (q.snap_to_pixel) {
                     float rx = std::round(x), ry = std::round(y);
-                    w = std::max(1.0f, std::round(x + w) - rx);
-                    h = std::max(1.0f, std::round(y + h) - ry);
+                    w = std::max(0.0f, std::round(x + w) - rx);
+                    h = std::max(0.0f, std::round(y + h) - ry);
                     x = rx; y = ry;
                 }
+                if (w <= 0.0f || h <= 0.0f) continue;
                 float rect[4] = {x, y, w, h};
+                float zero4[4] = {0, 0, 0, 0};
                 float bg0[4] = {q.background.r, q.background.g, q.background.b, q.background.a};
                 float bg1[4] = {q.background_end.r, q.background_end.g, q.background_end.b, q.background_end.a};
                 float border[4] = {q.border_color.r, q.border_color.g, q.border_color.b, q.border_color.a};
                 float rad[4] = {q.corner_radii.tr * dpi_scale, q.corner_radii.br * dpi_scale,
                                 q.corner_radii.tl * dpi_scale, q.corner_radii.bl * dpi_scale};
-                float bw = q.border_width > 0.0f ? std::max(1.0f, std::round(q.border_width * dpi_scale)) : 0.0f;
+                float bw = q.border_width > 0.0f
+                               ? (q.snap_to_pixel ? std::max(1.0f, std::round(q.border_width * dpi_scale))
+                                                  : q.border_width * dpi_scale)
+                               : 0.0f;
                 float gd = q.gradient == GradientDirection::Vertical ? 1.0f
                          : (q.gradient == GradientDirection::Horizontal ? 2.0f : 0.0f);
                 float prm[4] = {bw, 0.0f, 0.0f, gd};
-                emit_quad_verts(rect, rect, bg0, bg1, border, rad, prm);
+                emit_quad_verts(rect, zero4, bg0, bg1, border, rad, prm);
             } else {
                 const auto& s = cmd.shadow;
                 float blur = std::max(0.0f, s.shadow.blur * dpi_scale);
@@ -609,24 +669,26 @@ void WebGL2Backend::render(const Scene& scene, Color clear_color, float dpi_scal
                 float inner[4] = {ix, iy, iw, ih};
                 float bg0[4] = {s.shadow.color.r, s.shadow.color.g, s.shadow.color.b, s.shadow.color.a};
                 float zero4[4] = {0, 0, 0, 0};
-                float rad[4] = {s.corner_radii.tr * dpi_scale, s.corner_radii.br * dpi_scale,
-                                s.corner_radii.tl * dpi_scale, s.corner_radii.bl * dpi_scale};
+                float rad[4] = {std::max(0.0f, s.corner_radii.tr * dpi_scale + spread),
+                                std::max(0.0f, s.corner_radii.br * dpi_scale + spread),
+                                std::max(0.0f, s.corner_radii.tl * dpi_scale + spread),
+                                std::max(0.0f, s.corner_radii.bl * dpi_scale + spread)};
                 float prm[4] = {0.0f, blur, 1.0f, 0.0f};
                 emit_quad_verts(rect, inner, bg0, zero4, zero4, rad, prm);
             }
         } else if (cmd.kind == PrimitiveKind::TextureQuad || cmd.kind == PrimitiveKind::MsdfIcon) {
-            flush_quad_batch(q_clip, q_radii);
+            if (!quad_verts_.empty()) flush_quad_batch(q_cs);
             bool is_msdf = (cmd.kind == PrimitiveKind::MsdfIcon);
-            uint64_t tid = is_msdf ? cmd.msdf_icon.texture.id : cmd.texture_quad.texture.id;
-            auto it = textures_.find(tid);
-            if (it == textures_.end()) continue;
+            const TextureHandle& th = is_msdf ? cmd.msdf_icon.texture : cmd.tex_quad.texture;
+            if (!owns_texture(th)) continue;
+            auto it = textures_.find(th.id);
+            if (it == textures_.end() || it->second.gl_id == 0) continue;
             GLuint gid = it->second.gl_id;
-            bool near = is_msdf ? false : cmd.texture_quad.nearest_filter;
-            if (!tex_verts_.empty() && (gid != t_id || near != t_near || is_msdf != t_msdf ||
-                                        !rect_close(clip_px, t_clip) || !corners_close(clip_r, t_radii))) {
-                flush_tex_batch(t_clip, t_radii, t_id, t_near, t_msdf);
+            bool near = is_msdf ? false : cmd.tex_quad.nearest_filter;
+            if (!tex_verts_.empty() && (gid != t_id || near != t_near || is_msdf != t_msdf || !clip_equal(t_cs, cs))) {
+                flush_tex_batch(t_cs, t_id, t_near, t_msdf);
             }
-            t_clip = clip_px; t_radii = clip_r; t_id = gid; t_near = near; t_msdf = is_msdf;
+            t_cs = cs; t_id = gid; t_near = near; t_msdf = is_msdf;
             if (is_msdf) {
                 const auto& ic = cmd.msdf_icon;
                 float tint[4] = {ic.tint.r, ic.tint.g, ic.tint.b, ic.tint.a};
@@ -635,49 +697,54 @@ void WebGL2Backend::render(const Scene& scene, Color clear_color, float dpi_scal
                                ic.bounds.w * dpi_scale, ic.bounds.h * dpi_scale,
                                ic.uv_rect.x, ic.uv_rect.y, ic.uv_rect.right(), ic.uv_rect.bottom(), tint, prm);
             } else {
-                const auto& tq = cmd.texture_quad;
+                const auto& tq = cmd.tex_quad;
                 float tint[4] = {tq.tint.r, tq.tint.g, tq.tint.b, tq.tint.a};
-                float prm[4] = {0, 0, 0, 0};
+                float mode = (tq.alpha_mode == AlphaMode::Premultiplied) ? 2.0f : 0.0f;
+                float prm[4] = {0, 0, 0, mode};
                 emit_tex_verts(tq.bounds.x * dpi_scale, tq.bounds.y * dpi_scale,
                                tq.bounds.w * dpi_scale, tq.bounds.h * dpi_scale,
                                tq.uv_rect.x, tq.uv_rect.y, tq.uv_rect.right(), tq.uv_rect.bottom(), tint, prm);
             }
         } else if (cmd.kind == PrimitiveKind::CpuFramebuffer) {
             flush_all();
-            const auto& fb = cmd.cpu_fb;
-            if (!fb.rgba8 || fb.pixel_width <= 0 || fb.pixel_height <= 0) continue;
-            if (!cpu_upload_tex_.valid() || cpu_upload_tex_.width != fb.pixel_width || cpu_upload_tex_.height != fb.pixel_height) {
+            const auto& v = cmd.cpu_fb.view;
+            if (!v.valid()) continue;
+            if (!cpu_upload_tex_.valid() || cpu_upload_tex_.width != v.width || cpu_upload_tex_.height != v.height) {
                 destroy_texture(cpu_upload_tex_);
-                cpu_upload_tex_ = create_rgba8_texture(fb.pixel_width, fb.pixel_height, fb.rgba8);
-            } else {
-                update_rgba8_texture(cpu_upload_tex_, 0, 0, fb.pixel_width, fb.pixel_height, fb.rgba8, fb.stride_bytes);
+                cpu_upload_tex_ = create_rgba8_texture(v.width, v.height, nullptr);
             }
+            if (!cpu_upload_tex_.valid()) continue;
+            update_rgba8_texture(cpu_upload_tex_, 0, 0, v.width, v.height, v.rgba8_pixels, v.stride_bytes);
             auto it = textures_.find(cpu_upload_tex_.id);
             if (it == textures_.end()) continue;
-            float tint[4] = {1, 1, 1, 1}; float prm[4] = {0, 0, 0, 0};
-            emit_tex_verts(fb.bounds.x * dpi_scale, fb.bounds.y * dpi_scale,
-                           fb.bounds.w * dpi_scale, fb.bounds.h * dpi_scale, 0, 0, 1, 1, tint, prm);
-            flush_tex_batch(clip_px, clip_r, it->second.gl_id, false, false);
+            float tint[4] = {1, 1, 1, 1};
+            float mode = (v.alpha_mode == AlphaMode::Premultiplied) ? 2.0f : 0.0f;
+            float prm[4] = {0, 0, 0, mode};
+            emit_tex_verts(cmd.cpu_fb.bounds.x * dpi_scale, cmd.cpu_fb.bounds.y * dpi_scale,
+                           cmd.cpu_fb.bounds.w * dpi_scale, cmd.cpu_fb.bounds.h * dpi_scale, 0, 0, 1, 1, tint, prm);
+            flush_tex_batch(cs, it->second.gl_id, false, false);
         } else if (cmd.kind == PrimitiveKind::Line) {
             flush_all();
             const auto& ln = cmd.line;
-            float ax = ln.a.x * dpi_scale, ay = ln.a.y * dpi_scale;
-            float bx = ln.b.x * dpi_scale, by = ln.b.y * dpi_scale;
+            float ax = ln.p0.x * dpi_scale, ay = ln.p0.y * dpi_scale;
+            float bx = ln.p1.x * dpi_scale, by = ln.p1.y * dpi_scale;
             float thick = std::max(1.0f, ln.thickness * dpi_scale);
             float pad = thick + 2.0f;
             float x0 = std::min(ax, bx) - pad, y0 = std::min(ay, by) - pad;
             float x1 = std::max(ax, bx) + pad, y1 = std::max(ay, by) + pad;
-            int sx = std::max(0, static_cast<int>(std::floor(clip_px.x)));
-            int sy = std::max(0, static_cast<int>(std::floor(clip_px.y)));
-            int sx2 = std::min(width_, static_cast<int>(std::ceil(clip_px.right())));
-            int sy2 = std::min(height_, static_cast<int>(std::ceil(clip_px.bottom())));
+            int sx = std::max(0, static_cast<int>(std::floor(cs.scissor.x)));
+            int sy = std::max(0, static_cast<int>(std::floor(cs.scissor.y)));
+            int sx2 = std::min(width_, static_cast<int>(std::ceil(cs.scissor.right())));
+            int sy2 = std::min(height_, static_cast<int>(std::ceil(cs.scissor.bottom())));
             if (sx2 <= sx || sy2 <= sy) continue;
 
             glScissor(sx, height_ - sy2, sx2 - sx, sy2 - sy);
             glUseProgram(line_prog_);
             glUniform2f(u_line_viewport_, static_cast<float>(width_), static_cast<float>(height_));
-            glUniform4f(u_line_clip_rect_, clip_px.x, clip_px.y, clip_px.w, clip_px.h);
-            glUniform4f(u_line_clip_radii_, clip_r.tr, clip_r.br, clip_r.tl, clip_r.bl);
+            glUniform4f(u_line_clip_rect_, cs.r0_rect.x, cs.r0_rect.y, cs.r0_rect.w, cs.r0_rect.h);
+            glUniform4f(u_line_clip_radii_, cs.r0_radii.tr, cs.r0_radii.br, cs.r0_radii.tl, cs.r0_radii.bl);
+            glUniform4f(u_line_outer_rect_, cs.r1_rect.x, cs.r1_rect.y, cs.r1_rect.w, cs.r1_rect.h);
+            glUniform4f(u_line_outer_radii_, cs.r1_radii.tr, cs.r1_radii.br, cs.r1_radii.tl, cs.r1_radii.bl);
             glUniform4f(u_line_seg_, ax, ay, bx, by);
             glUniform4f(u_line_color_, ln.color.r, ln.color.g, ln.color.b, ln.color.a);
             glUniform1f(u_line_thickness_, thick);
@@ -691,18 +758,18 @@ void WebGL2Backend::render(const Scene& scene, Color clear_color, float dpi_scal
             if (cmd.custom_draw) {
                 Rect b_px{cmd.custom_bounds.x * dpi_scale, cmd.custom_bounds.y * dpi_scale,
                           cmd.custom_bounds.w * dpi_scale, cmd.custom_bounds.h * dpi_scale};
-                cmd.custom_draw(*this, b_px, clip_px);
+                cmd.custom_draw(*this, b_px, cs.scissor);
                 bind_ui_state();
             }
         }
     }
 
     flush_all();
+    glBindVertexArray(0);
     glDisable(GL_SCISSOR_TEST);
 }
 
 Status WebGL2Backend::present(bool) {
-    // Browser compositor swaps the WebGL backbuffer automatically at end of requestAnimationFrame
     if (ctx_ > 0 && emscripten_is_webgl_context_lost(ctx_)) {
         return Status::error(StatusCode::DeviceLost, "WebGL2 context lost");
     }
@@ -722,38 +789,54 @@ TextureHandle WebGL2Backend::create_rgba8_texture(int width, int height, const u
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, initial_rgba8);
+    glBindTexture(GL_TEXTURE_2D, 0);
     uint64_t id = next_tex_id_++;
     textures_[id] = GpuTextureEntry{tex, width, height};
-    return TextureHandle{id, reinterpret_cast<void*>(static_cast<uintptr_t>(tex)), width, height};
+    return TextureHandle{id, reinterpret_cast<void*>(static_cast<uintptr_t>(tex)), width, height, device_epoch()};
 }
 
 bool WebGL2Backend::update_rgba8_texture(TextureHandle tex, int x, int y, int w, int h,
                                          const uint8_t* rgba8, int stride_bytes) {
+    if (!owns_texture(tex) || !rgba8 || w <= 0 || h <= 0) return false;
     auto it = textures_.find(tex.id);
-    if (it == textures_.end() || !rgba8 || w <= 0 || h <= 0) return false;
+    if (it == textures_.end()) return false;
+
+    int eff_stride = stride_bytes > 0 ? stride_bytes : (w * 4);
+    int x0 = std::max(0, x);
+    int y0 = std::max(0, y);
+    int x1 = std::min(it->second.width, x + w);
+    int y1 = std::min(it->second.height, y + h);
+    if (x1 <= x0 || y1 <= y0) return false;
+    int rw = x1 - x0;
+    int rh = y1 - y0;
+    const uint8_t* src_base = rgba8 + static_cast<size_t>(y0 - y) * eff_stride + static_cast<size_t>(x0 - x) * 4;
+
     make_current();
     glBindTexture(GL_TEXTURE_2D, it->second.gl_id);
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-    if (stride_bytes == w * 4 || stride_bytes <= 0) {
-        glTexSubImage2D(GL_TEXTURE_2D, 0, x, y, w, h, GL_RGBA, GL_UNSIGNED_BYTE, rgba8);
+    if (eff_stride == rw * 4) {
+        glTexSubImage2D(GL_TEXTURE_2D, 0, x0, y0, rw, rh, GL_RGBA, GL_UNSIGNED_BYTE, src_base);
     } else {
-        std::vector<uint8_t> packed(static_cast<size_t>(w) * h * 4);
-        for (int row = 0; row < h; ++row) {
-            std::memcpy(packed.data() + static_cast<size_t>(row) * w * 4,
-                        rgba8 + static_cast<size_t>(row) * stride_bytes,
-                        static_cast<size_t>(w) * 4);
+        std::vector<uint8_t> packed(static_cast<size_t>(rw) * rh * 4);
+        for (int row = 0; row < rh; ++row) {
+            std::memcpy(packed.data() + static_cast<size_t>(row) * rw * 4,
+                        src_base + static_cast<size_t>(row) * eff_stride,
+                        static_cast<size_t>(rw) * 4);
         }
-        glTexSubImage2D(GL_TEXTURE_2D, 0, x, y, w, h, GL_RGBA, GL_UNSIGNED_BYTE, packed.data());
+        glTexSubImage2D(GL_TEXTURE_2D, 0, x0, y0, rw, rh, GL_RGBA, GL_UNSIGNED_BYTE, packed.data());
     }
+    glBindTexture(GL_TEXTURE_2D, 0);
     return true;
 }
 
 void WebGL2Backend::destroy_texture(TextureHandle& tex) {
-    auto it = textures_.find(tex.id);
-    if (it != textures_.end()) {
-        make_current();
-        if (it->second.gl_id) glDeleteTextures(1, &it->second.gl_id);
-        textures_.erase(it);
+    if (owns_texture(tex)) {
+        auto it = textures_.find(tex.id);
+        if (it != textures_.end()) {
+            make_current();
+            if (it->second.gl_id) glDeleteTextures(1, &it->second.gl_id);
+            textures_.erase(it);
+        }
     }
     tex = {};
 }
