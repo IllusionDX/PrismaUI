@@ -6,6 +6,7 @@
 #include <dwmapi.h>
 #include <imm.h>
 #include <shellapi.h>
+#include <shobjidl.h>
 #include <windowsx.h>
 #include <algorithm>
 #include <chrono>
@@ -243,10 +244,85 @@ Win32Window::Win32Window() = default;
 
 Win32Window::~Win32Window() {
     wintab_.reset();
+    if (owned_icon_) {
+        DestroyIcon(owned_icon_);
+        owned_icon_ = nullptr;
+    }
     if (hwnd_) {
         if (timer_active_) KillTimer(hwnd_, kAnimTimerId);
         DestroyWindow(hwnd_);
         hwnd_ = nullptr;
+    }
+}
+
+void Win32Window::set_title(std::string_view title) {
+    if (!hwnd_) return;
+    std::wstring w = utf8_to_wide(std::string(title));
+    SetWindowTextW(hwnd_, w.c_str());
+}
+
+void Win32Window::set_min_size(int min_dip_w, int min_dip_h) {
+    min_dip_w_ = std::max(0, min_dip_w);
+    min_dip_h_ = std::max(0, min_dip_h);
+}
+
+void Win32Window::set_max_size(int max_dip_w, int max_dip_h) {
+    max_dip_w_ = std::max(0, max_dip_w);
+    max_dip_h_ = std::max(0, max_dip_h);
+}
+
+bool Win32Window::is_maximized() const {
+    return hwnd_ ? (IsZoomed(hwnd_) != FALSE) : false;
+}
+
+void Win32Window::set_window_icon_rgba8(int width, int height, const uint8_t* rgba8) {
+    if (!hwnd_ || !rgba8 || width <= 0 || height <= 0) return;
+
+    BITMAPV5HEADER bi{};
+    bi.bV5Size = sizeof(BITMAPV5HEADER);
+    bi.bV5Width = width;
+    bi.bV5Height = -height; // top-down
+    bi.bV5Planes = 1;
+    bi.bV5BitCount = 32;
+    bi.bV5Compression = BI_BITFIELDS;
+    bi.bV5RedMask   = 0x00FF0000u;
+    bi.bV5GreenMask = 0x0000FF00u;
+    bi.bV5BlueMask  = 0x000000FFu;
+    bi.bV5AlphaMask = 0xFF000000u;
+
+    HDC screen_dc = GetDC(nullptr);
+    void* bits = nullptr;
+    HBITMAP color_bmp = CreateDIBSection(screen_dc, reinterpret_cast<BITMAPINFO*>(&bi),
+                                         DIB_RGB_COLORS, &bits, nullptr, 0);
+    ReleaseDC(nullptr, screen_dc);
+    if (!color_bmp || !bits) {
+        if (color_bmp) DeleteObject(color_bmp);
+        return;
+    }
+
+    auto* dst = static_cast<uint8_t*>(bits);
+    const size_t count = static_cast<size_t>(width) * static_cast<size_t>(height);
+    for (size_t i = 0; i < count; ++i) {
+        dst[i * 4 + 0] = rgba8[i * 4 + 2]; // B
+        dst[i * 4 + 1] = rgba8[i * 4 + 1]; // G
+        dst[i * 4 + 2] = rgba8[i * 4 + 0]; // R
+        dst[i * 4 + 3] = rgba8[i * 4 + 3]; // A
+    }
+
+    HBITMAP mask_bmp = CreateBitmap(width, height, 1, 1, nullptr);
+    ICONINFO ii{};
+    ii.fIcon = TRUE;
+    ii.hbmMask = mask_bmp;
+    ii.hbmColor = color_bmp;
+    HICON icon = CreateIconIndirect(&ii);
+    DeleteObject(color_bmp);
+    if (mask_bmp) DeleteObject(mask_bmp);
+
+    if (icon) {
+        SendMessageW(hwnd_, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(icon));
+        SendMessageW(hwnd_, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(icon));
+        if (owned_icon_) DestroyIcon(owned_icon_);
+        owned_icon_ = icon;
     }
 }
 
@@ -620,6 +696,136 @@ void Win32Window::set_clipboard_text(std::string_view text) const {
     CloseClipboard();
 }
 
+std::optional<ClipboardImage> Win32Window::clipboard_image_rgba8() const {
+    if (!OpenClipboard(hwnd_)) return std::nullopt;
+    std::optional<ClipboardImage> result;
+
+    const UINT fmt = IsClipboardFormatAvailable(CF_DIBV5) ? CF_DIBV5
+                   : (IsClipboardFormatAvailable(CF_DIB) ? CF_DIB : 0u);
+    if (fmt != 0) {
+        if (HANDLE h = GetClipboardData(fmt)) {
+            if (const auto* raw = static_cast<const uint8_t*>(GlobalLock(h))) {
+                const SIZE_T total_size = GlobalSize(h);
+                if (total_size >= sizeof(BITMAPINFOHEADER)) {
+                    const auto* bih = reinterpret_cast<const BITMAPINFOHEADER*>(raw);
+                    const int w = bih->biWidth;
+                    const bool top_down = bih->biHeight < 0;
+                    const int h_px = std::abs(bih->biHeight);
+                    const int bpp = bih->biBitCount;
+                    if (w > 0 && h_px > 0 && w <= 16384 && h_px <= 16384 &&
+                        (bpp == 32 || bpp == 24) &&
+                        (bih->biCompression == BI_RGB || bih->biCompression == BI_BITFIELDS)) {
+                        size_t pixel_offset = bih->biSize;
+                        if (bih->biSize == sizeof(BITMAPINFOHEADER) && bih->biCompression == BI_BITFIELDS) {
+                            pixel_offset += 12u;
+                        }
+                        if (bih->biClrUsed > 0) {
+                            pixel_offset += static_cast<size_t>(bih->biClrUsed) * 4u;
+                        }
+                        const size_t src_stride = (static_cast<size_t>(w) * static_cast<size_t>(bpp) + 31u) / 32u * 4u;
+                        if (pixel_offset + src_stride * static_cast<size_t>(h_px) <= total_size) {
+                            ClipboardImage img{};
+                            img.width = w;
+                            img.height = h_px;
+                            img.rgba8.resize(static_cast<size_t>(w) * static_cast<size_t>(h_px) * 4u);
+                            const uint8_t* src_base = raw + pixel_offset;
+
+                            // Check whether 32-bit clipboard data carries non-zero alpha (some apps leave alpha=0)
+                            bool any_nonzero_alpha = false;
+                            if (bpp == 32) {
+                                for (int y = 0; y < h_px && !any_nonzero_alpha; ++y) {
+                                    const uint8_t* srow = src_base + static_cast<size_t>(y) * src_stride;
+                                    for (int x = 0; x < w; ++x) {
+                                        if (srow[x * 4 + 3] != 0) { any_nonzero_alpha = true; break; }
+                                    }
+                                }
+                            }
+
+                            for (int y = 0; y < h_px; ++y) {
+                                const int sy = top_down ? y : (h_px - 1 - y);
+                                const uint8_t* srow = src_base + static_cast<size_t>(sy) * src_stride;
+                                uint8_t* drow = img.rgba8.data() + static_cast<size_t>(y) * static_cast<size_t>(w) * 4u;
+                                if (bpp == 32) {
+                                    for (int x = 0; x < w; ++x) {
+                                        drow[x * 4 + 0] = srow[x * 4 + 2];
+                                        drow[x * 4 + 1] = srow[x * 4 + 1];
+                                        drow[x * 4 + 2] = srow[x * 4 + 0];
+                                        drow[x * 4 + 3] = any_nonzero_alpha ? srow[x * 4 + 3] : 255u;
+                                    }
+                                } else {
+                                    for (int x = 0; x < w; ++x) {
+                                        drow[x * 4 + 0] = srow[x * 3 + 2];
+                                        drow[x * 4 + 1] = srow[x * 3 + 1];
+                                        drow[x * 4 + 2] = srow[x * 3 + 0];
+                                        drow[x * 4 + 3] = 255u;
+                                    }
+                                }
+                            }
+                            result = std::move(img);
+                        }
+                    }
+                }
+                GlobalUnlock(h);
+            }
+        }
+    }
+    CloseClipboard();
+    return result;
+}
+
+bool Win32Window::set_clipboard_image_rgba8(int width, int height, const uint8_t* rgba8) const {
+    if (!rgba8 || width <= 0 || height <= 0) return false;
+    if (!OpenClipboard(hwnd_)) return false;
+    EmptyClipboard();
+
+    const size_t pixel_bytes = static_cast<size_t>(width) * static_cast<size_t>(height) * 4u;
+    const size_t total_bytes = sizeof(BITMAPV5HEADER) + pixel_bytes;
+    HGLOBAL h = GlobalAlloc(GMEM_MOVEABLE, total_bytes);
+    if (!h) {
+        CloseClipboard();
+        return false;
+    }
+
+    bool ok = false;
+    if (auto* dst = static_cast<uint8_t*>(GlobalLock(h))) {
+        auto* hdr = reinterpret_cast<BITMAPV5HEADER*>(dst);
+        std::memset(hdr, 0, sizeof(BITMAPV5HEADER));
+        hdr->bV5Size = sizeof(BITMAPV5HEADER);
+        hdr->bV5Width = width;
+        hdr->bV5Height = -height; // top-down BGRA8
+        hdr->bV5Planes = 1;
+        hdr->bV5BitCount = 32;
+        hdr->bV5Compression = BI_BITFIELDS;
+        hdr->bV5SizeImage = static_cast<DWORD>(pixel_bytes);
+        hdr->bV5RedMask   = 0x00FF0000u;
+        hdr->bV5GreenMask = 0x0000FF00u;
+        hdr->bV5BlueMask  = 0x000000FFu;
+        hdr->bV5AlphaMask = 0xFF000000u;
+        hdr->bV5CSType    = LCS_sRGB;
+        hdr->bV5Intent    = LCS_GM_IMAGES;
+
+        uint8_t* px = dst + sizeof(BITMAPV5HEADER);
+        const size_t count = static_cast<size_t>(width) * static_cast<size_t>(height);
+        for (size_t i = 0; i < count; ++i) {
+            px[i * 4 + 0] = rgba8[i * 4 + 2]; // B
+            px[i * 4 + 1] = rgba8[i * 4 + 1]; // G
+            px[i * 4 + 2] = rgba8[i * 4 + 0]; // R
+            px[i * 4 + 3] = rgba8[i * 4 + 3]; // A
+        }
+        GlobalUnlock(h);
+        if (SetClipboardData(CF_DIBV5, h) != nullptr) {
+            ok = true;
+        } else {
+            GlobalFree(h);
+        }
+    } else {
+        GlobalFree(h);
+    }
+
+    CloseClipboard();
+    return ok;
+}
+
 void Win32Window::set_cursor(CursorKind kind) {
     if (cursor_ == kind) return;
     cursor_ = kind;
@@ -669,6 +875,14 @@ void Win32Window::wait_events() {
     WaitMessage();
 }
 
+void Win32Window::wait_events_timeout(int timeout_ms) {
+    if (timeout_ms < 0) {
+        WaitMessage();
+        return;
+    }
+    MsgWaitForMultipleObjects(0, nullptr, FALSE, static_cast<DWORD>(timeout_ms), QS_ALLINPUT);
+}
+
 void Win32Window::wake_event_loop() const {
     if (hwnd_) {
         PostMessageW(hwnd_, kMsgWakeLoop, 0, 0);
@@ -696,6 +910,77 @@ std::optional<std::string> Win32Window::open_file_dialog(const FileDialogOptions
         return wide_to_utf8(file_buf);
     }
     return std::nullopt;
+}
+
+std::vector<std::string> Win32Window::open_files_dialog(const FileDialogOptions& opts) const {
+    std::vector<wchar_t> file_buf(65536, L'\0');
+    std::wstring filter = build_win32_filter(opts.filters);
+    std::wstring title = utf8_to_wide(opts.title);
+
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = hwnd_;
+    ofn.lpstrFilter = filter.c_str();
+    ofn.lpstrFile = file_buf.data();
+    ofn.nMaxFile = static_cast<DWORD>(file_buf.size());
+    ofn.lpstrTitle = title.empty() ? nullptr : title.c_str();
+    ofn.Flags = OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST | OFN_ALLOWMULTISELECT | OFN_EXPLORER | OFN_NOCHANGEDIR;
+
+    std::vector<std::string> results;
+    if (!GetOpenFileNameW(&ofn)) return results;
+
+    const wchar_t* p = file_buf.data();
+    std::wstring first(p);
+    p += first.size() + 1;
+    if (*p == L'\0') {
+        // Single file selected
+        results.push_back(wide_to_utf8(first.c_str()));
+        return results;
+    }
+    // Multiple files selected: first string is directory, followed by NUL-separated filenames
+    while (*p != L'\0') {
+        std::wstring name(p);
+        p += name.size() + 1;
+        std::wstring full = first;
+        if (!full.empty() && full.back() != L'\\' && full.back() != L'/') full.push_back(L'\\');
+        full += name;
+        results.push_back(wide_to_utf8(full.c_str()));
+    }
+    return results;
+}
+
+std::optional<std::string> Win32Window::open_folder_dialog(const FileDialogOptions& opts) const {
+    const HRESULT co_hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    const bool need_uninit = SUCCEEDED(co_hr);
+
+    std::optional<std::string> result;
+    IFileOpenDialog* dlg = nullptr;
+    if (SUCCEEDED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_ALL,
+                                   IID_IFileOpenDialog, reinterpret_cast<void**>(&dlg))) && dlg) {
+        DWORD flags = 0;
+        if (SUCCEEDED(dlg->GetOptions(&flags))) {
+            dlg->SetOptions(flags | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
+        }
+        if (!opts.title.empty()) {
+            std::wstring wtitle = utf8_to_wide(opts.title);
+            dlg->SetTitle(wtitle.c_str());
+        }
+        if (SUCCEEDED(dlg->Show(hwnd_))) {
+            IShellItem* item = nullptr;
+            if (SUCCEEDED(dlg->GetResult(&item)) && item) {
+                PWSTR path = nullptr;
+                if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path)) && path) {
+                    result = wide_to_utf8(path);
+                    CoTaskMemFree(path);
+                }
+                item->Release();
+            }
+        }
+        dlg->Release();
+    }
+
+    if (need_uninit) CoUninitialize();
+    return result;
 }
 
 std::optional<std::string> Win32Window::save_file_dialog(const FileDialogOptions& opts) const {
@@ -1207,7 +1492,29 @@ LRESULT Win32Window::handle_msg(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             }
             break;
 
+        case WM_GETMINMAXINFO: {
+            auto* mmi = reinterpret_cast<MINMAXINFO*>(lParam);
+            if (min_dip_w_ > 0 || min_dip_h_ > 0) {
+                if (min_dip_w_ > 0) mmi->ptMinTrackSize.x = static_cast<LONG>(std::lround(min_dip_w_ * dpi_scale_));
+                if (min_dip_h_ > 0) mmi->ptMinTrackSize.y = static_cast<LONG>(std::lround(min_dip_h_ * dpi_scale_));
+            }
+            if (max_dip_w_ > 0 || max_dip_h_ > 0) {
+                if (max_dip_w_ > 0) mmi->ptMaxTrackSize.x = static_cast<LONG>(std::lround(max_dip_w_ * dpi_scale_));
+                if (max_dip_h_ > 0) mmi->ptMaxTrackSize.y = static_cast<LONG>(std::lround(max_dip_h_ * dpi_scale_));
+            }
+            return 0;
+        }
+
+        case WM_ACTIVATE: {
+            const bool active = (LOWORD(wParam) != WA_INACTIVE);
+            if (cbs_.on_window_focus) cbs_.on_window_focus(active);
+            return 0;
+        }
+
         case WM_CLOSE:
+            if (cbs_.on_close_requested && !cbs_.on_close_requested()) {
+                return 0; // Close vetoed by application (e.g. unsaved document prompt)
+            }
             open_ = false;
             if (cbs_.on_close) cbs_.on_close();
             DestroyWindow(hwnd);

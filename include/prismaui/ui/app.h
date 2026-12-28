@@ -42,6 +42,8 @@ struct WindowOptions {
     std::string title = "PrismaUI";
     int width = 1280;
     int height = 760;
+    std::optional<Size> min_size{};
+    std::optional<Size> max_size{};
     std::optional<Vec2> initial_position_px{};
     void* owner_native_window = nullptr;
     std::shared_ptr<SharedGpuDevice> shared_device;
@@ -55,9 +57,13 @@ struct WindowOptions {
     LogCallback log_callback;
 };
 
+using TimerId = uint64_t;
 using RenderRootFn = std::function<ElementPtr(Window&)>;
 using FileDropHandler = std::function<void(const std::vector<std::string>&, Window&)>;
 using DeviceLostHandler = std::function<void(Window&)>;
+using CloseRequestHandler = std::function<bool(Window&)>;
+using WindowFocusHandler = std::function<void(bool active, Window&)>;
+using TimerCallback = std::function<void(Window&)>;
 
 // Builds a hierarchical semantic accessibility tree from a frame's `HitboxRegistry` snapshot.
 std::vector<AccessibilityNode> build_accessibility_tree(const HitboxRegistry& hitboxes, uint64_t focused_id = 0);
@@ -94,6 +100,12 @@ public:
     virtual bool is_pointer_locked() const { return local_pointer_locked_; }
 
     // Native desktop window actions used by custom client-side titlebars and tear-off windows.
+    virtual void set_title(std::string_view /*title*/) {}
+    virtual void set_min_size(int /*min_dip_w*/, int /*min_dip_h*/) {}
+    virtual void set_max_size(int /*max_dip_w*/, int /*max_dip_h*/) {}
+    virtual bool is_maximized() const { return false; }
+    virtual bool is_window_focused() const { return true; }
+    virtual void set_window_icon_rgba8(int /*width*/, int /*height*/, const uint8_t* /*rgba8*/) {}
     virtual void minimize_window() {}
     virtual void toggle_maximize_window() {}
     virtual void start_window_drag() {}
@@ -279,15 +291,29 @@ public:
 
     virtual void post_to_ui(std::function<void()> /*task*/) {}
 
+    // Event-loop-integrated timers (zero background threads, 0% CPU idle between ticks).
+    virtual TimerId set_timeout(uint32_t /*delay_ms*/, TimerCallback /*cb*/) { return 0; }
+    virtual TimerId set_interval(uint32_t /*interval_ms*/, TimerCallback /*cb*/) { return 0; }
+    virtual void cancel_timer(TimerId /*id*/) {}
+
     virtual void bind_key(KeyBinding /*binding*/) {}
     virtual void on_action(std::string /*action_name*/, ActionHandler /*handler*/) {}
     virtual bool dispatch_action(std::string_view /*action_name*/) { return false; }
+    virtual void set_menus(std::vector<MenuSpec> /*menus*/) {}
 
     virtual void on_file_drop(FileDropHandler /*handler*/) {}
     virtual void on_device_lost(DeviceLostHandler /*handler*/) {}
+    virtual void on_close_requested(CloseRequestHandler /*handler*/) {}
+    virtual void on_window_focus(WindowFocusHandler /*handler*/) {}
+
     virtual std::string clipboard_text() const { return {}; }
     virtual void set_clipboard_text(std::string_view /*text*/) {}
+    virtual std::optional<ClipboardImage> clipboard_image_rgba8() const { return std::nullopt; }
+    virtual bool set_clipboard_image_rgba8(int /*width*/, int /*height*/, const uint8_t* /*rgba8*/) const { return false; }
+
     virtual std::optional<std::string> open_file_dialog(const FileDialogOptions& /*opts*/) const { return std::nullopt; }
+    virtual std::vector<std::string> open_files_dialog(const FileDialogOptions& /*opts*/) const { return {}; }
+    virtual std::optional<std::string> open_folder_dialog(const FileDialogOptions& /*opts*/) const { return std::nullopt; }
     virtual std::optional<std::string> save_file_dialog(const FileDialogOptions& /*opts*/) const { return std::nullopt; }
 
     virtual void log(LogLevel /*level*/, std::string_view /*message*/) const {}
@@ -359,6 +385,9 @@ public:
     bool has_active_animations() const;
     void pump_events();
     void wait_events();
+    void wait_events_timeout(int timeout_ms);
+    bool fire_due_timers();
+    int next_timer_wait_ms() const;
     void collect_poll_fds(std::vector<int>& out_fds) const;
     bool run_custom_loop(std::function<void()> tick);
     Status last_status() const;

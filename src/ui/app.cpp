@@ -117,6 +117,20 @@ struct UiSurface::Impl final : public Window {
     RenderRootFn render_fn;
     FileDropHandler file_drop_fn;
     DeviceLostHandler device_lost_fn;
+    CloseRequestHandler close_requested_fn;
+    WindowFocusHandler window_focus_fn;
+    bool window_focused_val = true;
+
+    struct ScheduledTimer {
+        TimerId id = 0;
+        std::chrono::steady_clock::time_point next_fire{};
+        std::chrono::milliseconds interval{0};
+        bool repeating = false;
+        bool cancelled = false;
+        TimerCallback callback;
+    };
+    TimerId next_timer_id = 1;
+    std::vector<ScheduledTimer> timers;
 
     LayoutTree layout;
     HitboxRegistry hitboxes;
@@ -240,6 +254,14 @@ struct UiSurface::Impl final : public Window {
         }
         return slot.handle;
     }
+    void set_title(std::string_view title) override { if (plat) plat->set_title(title); }
+    void set_min_size(int min_dip_w, int min_dip_h) override { if (plat) plat->set_min_size(min_dip_w, min_dip_h); }
+    void set_max_size(int max_dip_w, int max_dip_h) override { if (plat) plat->set_max_size(max_dip_w, max_dip_h); }
+    bool is_maximized() const override { return plat ? plat->is_maximized() : false; }
+    bool is_window_focused() const override { return window_focused_val; }
+    void set_window_icon_rgba8(int width, int height, const uint8_t* rgba8) override {
+        if (plat) plat->set_window_icon_rgba8(width, height, rgba8);
+    }
     void minimize_window() override { if (plat) plat->minimize(); }
     void toggle_maximize_window() override { if (plat) plat->toggle_maximize(); }
     void start_window_drag() override { if (plat) plat->start_system_move(); }
@@ -316,6 +338,69 @@ struct UiSurface::Impl final : public Window {
         needs_redraw = true;
     }
 
+    TimerId set_timeout(uint32_t delay_ms, TimerCallback cb) override {
+        if (!cb) return 0;
+        TimerId id = next_timer_id++;
+        auto dur = std::chrono::milliseconds(delay_ms);
+        timers.push_back({id, std::chrono::steady_clock::now() + dur, dur, false, false, std::move(cb)});
+        if (plat) plat->wake_event_loop();
+        return id;
+    }
+
+    TimerId set_interval(uint32_t interval_ms, TimerCallback cb) override {
+        if (!cb) return 0;
+        TimerId id = next_timer_id++;
+        auto dur = std::chrono::milliseconds(std::max<uint32_t>(1u, interval_ms));
+        timers.push_back({id, std::chrono::steady_clock::now() + dur, dur, true, false, std::move(cb)});
+        if (plat) plat->wake_event_loop();
+        return id;
+    }
+
+    void cancel_timer(TimerId id) override {
+        for (auto& t : timers) {
+            if (t.id == id) t.cancelled = true;
+        }
+    }
+
+    bool fire_due_timers() {
+        if (timers.empty()) return false;
+        const auto now = std::chrono::steady_clock::now();
+        bool fired = false;
+        // Index-based loop so callbacks can safely add or cancel timers
+        for (size_t i = 0; i < timers.size(); ++i) {
+            if (timers[i].cancelled || timers[i].next_fire > now) continue;
+            auto cb = timers[i].callback;
+            if (timers[i].repeating) {
+                timers[i].next_fire = now + timers[i].interval;
+            } else {
+                timers[i].cancelled = true;
+            }
+            if (cb) {
+                cb(*this);
+                fired = true;
+            }
+        }
+        timers.erase(
+            std::remove_if(timers.begin(), timers.end(),
+                           [](const ScheduledTimer& t) { return t.cancelled; }),
+            timers.end());
+        if (fired) needs_redraw = true;
+        return fired;
+    }
+
+    int next_timer_wait_ms() const {
+        if (timers.empty()) return -1;
+        const auto now = std::chrono::steady_clock::now();
+        int best_ms = -1;
+        for (const auto& t : timers) {
+            if (t.cancelled) continue;
+            auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(t.next_fire - now).count();
+            int clamped = rem <= 0 ? 0 : static_cast<int>(std::min<long long>(rem, 60000));
+            if (best_ms < 0 || clamped < best_ms) best_ms = clamped;
+        }
+        return best_ms;
+    }
+
     void bind_key(KeyBinding binding) override { actions.bind_key(std::move(binding)); }
     void on_action(std::string action_name, ActionHandler handler) override {
         actions.on_action(std::move(action_name), std::move(handler));
@@ -325,13 +410,33 @@ struct UiSurface::Impl final : public Window {
         if (ok) needs_redraw = true;
         return ok;
     }
+    void set_menus(std::vector<MenuSpec> menus) override {
+        if (!plat) return;
+        plat->set_system_menus(menus, [this](std::string_view action_name) {
+            dispatch_action(action_name);
+        });
+    }
 
     void on_file_drop(FileDropHandler handler) override { file_drop_fn = std::move(handler); }
     void on_device_lost(DeviceLostHandler handler) override { device_lost_fn = std::move(handler); }
+    void on_close_requested(CloseRequestHandler handler) override { close_requested_fn = std::move(handler); }
+    void on_window_focus(WindowFocusHandler handler) override { window_focus_fn = std::move(handler); }
     std::string clipboard_text() const override { return plat->clipboard_text(); }
     void set_clipboard_text(std::string_view text) override { plat->set_clipboard_text(text); }
+    std::optional<ClipboardImage> clipboard_image_rgba8() const override {
+        return plat ? plat->clipboard_image_rgba8() : std::nullopt;
+    }
+    bool set_clipboard_image_rgba8(int width, int height, const uint8_t* rgba8) const override {
+        return plat ? plat->set_clipboard_image_rgba8(width, height, rgba8) : false;
+    }
     std::optional<std::string> open_file_dialog(const FileDialogOptions& opts_dlg) const override {
         return plat->open_file_dialog(opts_dlg);
+    }
+    std::vector<std::string> open_files_dialog(const FileDialogOptions& opts_dlg) const override {
+        return plat->open_files_dialog(opts_dlg);
+    }
+    std::optional<std::string> open_folder_dialog(const FileDialogOptions& opts_dlg) const override {
+        return plat->open_folder_dialog(opts_dlg);
     }
     std::optional<std::string> save_file_dialog(const FileDialogOptions& opts_dlg) const override {
         return plat->save_file_dialog(opts_dlg);
@@ -422,8 +527,9 @@ struct UiSurface::Impl final : public Window {
         PlatformWindowCallbacks cbs{};
         cbs.on_resize = [this](int pw, int ph, float new_dpi) {
             if (renderer) renderer->resize(pw, ph);
-            if (glyph_cache && std::abs(new_dpi - last_dpi_scale) > 0.001f) {
-                glyph_cache->clear();
+            if (std::abs(new_dpi - last_dpi_scale) > 0.001f) {
+                if (glyph_cache) glyph_cache->clear();
+                if (vector_cache) vector_cache->clear();
                 last_dpi_scale = new_dpi;
             }
             needs_redraw = true;
@@ -445,6 +551,20 @@ struct UiSurface::Impl final : public Window {
                 return top->window_control;
             }
             return WindowControlArea::None;
+        };
+        cbs.on_window_focus = [this](bool active) {
+            window_focused_val = active;
+            if (!active) {
+                if (captured_id != 0) release_mouse();
+                pressed_id = 0;
+            }
+            if (window_focus_fn) window_focus_fn(active, *this);
+            needs_redraw = true;
+            if (plat->is_embedded()) plat->invalidate();
+        };
+        cbs.on_close_requested = [this]() -> bool {
+            if (close_requested_fn) return close_requested_fn(*this);
+            return true;
         };
         cbs.on_mouse_down = [this](MouseDownEvent& ev) {
             mouse_pos = ev.position;
@@ -983,6 +1103,14 @@ bool UiSurface::create_standalone(const WindowOptions& options, RenderRootFn ren
         return false;
     }
     impl_->last_dpi_scale = impl_->plat->dpi_scale();
+    if (options.min_size.has_value()) {
+        impl_->plat->set_min_size(static_cast<int>(options.min_size->width),
+                                  static_cast<int>(options.min_size->height));
+    }
+    if (options.max_size.has_value()) {
+        impl_->plat->set_max_size(static_cast<int>(options.max_size->width),
+                                  static_cast<int>(options.max_size->height));
+    }
     if (options.enable_wintab) impl_->plat->set_wintab_enabled(true);
     if (!impl_->init_backends()) return false;
     impl_->plat->show();
@@ -1000,6 +1128,14 @@ bool UiSurface::attach_to_parent(void* native_parent, const WindowOptions& optio
         return false;
     }
     impl_->last_dpi_scale = impl_->plat->dpi_scale();
+    if (options.min_size.has_value()) {
+        impl_->plat->set_min_size(static_cast<int>(options.min_size->width),
+                                  static_cast<int>(options.min_size->height));
+    }
+    if (options.max_size.has_value()) {
+        impl_->plat->set_max_size(static_cast<int>(options.max_size->width),
+                                  static_cast<int>(options.max_size->height));
+    }
     if (options.enable_wintab) impl_->plat->set_wintab_enabled(true);
     if (!impl_->init_backends()) return false;
     impl_->render_frame();
@@ -1020,6 +1156,7 @@ int UiSurface::run_loop() {
         impl_->plat->pump_events();
         if (!impl_->plat->is_open()) return;
         impl_->drain_tasks();
+        impl_->fire_due_timers();
         if (impl_->needs_redraw || impl_->transitions.has_active_animations()) {
             impl_->render_frame();
         }
@@ -1031,10 +1168,16 @@ int UiSurface::run_loop() {
         impl_->plat->pump_events();
         if (!impl_->plat->is_open()) break;
         impl_->drain_tasks();
+        impl_->fire_due_timers();
         if (impl_->needs_redraw || impl_->transitions.has_active_animations()) {
             impl_->render_frame();
         } else {
-            impl_->plat->wait_events();
+            int wait_ms = impl_->next_timer_wait_ms();
+            if (wait_ms >= 0) {
+                impl_->plat->wait_events_timeout(wait_ms);
+            } else {
+                impl_->plat->wait_events();
+            }
         }
     }
     return 0;
@@ -1045,6 +1188,9 @@ bool UiSurface::needs_redraw() const { return impl_->needs_redraw; }
 bool UiSurface::has_active_animations() const { return impl_->transitions.has_active_animations(); }
 void UiSurface::pump_events() { if (impl_->plat) impl_->plat->pump_events(); }
 void UiSurface::wait_events() { if (impl_->plat) impl_->plat->wait_events(); }
+void UiSurface::wait_events_timeout(int timeout_ms) { if (impl_->plat) impl_->plat->wait_events_timeout(timeout_ms); }
+bool UiSurface::fire_due_timers() { return impl_->fire_due_timers(); }
+int UiSurface::next_timer_wait_ms() const { return impl_->next_timer_wait_ms(); }
 void UiSurface::collect_poll_fds(std::vector<int>& out_fds) const {
     if (impl_->plat) impl_->plat->collect_poll_fds(out_fds);
 }
@@ -1113,6 +1259,7 @@ int App::run() {
             auto& s = surfaces_[i];
             if (!s) continue;
             s->drain_tasks();
+            s->fire_due_timers();
             if (s->needs_redraw() || s->has_active_animations()) {
                 s->render_frame();
                 if (s->has_active_animations() || s->needs_redraw()) any_active = true;
@@ -1131,9 +1278,14 @@ int App::run() {
         if (surfaces_.empty()) break;
 
         if (!any_active) {
+            int min_timer_ms = -1;
             fds.clear();
             for (const auto& s : surfaces_) {
                 s->collect_poll_fds(fds);
+                int tw = s->next_timer_wait_ms();
+                if (tw >= 0 && (min_timer_ms < 0 || tw < min_timer_ms)) {
+                    min_timer_ms = tw;
+                }
             }
 #if defined(__unix__) || defined(__APPLE__)
             if (!fds.empty()) {
@@ -1143,12 +1295,16 @@ int App::run() {
                     if (fd >= 0) pfds.push_back({fd, POLLIN, 0});
                 }
                 if (!pfds.empty()) {
-                    ::poll(pfds.data(), static_cast<nfds_t>(pfds.size()), -1);
+                    ::poll(pfds.data(), static_cast<nfds_t>(pfds.size()), min_timer_ms);
                     continue;
                 }
             }
 #endif
-            surfaces_.front()->wait_events();
+            if (min_timer_ms >= 0) {
+                surfaces_.front()->wait_events_timeout(min_timer_ms);
+            } else {
+                surfaces_.front()->wait_events();
+            }
         }
     }
     return 0;

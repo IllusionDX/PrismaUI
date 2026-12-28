@@ -53,6 +53,63 @@ struct FileDialogOptions {
     std::vector<FileFilter> filters;
 };
 
+struct ClipboardImage {
+    int width = 0;
+    int height = 0;
+    std::vector<uint8_t> rgba8;
+
+    bool valid() const noexcept {
+        return width > 0 && height > 0 &&
+               rgba8.size() == static_cast<size_t>(width) * static_cast<size_t>(height) * 4u;
+    }
+};
+
+struct MenuItemSpec {
+    enum class Kind : uint8_t {
+        Action = 0,
+        Separator = 1,
+        Submenu = 2
+    };
+
+    Kind kind = Kind::Action;
+    std::string label;
+    std::string action_name;
+    std::string shortcut; // e.g. "secondary-s", "secondary-shift-z"
+    bool enabled = true;
+    std::vector<MenuItemSpec> submenu;
+
+    static MenuItemSpec action(std::string label, std::string action_name,
+                               std::string shortcut = {}, bool enabled = true) {
+        MenuItemSpec m{};
+        m.kind = Kind::Action;
+        m.label = std::move(label);
+        m.action_name = std::move(action_name);
+        m.shortcut = std::move(shortcut);
+        m.enabled = enabled;
+        return m;
+    }
+
+    static MenuItemSpec separator() {
+        MenuItemSpec m{};
+        m.kind = Kind::Separator;
+        return m;
+    }
+
+    static MenuItemSpec sub(std::string label, std::vector<MenuItemSpec> items, bool enabled = true) {
+        MenuItemSpec m{};
+        m.kind = Kind::Submenu;
+        m.label = std::move(label);
+        m.enabled = enabled;
+        m.submenu = std::move(items);
+        return m;
+    }
+};
+
+struct MenuSpec {
+    std::string title;
+    std::vector<MenuItemSpec> items;
+};
+
 struct PlatformWindowCallbacks {
     std::function<void(int phys_w, int phys_h, float dpi_scale)> on_resize;
     std::function<void()> on_paint;
@@ -66,6 +123,8 @@ struct PlatformWindowCallbacks {
     std::function<void(ImeCompositionEvent&)> on_ime_composition;
     std::function<void(std::vector<std::string>)> on_file_drop;
     std::function<WindowControlArea(Vec2 dip_pos)> on_window_control_test;
+    std::function<void(bool active)> on_window_focus;
+    std::function<bool()> on_close_requested; // Return false to veto OS window close (e.g. unsaved prompt)
     std::function<void()> on_wake;
     std::function<void()> on_close;
 };
@@ -97,6 +156,11 @@ public:
 
     virtual void show() = 0;
     virtual void close() = 0;
+    virtual void set_title(std::string_view /*title*/) {}
+    virtual void set_min_size(int /*min_dip_w*/, int /*min_dip_h*/) {}
+    virtual void set_max_size(int /*max_dip_w*/, int /*max_dip_h*/) {}
+    virtual bool is_maximized() const { return false; }
+    virtual void set_window_icon_rgba8(int /*width*/, int /*height*/, const uint8_t* /*rgba8*/) {}
     virtual void minimize() {}
     virtual void toggle_maximize() {}
     virtual void start_system_move() {}
@@ -135,13 +199,30 @@ public:
 
     virtual std::string clipboard_text() const = 0;
     virtual void set_clipboard_text(std::string_view text) const = 0;
+    virtual std::optional<ClipboardImage> clipboard_image_rgba8() const { return std::nullopt; }
+    virtual bool set_clipboard_image_rgba8(int /*width*/, int /*height*/, const uint8_t* /*rgba8*/) const { return false; }
 
     virtual std::optional<std::string> open_file_dialog(const FileDialogOptions& opts) const = 0;
+    virtual std::vector<std::string> open_files_dialog(const FileDialogOptions& opts) const {
+        if (auto single = open_file_dialog(opts)) return {*single};
+        return {};
+    }
+    virtual std::optional<std::string> open_folder_dialog(const FileDialogOptions& /*opts*/) const {
+        return std::nullopt;
+    }
     virtual std::optional<std::string> save_file_dialog(const FileDialogOptions& opts) const = 0;
+
+    // Optional native top-level menu bar (used on macOS NSMenu and desktop shells).
+    virtual void set_system_menus(const std::vector<MenuSpec>& /*menus*/,
+                                  std::function<void(std::string_view action_name)> /*on_action*/) {}
 
     virtual void wake_event_loop() const = 0;
     virtual void pump_events() = 0;
     virtual void wait_events() = 0;
+    virtual void wait_events_timeout(int timeout_ms) {
+        (void)timeout_ms;
+        wait_events();
+    }
 
     // Appends pollable POSIX file descriptors (X11 socket, Wayland fd, wakeup pipe)
     // so `App::run()` can multiplex N windows simultaneously without starving secondary surfaces.
