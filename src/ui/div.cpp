@@ -17,6 +17,9 @@ void Div::prepaint(Rect bounds, Window& window, PrepaintContext& cx) {
     if (on_layout_) {
         on_layout_(bounds, cx.tree.content_height(layout_id_));
     }
+    if (on_layout_2d_) {
+        on_layout_2d_(bounds, cx.tree.content_size(layout_id_));
+    }
 
     Rect visible = cx.clip_rect.empty() ? bounds : bounds.intersect(cx.clip_rect);
     is_hovered_ = !visible.empty() && visible.contains(cx.mouse_pos);
@@ -25,6 +28,7 @@ void Div::prepaint(Rect bounds, Window& window, PrepaintContext& cx) {
         (cursor_ != CursorKind::Default) ||
         tab_stop_ || (role_ != Role::None) || !key_context_.empty() ||
         hover_style_.any() ||
+        drag_over_style_.any() ||
         static_cast<bool>(on_click_) ||
         static_cast<bool>(on_key_capture_) ||
         static_cast<bool>(on_key_) ||
@@ -41,6 +45,9 @@ void Div::prepaint(Rect bounds, Window& window, PrepaintContext& cx) {
         static_cast<bool>(on_pointer_) ||
         static_cast<bool>(on_mouse_enter_) ||
         static_cast<bool>(on_mouse_leave_) ||
+        static_cast<bool>(on_drag_) ||
+        static_cast<bool>(on_drag_over_) ||
+        static_cast<bool>(on_drop_) ||
         explicit_behavior_;
 
     const bool should_emit_hitbox = (id_ != 0) || has_handlers;
@@ -90,6 +97,9 @@ void Div::prepaint(Rect bounds, Window& window, PrepaintContext& cx) {
         hb.on_dismiss = on_dismiss_;
         hb.on_mouse_enter = on_mouse_enter_;
         hb.on_mouse_leave = on_mouse_leave_;
+        hb.on_drag = on_drag_;
+        hb.on_drag_over = on_drag_over_;
+        hb.on_drop = on_drop_;
         cx.hitboxes.insert(std::move(hb));
         child_cx.parent_hitbox_id = effective_id_;
     }
@@ -113,6 +123,7 @@ void Div::paint(Rect bounds, Scene& scene, PaintContext& cx) {
     const bool hovered = (cx.hitboxes && effective_id_ != 0)
                              ? cx.hitboxes->is_hovered(effective_id_)
                              : is_hovered_;
+    const bool drag_targeted = (effective_id_ != 0 && effective_id_ == cx.active_drop_target_id);
 
     Color target_bg = (hover_style_.has_bg && hovered) ? hover_style_.bg_color : bg_;
     Color target_bg_end = (gradient_ != GradientDirection::None)
@@ -121,6 +132,17 @@ void Div::paint(Rect bounds, Scene& scene, PaintContext& cx) {
     Color target_border = (hover_style_.has_border && hovered) ? hover_style_.border_col : border_color_;
     float target_opacity = (hover_style_.has_opacity && hovered) ? hover_style_.opacity_val : opacity_;
     float effective_bw = border_width_;
+
+    if (drag_targeted) {
+        if (drag_over_style_.has_bg) {
+            target_bg = drag_over_style_.bg_color;
+            target_bg_end = drag_over_style_.bg_color;
+        }
+        if (drag_over_style_.has_border) {
+            target_border = drag_over_style_.border_col;
+            effective_bw = std::max(effective_bw, 2.0f);
+        }
+    }
 
     if (is_focused_ && tab_stop_) {
         target_border = rgb(0x6BA4FF);
@@ -132,7 +154,7 @@ void Div::paint(Rect bounds, Scene& scene, PaintContext& cx) {
         const uint64_t kEndKey = effective_id_ * 0x9E3779B97F4A7C15ull ^ 2ull;
         const uint64_t kBorderKey = effective_id_ * 0x9E3779B97F4A7C15ull ^ 3ull;
         target_bg = cx.transitions->damp_color(kBgKey, target_bg, transition_speed_, cx.dt);
-        if (gradient_ != GradientDirection::None) {
+        if (gradient_ != GradientDirection::None && !drag_targeted) {
             target_bg_end = cx.transitions->damp_color(kEndKey, target_bg_end, transition_speed_, cx.dt);
         } else {
             target_bg_end = target_bg;
