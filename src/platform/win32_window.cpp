@@ -808,7 +808,7 @@ bool Win32Window::set_clipboard_image_rgba8(int width, int height, const uint8_t
         hdr->bV5GreenMask = 0x0000FF00u;
         hdr->bV5BlueMask  = 0x000000FFu;
         hdr->bV5AlphaMask = 0xFF000000u;
-        hdr->bV5CSType    = LCS_sRGB;
+        hdr->bV5CSType    = 0x73524742u; // LCS_sRGB without MinGW multi-char literal warning
         hdr->bV5Intent    = LCS_GM_IMAGES;
 
         uint8_t* px = dst + sizeof(BITMAPV5HEADER);
@@ -1419,6 +1419,72 @@ LRESULT Win32Window::handle_msg(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         case WM_IME_STARTCOMPOSITION: {
             apply_ime_rect();
             return DefWindowProcW(hwnd, msg, wParam, lParam);
+        }
+
+        case WM_IME_REQUEST: {
+            if (!cbs_.text_input.active()) break;
+            if (wParam == IMR_QUERYCHARPOSITION && lParam != 0) {
+                auto* chpos = reinterpret_cast<IMECHARPOSITION*>(lParam);
+                const size_t total_bytes = cbs_.text_input.text_byte_length ? cbs_.text_input.text_byte_length() : 0;
+                const std::string full_utf8 = cbs_.text_input.text_for_range
+                    ? cbs_.text_input.text_for_range({0, total_bytes}, nullptr)
+                    : std::string{};
+                size_t base_byte = 0;
+                if (cbs_.text_input.marked_text_range) {
+                    if (auto mr = cbs_.text_input.marked_text_range()) base_byte = mr->min();
+                    else if (cbs_.text_input.selected_text_range) {
+                        if (auto sr = cbs_.text_input.selected_text_range(true)) base_byte = sr->range.min();
+                    }
+                }
+                const size_t base_u16 = utf8_to_utf16_offset(full_utf8, base_byte);
+                const size_t target_byte = utf16_to_utf8_offset(full_utf8, base_u16 + static_cast<size_t>(chpos->dwCharPos));
+                Rect dip_r = ime_cursor_rect_;
+                if (cbs_.text_input.bounds_for_range) {
+                    if (auto br = cbs_.text_input.bounds_for_range({target_byte, target_byte})) {
+                        dip_r = *br;
+                    }
+                }
+                POINT pt_tl{
+                    static_cast<LONG>(std::lround(dip_r.x * dpi_scale_)),
+                    static_cast<LONG>(std::lround(dip_r.y * dpi_scale_))
+                };
+                ClientToScreen(hwnd, &pt_tl);
+                RECT doc_rc{};
+                GetClientRect(hwnd, &doc_rc);
+                POINT doc_tl{doc_rc.left, doc_rc.top};
+                POINT doc_br{doc_rc.right, doc_rc.bottom};
+                ClientToScreen(hwnd, &doc_tl);
+                ClientToScreen(hwnd, &doc_br);
+
+                chpos->pt = pt_tl;
+                chpos->cLineHeight = static_cast<UINT>(std::max<LONG>(1, static_cast<LONG>(std::lround(dip_r.h * dpi_scale_))));
+                chpos->rcDocument = {doc_tl.x, doc_tl.y, doc_br.x, doc_br.y};
+                return TRUE;
+            }
+            if (wParam == IMR_RECONVERTSTRING && cbs_.text_input.selected_text_range && cbs_.text_input.text_for_range) {
+                auto sel = cbs_.text_input.selected_text_range(false);
+                if (!sel.has_value() || sel->range.empty()) return 0;
+                const std::string target_utf8 = cbs_.text_input.text_for_range(sel->range, nullptr);
+                const std::wstring target_w = utf8_to_wide(target_utf8);
+                if (target_w.empty()) return 0;
+                const DWORD needed = static_cast<DWORD>(sizeof(RECONVERTSTRING) + (target_w.size() + 1) * sizeof(WCHAR));
+                if (lParam == 0) {
+                    return static_cast<LRESULT>(needed);
+                }
+                auto* rc = reinterpret_cast<RECONVERTSTRING*>(lParam);
+                if (rc->dwSize < needed) return 0;
+                rc->dwVersion = 0;
+                rc->dwStrLen = static_cast<DWORD>(target_w.size());
+                rc->dwStrOffset = static_cast<DWORD>(sizeof(RECONVERTSTRING));
+                rc->dwCompStrLen = static_cast<DWORD>(target_w.size());
+                rc->dwCompStrOffset = 0;
+                rc->dwTargetStrLen = static_cast<DWORD>(target_w.size());
+                rc->dwTargetStrOffset = 0;
+                auto* dst = reinterpret_cast<WCHAR*>(reinterpret_cast<uint8_t*>(rc) + sizeof(RECONVERTSTRING));
+                std::memcpy(dst, target_w.data(), (target_w.size() + 1) * sizeof(WCHAR));
+                return static_cast<LRESULT>(needed);
+            }
+            break;
         }
 
         case WM_IME_COMPOSITION: {

@@ -21,6 +21,7 @@
 #include "prismaui/input/actions.h"
 #include "prismaui/input/dnd.h"
 #include "prismaui/input/events.h"
+#include "prismaui/input/text_input.h"
 #include "prismaui/platform/platform_window.h"
 #include "prismaui/ui/element.h"
 #include "prismaui/ui/retained_view.h"
@@ -152,6 +153,21 @@ public:
     // Updates the focused text input caret rectangle (in DIPs) for OS IME candidate window placement.
     virtual void set_text_input_rect(Rect cursor_dip) { local_ime_rect_ = cursor_dip; }
     virtual Rect text_input_rect() const { return local_ime_rect_; }
+
+    // Registers a bidirectional `TextInputHandler` for a focusable element during the current frame.
+    virtual void register_text_input_handler(uint64_t focus_id, TextInputHandler* handler) {
+        if (focus_id != 0 && handler != nullptr) {
+            local_input_handlers_[focus_id] = handler;
+        }
+    }
+    void register_text_input_handler(FocusHandle handle, TextInputHandler* handler) {
+        if (handle.valid()) register_text_input_handler(handle.id, handler);
+    }
+    virtual TextInputHandler* active_text_input_handler() const {
+        if (local_focused_id_ == 0) return nullptr;
+        auto it = local_input_handlers_.find(local_focused_id_);
+        return it != local_input_handlers_.end() ? it->second : nullptr;
+    }
 
     virtual FrameArena& frame_arena() { return frame_arena_; }
     virtual StateStore& state_store() { return state_store_; }
@@ -327,6 +343,7 @@ protected:
     uint64_t next_focus_handle_id_ = 1;
     uint64_t local_focused_id_ = 0;
     Rect local_ime_rect_{};
+    std::unordered_map<uint64_t, TextInputHandler*> local_input_handlers_{};
     bool local_pointer_locked_ = false;
 };
 
