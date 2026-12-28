@@ -153,6 +153,48 @@ inline std::optional<std::string> run_file_dialog_safe(bool save, const FileDial
     return out.empty() ? std::nullopt : std::optional<std::string>(std::move(out));
 }
 
+inline std::vector<std::string> run_open_files_dialog_safe(const FileDialogOptions& opts) {
+    std::vector<std::string> args = {"zenity", "--file-selection", "--multiple", "--separator=\n"};
+    if (!opts.title.empty()) args.push_back("--title=" + opts.title);
+    for (const auto& f : opts.filters) {
+        if (f.extensions.empty()) continue;
+        std::string spec = f.label.empty() ? std::string("Files | ") : (f.label + " | ");
+        size_t start = 0;
+        while (start < f.extensions.size()) {
+            size_t semi = f.extensions.find(';', start);
+            std::string tok = f.extensions.substr(
+                start, semi == std::string::npos ? std::string::npos : (semi - start));
+            if (!tok.empty()) { spec += tok; spec.push_back(' '); }
+            if (semi == std::string::npos) break;
+            start = semi + 1;
+        }
+        args.push_back("--file-filter=" + spec);
+    }
+
+    std::string out;
+    if (!exec_process(args, {}, &out)) return {};
+    std::vector<std::string> results;
+    size_t pos = 0;
+    while (pos < out.size()) {
+        size_t nl = out.find('\n', pos);
+        std::string line = out.substr(pos, nl == std::string::npos ? std::string::npos : nl - pos);
+        while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+        if (!line.empty()) results.push_back(std::move(line));
+        if (nl == std::string::npos) break;
+        pos = nl + 1;
+    }
+    return results;
+}
+
+inline std::optional<std::string> run_folder_dialog_safe(const FileDialogOptions& opts) {
+    std::vector<std::string> args = {"zenity", "--file-selection", "--directory"};
+    if (!opts.title.empty()) args.push_back("--title=" + opts.title);
+    std::string out;
+    if (!exec_process(args, {}, &out)) return std::nullopt;
+    while (!out.empty() && (out.back() == '\n' || out.back() == '\r')) out.pop_back();
+    return out.empty() ? std::nullopt : std::optional<std::string>(std::move(out));
+}
+
 } // namespace prismaui::posix_detail
 
 #endif

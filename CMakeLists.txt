@@ -53,7 +53,7 @@ elseif (WIN32)
         src/platform/win32_window.cpp
     )
     target_link_libraries(prismaui PUBLIC
-        user32 gdi32 shell32 comdlg32 d3d11 dxgi d3dcompiler opengl32 dwrite winmm dwmapi imm32
+        user32 gdi32 shell32 comdlg32 ole32 d3d11 dxgi d3dcompiler opengl32 dwrite winmm dwmapi imm32
     )
     target_compile_definitions(prismaui PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE)
 elseif (APPLE)

@@ -319,7 +319,11 @@ bool GL3Backend::initialize(HWND hwnd, int phys_w, int phys_h) {
 
     const char* ver_str = reinterpret_cast<const char*>(glGetString(GL_VERSION));
     int major = 0, minor = 0;
+#ifdef _MSC_VER
+    if (!ver_str || sscanf_s(ver_str, "%d.%d", &major, &minor) < 2 || major < 3) {
+#else
     if (!ver_str || std::sscanf(ver_str, "%d.%d", &major, &minor) < 2 || major < 3) {
+#endif
         return false;
     }
     backend_label_ = "OpenGL " + std::to_string(major) + "." + std::to_string(minor);

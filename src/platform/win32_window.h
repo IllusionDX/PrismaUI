@@ -30,6 +30,11 @@ public:
     void destroy_child_viewport_surface(void* child_handle) override;
     void show() override;
     void close() override;
+    void set_title(std::string_view title) override;
+    void set_min_size(int min_dip_w, int min_dip_h) override;
+    void set_max_size(int max_dip_w, int max_dip_h) override;
+    bool is_maximized() const override;
+    void set_window_icon_rgba8(int width, int height, const uint8_t* rgba8) override;
     void minimize() override;
     void toggle_maximize() override;
     void start_system_move() override;
@@ -52,13 +57,18 @@ public:
     std::vector<MonitorInfo> monitors() const override;
     std::string clipboard_text() const override;
     void set_clipboard_text(std::string_view text) const override;
+    std::optional<ClipboardImage> clipboard_image_rgba8() const override;
+    bool set_clipboard_image_rgba8(int width, int height, const uint8_t* rgba8) const override;
 
     std::optional<std::string> open_file_dialog(const FileDialogOptions& opts) const override;
+    std::vector<std::string> open_files_dialog(const FileDialogOptions& opts) const override;
+    std::optional<std::string> open_folder_dialog(const FileDialogOptions& opts) const override;
     std::optional<std::string> save_file_dialog(const FileDialogOptions& opts) const override;
     void wake_event_loop() const override;
 
     void pump_events() override;
     void wait_events() override;
+    void wait_events_timeout(int timeout_ms) override;
 
 private:
     struct WinTabState;
@@ -70,6 +80,11 @@ private:
     void apply_ime_rect();
 
     HWND hwnd_ = nullptr;
+    HICON owned_icon_ = nullptr;
+    int min_dip_w_ = 0;
+    int min_dip_h_ = 0;
+    int max_dip_w_ = 0;
+    int max_dip_h_ = 0;
     int phys_w_ = 1280;
     int phys_h_ = 760;
     float dpi_scale_ = 1.0f;

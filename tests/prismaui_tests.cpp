@@ -2630,6 +2630,106 @@ void test_thorvg_svg_and_lottie_vector_cache() {
     CHECK(((f30_right >> 8) & 0xFFu) > 180); // Green box moved to x=48 on frame 30
 }
 
+void test_desktop_primitives_timers_close_veto_clipboard_image_and_menus() {
+    // 1) MenuSpec structure
+    MenuSpec file_menu{
+        "File",
+        {
+            MenuItemSpec::action("Open...", "doc::open", "secondary-o"),
+            MenuItemSpec::separator(),
+            MenuItemSpec::sub("Export", {MenuItemSpec::action("PNG...", "doc::export_png")}),
+            MenuItemSpec::action("Quit", "app::quit", "secondary-q")
+        }
+    };
+    CHECK(file_menu.items.size() == 4);
+    CHECK(file_menu.items[1].kind == MenuItemSpec::Kind::Separator);
+    CHECK(file_menu.items[2].kind == MenuItemSpec::Kind::Submenu);
+    CHECK(file_menu.items[2].submenu.size() == 1);
+
+#ifdef _WIN32
+    // 2) Live Win32 UiSurface: close veto, timers, title/min-max/icon, and real CF_DIBV5 image clipboard round-trip
+    WindowOptions opts{};
+    opts.title = "Desktop Test";
+    opts.width = 320;
+    opts.height = 240;
+    opts.min_size = Size{200.0f, 150.0f};
+    opts.max_size = Size{1600.0f, 1200.0f};
+    opts.backend = PreferredBackend::Software;
+    opts.decorations = WindowDecorations::ClientSide;
+
+    UiSurface surf;
+    CHECK(surf.create_standalone(opts, [](Window&) -> ElementPtr {
+        return div().size_full().bg(rgb(0x181820)).into_any();
+    }));
+    Window* w = surf.window();
+    CHECK(w != nullptr);
+
+    // Runtime window metadata & icon
+    w->set_title("Desktop Test*");
+    w->set_min_size(240, 180);
+    w->set_max_size(1920, 1080);
+    const std::vector<uint8_t> icon_rgba(16 * 16 * 4, 200u);
+    w->set_window_icon_rgba8(16, 16, icon_rgba.data());
+    w->set_menus({file_menu});
+
+    // Close veto: return false on first WM_CLOSE -> window stays open; return true on second -> closes cleanly
+    bool allow_close = false;
+    int close_attempts = 0;
+    w->on_close_requested([&](Window&) {
+        ++close_attempts;
+        return allow_close;
+    });
+    HWND hwnd = static_cast<HWND>(w->native_window_handle());
+    CHECK(hwnd != nullptr);
+    SendMessageW(hwnd, WM_CLOSE, 0, 0);
+    CHECK(close_attempts == 1);
+    CHECK(surf.is_open());
+
+    // Event-loop timers: one-shot timeout + repeating interval + cancel
+    int timeout_hits = 0;
+    int interval_hits = 0;
+    TimerId t1 = w->set_timeout(5, [&](Window&) { ++timeout_hits; });
+    TimerId t2 = w->set_interval(5, [&](Window&) { ++interval_hits; });
+    CHECK(t1 != 0 && t2 != 0 && t1 != t2);
+    CHECK(surf.next_timer_wait_ms() >= 0 && surf.next_timer_wait_ms() <= 10);
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    CHECK(surf.fire_due_timers());
+    CHECK(timeout_hits == 1);
+    CHECK(interval_hits == 1);
+
+    w->cancel_timer(t2);
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    surf.fire_due_timers();
+    CHECK(timeout_hits == 1);
+    CHECK(interval_hits == 1);
+    CHECK(surf.next_timer_wait_ms() == -1);
+
+    // CF_DIBV5 image clipboard round-trip (4x2 RGBA8 with distinct pixels)
+    const uint8_t img_in[4 * 2 * 4] = {
+        255,   0,   0, 255,    0, 255,   0, 255,    0,   0, 255, 255,  255, 255,   0, 128,
+         10,  20,  30, 255,   40,  50,  60, 255,   70,  80,  90, 255,  100, 110, 120, 200
+    };
+    if (w->set_clipboard_image_rgba8(4, 2, img_in)) {
+        auto img_out = w->clipboard_image_rgba8();
+        CHECK(img_out.has_value() && img_out->valid());
+        if (img_out.has_value() && img_out->valid()) {
+            CHECK(img_out->width == 4 && img_out->height == 2);
+            CHECK(img_out->rgba8[0] == 255 && img_out->rgba8[1] == 0 && img_out->rgba8[2] == 0 && img_out->rgba8[3] == 255);
+            CHECK(img_out->rgba8[4] == 0 && img_out->rgba8[5] == 255 && img_out->rgba8[6] == 0);
+            CHECK(img_out->rgba8[12] == 255 && img_out->rgba8[13] == 255 && img_out->rgba8[14] == 0 && img_out->rgba8[15] == 128);
+            CHECK(img_out->rgba8[28] == 100 && img_out->rgba8[29] == 110 && img_out->rgba8[30] == 120 && img_out->rgba8[31] == 200);
+        }
+    }
+
+    // Allow close now
+    allow_close = true;
+    SendMessageW(hwnd, WM_CLOSE, 0, 0);
+    CHECK(close_attempts == 2);
+    CHECK(!surf.is_open());
+#endif
+}
+
 } // namespace
 
 int main() {
@@ -2663,9 +2763,10 @@ int main() {
     test_compositing_paths_vulkan_and_desktop_apis();
     test_cpp20_retained_tree_zero_copy_canvas_and_shared_device();
     test_thorvg_svg_and_lottie_vector_cache();
+    test_desktop_primitives_timers_close_veto_clipboard_image_and_menus();
 
     if (g_failed == 0) {
-        std::printf("PrismaUI tests: ALL PASSED (28/28)\n");
+        std::printf("PrismaUI tests: ALL PASSED (29/29)\n");
         return 0;
     }
     std::fprintf(stderr, "PrismaUI tests: %d FAILED\n", g_failed);

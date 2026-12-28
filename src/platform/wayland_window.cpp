@@ -161,8 +161,12 @@ const wl_keyboard_listener kKeyboardListener = {
     [](void*, wl_keyboard*, uint32_t, int32_t fd, uint32_t) {
         if (fd >= 0) close(fd);
     },
-    [](void*, wl_keyboard*, uint32_t, wl_surface*, wl_array*) {},
-    [](void*, wl_keyboard*, uint32_t, wl_surface*) {},
+    [](void* data, wl_keyboard*, uint32_t, wl_surface*, wl_array*) {
+        static_cast<WaylandWindow*>(data)->on_keyboard_focus(true);
+    },
+    [](void* data, wl_keyboard*, uint32_t, wl_surface*) {
+        static_cast<WaylandWindow*>(data)->on_keyboard_focus(false);
+    },
     [](void* data, wl_keyboard*, uint32_t, uint32_t, uint32_t k, uint32_t state) {
         static_cast<WaylandWindow*>(data)->on_keyboard_key(k, state);
     },
@@ -516,7 +520,14 @@ void WaylandWindow::on_xdg_configure(int32_t width, int32_t height) {
     }
 }
 
+void WaylandWindow::on_keyboard_focus(bool active) {
+    if (cbs_.on_window_focus) cbs_.on_window_focus(active);
+}
+
 void WaylandWindow::on_xdg_close() {
+    if (cbs_.on_close_requested && !cbs_.on_close_requested()) {
+        return; // Close vetoed by application
+    }
     open_ = false;
     if (cbs_.on_close) cbs_.on_close();
 }
@@ -780,8 +791,50 @@ void WaylandWindow::set_clipboard_text(std::string_view text) const {
     (void)posix_detail::exec_process({"wl-copy"}, text, nullptr);
 }
 
+void WaylandWindow::set_title(std::string_view title) {
+#ifdef PRISMAUI_HAS_WAYLAND_XDG
+    if (xdg_toplevel_) {
+        std::string s(title);
+        xdg_toplevel_set_title(xdg_toplevel_, s.c_str());
+        if (display_) wl_display_flush(display_);
+    }
+#else
+    (void)title;
+#endif
+}
+
+void WaylandWindow::set_min_size(int min_dip_w, int min_dip_h) {
+#ifdef PRISMAUI_HAS_WAYLAND_XDG
+    if (xdg_toplevel_) {
+        xdg_toplevel_set_min_size(xdg_toplevel_, std::max(0, min_dip_w), std::max(0, min_dip_h));
+        if (display_) wl_display_flush(display_);
+    }
+#else
+    (void)min_dip_w; (void)min_dip_h;
+#endif
+}
+
+void WaylandWindow::set_max_size(int max_dip_w, int max_dip_h) {
+#ifdef PRISMAUI_HAS_WAYLAND_XDG
+    if (xdg_toplevel_) {
+        xdg_toplevel_set_max_size(xdg_toplevel_, std::max(0, max_dip_w), std::max(0, max_dip_h));
+        if (display_) wl_display_flush(display_);
+    }
+#else
+    (void)max_dip_w; (void)max_dip_h;
+#endif
+}
+
 std::optional<std::string> WaylandWindow::open_file_dialog(const FileDialogOptions& opts) const {
     return posix_detail::run_file_dialog_safe(false, opts);
+}
+
+std::vector<std::string> WaylandWindow::open_files_dialog(const FileDialogOptions& opts) const {
+    return posix_detail::run_open_files_dialog_safe(opts);
+}
+
+std::optional<std::string> WaylandWindow::open_folder_dialog(const FileDialogOptions& opts) const {
+    return posix_detail::run_folder_dialog_safe(opts);
 }
 
 std::optional<std::string> WaylandWindow::save_file_dialog(const FileDialogOptions& opts) const {
@@ -830,6 +883,10 @@ void WaylandWindow::pump_events() {
 }
 
 void WaylandWindow::wait_events() {
+    wait_events_timeout(anim_timer_ ? 8 : -1);
+}
+
+void WaylandWindow::wait_events_timeout(int timeout_ms) {
     if (!display_) return;
     while (wl_display_prepare_read(display_) != 0) {
         wl_display_dispatch_pending(display_);
@@ -846,7 +903,6 @@ void WaylandWindow::wait_events() {
         nfds = 2;
     }
 
-    int timeout_ms = anim_timer_ ? 8 : -1;
     int ret = poll(fds, static_cast<nfds_t>(nfds), timeout_ms);
     if (ret > 0 && (fds[0].revents & POLLIN)) {
         wl_display_read_events(display_);

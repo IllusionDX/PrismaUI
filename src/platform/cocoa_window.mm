@@ -57,11 +57,39 @@ uint32_t cocoa_pressed_buttons_mask() {
 
 } // namespace
 
+@interface PrismaMenuTarget : NSObject
+@property (nonatomic, assign) std::function<void(std::string_view)>* callback;
+- (void)onMenuItem:(NSMenuItem*)sender;
+@end
+
+@implementation PrismaMenuTarget
+- (void)onMenuItem:(NSMenuItem*)sender {
+    if (!self.callback || !(*self.callback)) return;
+    NSString* action = sender.representedObject;
+    if ([action isKindOfClass:[NSString class]] && action.UTF8String) {
+        (*self.callback)(action.UTF8String);
+    }
+}
+@end
+
 @interface PrismaWindowDelegate : NSObject <NSWindowDelegate>
 @property (nonatomic, assign) prismaui::CocoaWindow* owner;
 @end
 
 @implementation PrismaWindowDelegate
+- (BOOL)windowShouldClose:(NSWindow*)sender {
+    (void)sender;
+    if (self.owner) return self.owner->notify_close_requested() ? YES : NO;
+    return YES;
+}
+- (void)windowDidBecomeKey:(NSNotification*)notification {
+    (void)notification;
+    if (self.owner) self.owner->notify_window_focus(true);
+}
+- (void)windowDidResignKey:(NSNotification*)notification {
+    (void)notification;
+    if (self.owner) self.owner->notify_window_focus(false);
+}
 - (void)windowWillClose:(NSNotification*)notification {
     (void)notification;
     if (self.owner) self.owner->notify_close();
@@ -263,6 +291,8 @@ struct CocoaWindow::ObjcState {
     NSWindow* window = nil;
     PrismaNSView* view = nil;
     PrismaWindowDelegate* delegate = nil;
+    PrismaMenuTarget* menu_target = nil;
+    std::function<void(std::string_view)> menu_action_cb;
     NSTimer* anim_timer = nil;
 };
 
@@ -270,6 +300,16 @@ CocoaWindow::CocoaWindow() : objc_(std::make_unique<ObjcState>()) {}
 
 CocoaWindow::~CocoaWindow() {
     close();
+}
+
+void CocoaWindow::configure_window_style(WindowDecorations decorations, WindowKind kind, bool always_on_top) {
+    decorations_ = decorations;
+    kind_ = kind;
+    always_on_top_ = always_on_top;
+}
+
+void CocoaWindow::configure_window_placement(std::optional<Vec2> initial_pos_px, void* /*owner_native_handle*/) {
+    initial_pos_px_ = initial_pos_px;
 }
 
 void* CocoaWindow::native_handle() const {
@@ -294,6 +334,11 @@ bool CocoaWindow::create_toplevel(const std::string& title, int dip_w, int dip_h
         NSRect frame = NSMakeRect(0, 0, std::max(1, dip_w), std::max(1, dip_h));
         NSWindowStyleMask style = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
                                   NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable;
+        if (kind_ == WindowKind::PopUp) {
+            style = NSWindowStyleMaskBorderless;
+        } else if (decorations_ == WindowDecorations::ClientSide) {
+            style |= NSWindowStyleMaskFullSizeContentView;
+        }
         objc_->window = [[NSWindow alloc] initWithContentRect:frame
                                                     styleMask:style
                                                       backing:NSBackingStoreBuffered
@@ -301,7 +346,18 @@ bool CocoaWindow::create_toplevel(const std::string& title, int dip_w, int dip_h
         if (!objc_->window) return false;
 
         objc_->window.title = [NSString stringWithUTF8String:title.c_str()];
-        [objc_->window center];
+        if (decorations_ == WindowDecorations::ClientSide && kind_ != WindowKind::PopUp) {
+            objc_->window.titlebarAppearsTransparent = YES;
+            objc_->window.titleVisibility = NSWindowTitleHidden;
+        }
+        if (always_on_top_ || kind_ == WindowKind::FloatingUtility) {
+            objc_->window.level = NSFloatingWindowLevel;
+        }
+        if (initial_pos_px_.has_value()) {
+            [objc_->window setFrameTopLeftPoint:NSMakePoint(initial_pos_px_->x, initial_pos_px_->y)];
+        } else {
+            [objc_->window center];
+        }
 
         objc_->delegate = [[PrismaWindowDelegate alloc] init];
         objc_->delegate.owner = this;
@@ -387,9 +443,91 @@ void CocoaWindow::close() {
             objc_->delegate.owner = nullptr;
             objc_->delegate = nil;
         }
+        if (objc_->menu_target) {
+            objc_->menu_target.callback = nullptr;
+            objc_->menu_target = nil;
+        }
         if (cursor_hidden_) {
             [NSCursor unhide];
             cursor_hidden_ = false;
+        }
+    }
+}
+
+void CocoaWindow::set_title(std::string_view title) {
+    @autoreleasepool {
+        if (objc_->window) {
+            NSString* s = [[NSString alloc] initWithBytes:title.data()
+                                                   length:title.size()
+                                                 encoding:NSUTF8StringEncoding];
+            if (s) objc_->window.title = s;
+        }
+    }
+}
+
+void CocoaWindow::set_min_size(int min_dip_w, int min_dip_h) {
+    @autoreleasepool {
+        if (objc_->window) {
+            objc_->window.contentMinSize = NSMakeSize(std::max(1, min_dip_w), std::max(1, min_dip_h));
+        }
+    }
+}
+
+void CocoaWindow::set_max_size(int max_dip_w, int max_dip_h) {
+    @autoreleasepool {
+        if (objc_->window) {
+            CGFloat mw = max_dip_w > 0 ? static_cast<CGFloat>(max_dip_w) : FLT_MAX;
+            CGFloat mh = max_dip_h > 0 ? static_cast<CGFloat>(max_dip_h) : FLT_MAX;
+            objc_->window.contentMaxSize = NSMakeSize(mw, mh);
+        }
+    }
+}
+
+bool CocoaWindow::is_maximized() const {
+    @autoreleasepool {
+        return objc_->window ? (objc_->window.isZoomed == YES) : false;
+    }
+}
+
+void CocoaWindow::set_window_icon_rgba8(int width, int height, const uint8_t* rgba8) {
+    if (!rgba8 || width <= 0 || height <= 0) return;
+    @autoreleasepool {
+        NSBitmapImageRep* rep = [[NSBitmapImageRep alloc]
+            initWithBitmapDataPlanes:nullptr
+                          pixelsWide:width
+                          pixelsHigh:height
+                       bitsPerSample:8
+                     samplesPerPixel:4
+                            hasAlpha:YES
+                            isPlanar:NO
+                      colorSpaceName:NSDeviceRGBColorSpace
+                         bytesPerRow:width * 4
+                        bitsPerPixel:32];
+        if (rep && rep.bitmapData) {
+            std::memcpy(rep.bitmapData, rgba8, static_cast<size_t>(width) * height * 4u);
+            NSImage* img = [[NSImage alloc] initWithSize:NSMakeSize(width, height)];
+            [img addRepresentation:rep];
+            [NSApp setApplicationIconImage:img];
+        }
+    }
+}
+
+void CocoaWindow::minimize() {
+    @autoreleasepool {
+        if (objc_->window) [objc_->window miniaturize:nil];
+    }
+}
+
+void CocoaWindow::toggle_maximize() {
+    @autoreleasepool {
+        if (objc_->window) [objc_->window zoom:nil];
+    }
+}
+
+void CocoaWindow::start_system_move() {
+    @autoreleasepool {
+        if (objc_->window && [NSApp currentEvent]) {
+            [objc_->window performWindowDragWithEvent:[NSApp currentEvent]];
         }
     }
 }
@@ -496,11 +634,110 @@ void CocoaWindow::set_clipboard_text(std::string_view text) const {
     }
 }
 
+std::optional<ClipboardImage> CocoaWindow::clipboard_image_rgba8() const {
+    @autoreleasepool {
+        NSPasteboard* pb = [NSPasteboard generalPasteboard];
+        NSData* data = [pb dataForType:NSPasteboardTypePNG];
+        if (!data) data = [pb dataForType:NSPasteboardTypeTIFF];
+        if (!data) return std::nullopt;
+
+        NSImage* ns_img = [[NSImage alloc] initWithData:data];
+        CGImageRef cg = [ns_img CGImageForProposedRect:nullptr context:nil hints:nil];
+        if (!cg) return std::nullopt;
+
+        const int w = static_cast<int>(CGImageGetWidth(cg));
+        const int h = static_cast<int>(CGImageGetHeight(cg));
+        if (w <= 0 || h <= 0 || w > 16384 || h > 16384) return std::nullopt;
+
+        ClipboardImage out{};
+        out.width = w;
+        out.height = h;
+        out.rgba8.assign(static_cast<size_t>(w) * static_cast<size_t>(h) * 4u, 0);
+
+        CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+        CGContextRef ctx = CGBitmapContextCreate(
+            out.rgba8.data(), static_cast<size_t>(w), static_cast<size_t>(h),
+            8, static_cast<size_t>(w) * 4u, cs,
+            kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+        CGColorSpaceRelease(cs);
+        if (!ctx) return std::nullopt;
+
+        CGContextDrawImage(ctx, CGRectMake(0, 0, w, h), cg);
+        CGContextRelease(ctx);
+
+        // Unpremultiply RGB back to straight RGBA8 so consumers get exact colors
+        for (size_t i = 0; i < out.rgba8.size(); i += 4) {
+            uint8_t a = out.rgba8[i + 3];
+            if (a > 0 && a < 255) {
+                out.rgba8[i + 0] = static_cast<uint8_t>(std::min<int>(255, (out.rgba8[i + 0] * 255) / a));
+                out.rgba8[i + 1] = static_cast<uint8_t>(std::min<int>(255, (out.rgba8[i + 1] * 255) / a));
+                out.rgba8[i + 2] = static_cast<uint8_t>(std::min<int>(255, (out.rgba8[i + 2] * 255) / a));
+            }
+        }
+        return out;
+    }
+}
+
+bool CocoaWindow::set_clipboard_image_rgba8(int width, int height, const uint8_t* rgba8) const {
+    if (!rgba8 || width <= 0 || height <= 0) return false;
+    @autoreleasepool {
+        NSBitmapImageRep* rep = [[NSBitmapImageRep alloc]
+            initWithBitmapDataPlanes:nullptr
+                          pixelsWide:width
+                          pixelsHigh:height
+                       bitsPerSample:8
+                     samplesPerPixel:4
+                            hasAlpha:YES
+                            isPlanar:NO
+                      colorSpaceName:NSDeviceRGBColorSpace
+                         bytesPerRow:width * 4
+                        bitsPerPixel:32];
+        if (!rep || !rep.bitmapData) return false;
+        std::memcpy(rep.bitmapData, rgba8, static_cast<size_t>(width) * static_cast<size_t>(height) * 4u);
+        NSData* png = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+        if (!png) return false;
+        NSPasteboard* pb = [NSPasteboard generalPasteboard];
+        [pb clearContents];
+        return [pb setData:png forType:NSPasteboardTypePNG] == YES;
+    }
+}
+
 std::optional<std::string> CocoaWindow::open_file_dialog(const FileDialogOptions& opts) const {
     @autoreleasepool {
         NSOpenPanel* panel = [NSOpenPanel openPanel];
         panel.canChooseFiles = YES;
         panel.canChooseDirectories = NO;
+        panel.allowsMultipleSelection = NO;
+        if (!opts.title.empty()) panel.title = [NSString stringWithUTF8String:opts.title.c_str()];
+        if ([panel runModal] == NSModalResponseOK && panel.URL && panel.URL.path.UTF8String) {
+            return std::string(panel.URL.path.UTF8String);
+        }
+        return std::nullopt;
+    }
+}
+
+std::vector<std::string> CocoaWindow::open_files_dialog(const FileDialogOptions& opts) const {
+    std::vector<std::string> results;
+    @autoreleasepool {
+        NSOpenPanel* panel = [NSOpenPanel openPanel];
+        panel.canChooseFiles = YES;
+        panel.canChooseDirectories = NO;
+        panel.allowsMultipleSelection = YES;
+        if (!opts.title.empty()) panel.title = [NSString stringWithUTF8String:opts.title.c_str()];
+        if ([panel runModal] == NSModalResponseOK) {
+            for (NSURL* url in panel.URLs) {
+                if (url.path && url.path.UTF8String) results.emplace_back(url.path.UTF8String);
+            }
+        }
+    }
+    return results;
+}
+
+std::optional<std::string> CocoaWindow::open_folder_dialog(const FileDialogOptions& opts) const {
+    @autoreleasepool {
+        NSOpenPanel* panel = [NSOpenPanel openPanel];
+        panel.canChooseFiles = NO;
+        panel.canChooseDirectories = YES;
         panel.allowsMultipleSelection = NO;
         if (!opts.title.empty()) panel.title = [NSString stringWithUTF8String:opts.title.c_str()];
         if ([panel runModal] == NSModalResponseOK && panel.URL && panel.URL.path.UTF8String) {
@@ -556,9 +793,90 @@ void CocoaWindow::pump_events() {
     }
 }
 
-void CocoaWindow::wait_events() {
+void CocoaWindow::set_system_menus(const std::vector<MenuSpec>& menus,
+                                   std::function<void(std::string_view action_name)> on_action) {
+    if (is_child_) return; // Never overwrite host DAW menu bar when embedded as VST3/AU!
     @autoreleasepool {
-        NSDate* until = anim_timer_ ? [NSDate dateWithTimeIntervalSinceNow:0.008] : [NSDate distantFuture];
+        objc_->menu_action_cb = std::move(on_action);
+        if (!objc_->menu_target) {
+            objc_->menu_target = [[PrismaMenuTarget alloc] init];
+        }
+        objc_->menu_target.callback = &objc_->menu_action_cb;
+
+        auto parse_shortcut = [](const std::string& sc, NSEventModifierFlags& out_mods) -> NSString* {
+            out_mods = 0;
+            if (sc.empty()) return @"";
+            std::string lower;
+            for (char c : sc) lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+            size_t pos = 0;
+            std::string key_tok;
+            while (pos < lower.size()) {
+                size_t dash = lower.find('-', pos);
+                std::string tok = lower.substr(pos, dash == std::string::npos ? std::string::npos : dash - pos);
+                if (tok == "secondary" || tok == "cmd" || tok == "super") out_mods |= NSEventModifierFlagCommand;
+                else if (tok == "ctrl")  out_mods |= NSEventModifierFlagControl;
+                else if (tok == "shift") out_mods |= NSEventModifierFlagShift;
+                else if (tok == "alt" || tok == "opt") out_mods |= NSEventModifierFlagOption;
+                else key_tok = tok;
+                if (dash == std::string::npos) break;
+                pos = dash + 1;
+            }
+            return key_tok.empty() ? @"" : [NSString stringWithUTF8String:key_tok.c_str()];
+        };
+
+        std::function<void(NSMenu*, const std::vector<MenuItemSpec>&)> populate;
+        populate = [&](NSMenu* target_menu, const std::vector<MenuItemSpec>& items) {
+            for (const auto& it : items) {
+                if (it.kind == MenuItemSpec::Kind::Separator) {
+                    [target_menu addItem:[NSMenuItem separatorItem]];
+                } else if (it.kind == MenuItemSpec::Kind::Submenu) {
+                    NSString* title = [NSString stringWithUTF8String:it.label.c_str()];
+                    NSMenuItem* parent_item = [[NSMenuItem alloc] initWithTitle:title action:nil keyEquivalent:@""];
+                    parent_item.enabled = it.enabled ? YES : NO;
+                    NSMenu* sub = [[NSMenu alloc] initWithTitle:title];
+                    sub.autoenablesItems = NO;
+                    populate(sub, it.submenu);
+                    parent_item.submenu = sub;
+                    [target_menu addItem:parent_item];
+                } else {
+                    NSEventModifierFlags mods = 0;
+                    NSString* key_eq = parse_shortcut(it.shortcut, mods);
+                    NSString* title = [NSString stringWithUTF8String:it.label.c_str()];
+                    NSMenuItem* mi = [[NSMenuItem alloc] initWithTitle:title
+                                                                action:@selector(onMenuItem:)
+                                                         keyEquivalent:key_eq];
+                    mi.keyEquivalentModifierMask = mods;
+                    mi.target = objc_->menu_target;
+                    mi.representedObject = [NSString stringWithUTF8String:it.action_name.c_str()];
+                    mi.enabled = it.enabled ? YES : NO;
+                    [target_menu addItem:mi];
+                }
+            }
+        };
+
+        NSMenu* main_bar = [[NSMenu alloc] initWithTitle:@""];
+        for (const auto& menu : menus) {
+            NSString* mtitle = [NSString stringWithUTF8String:menu.title.c_str()];
+            NSMenuItem* top_item = [[NSMenuItem alloc] initWithTitle:mtitle action:nil keyEquivalent:@""];
+            NSMenu* sub = [[NSMenu alloc] initWithTitle:mtitle];
+            sub.autoenablesItems = NO;
+            populate(sub, menu.items);
+            top_item.submenu = sub;
+            [main_bar addItem:top_item];
+        }
+        [NSApp setMainMenu:main_bar];
+    }
+}
+
+void CocoaWindow::wait_events() {
+    wait_events_timeout(anim_timer_ ? 8 : -1);
+}
+
+void CocoaWindow::wait_events_timeout(int timeout_ms) {
+    @autoreleasepool {
+        NSDate* until = (timeout_ms < 0)
+                            ? [NSDate distantFuture]
+                            : [NSDate dateWithTimeIntervalSinceNow:static_cast<double>(timeout_ms) / 1000.0];
         NSEvent* ev = [NSApp nextEventMatchingMask:NSEventMaskAny
                                          untilDate:until
                                             inMode:NSDefaultRunLoopMode
@@ -582,6 +900,15 @@ void CocoaWindow::notify_resize(int dip_w, int dip_h, float scale) {
 
 void CocoaWindow::notify_paint() {
     if (cbs_.on_paint) cbs_.on_paint();
+}
+
+bool CocoaWindow::notify_close_requested() {
+    if (cbs_.on_close_requested) return cbs_.on_close_requested();
+    return true;
+}
+
+void CocoaWindow::notify_window_focus(bool active) {
+    if (cbs_.on_window_focus) cbs_.on_window_focus(active);
 }
 
 void CocoaWindow::notify_close() {

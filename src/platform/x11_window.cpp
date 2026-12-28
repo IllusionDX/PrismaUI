@@ -428,6 +428,87 @@ void X11Window::close() {
     wake_event_loop();
 }
 
+void X11Window::set_title(std::string_view title) {
+    if (!display_ || !window_ || is_child_) return;
+    std::string s(title);
+    XStoreName(display_, window_, s.c_str());
+    Atom net_wm_name = XInternAtom(display_, "_NET_WM_NAME", False);
+    XChangeProperty(display_, window_, net_wm_name, atom_utf8_, 8, PropModeReplace,
+                    reinterpret_cast<const unsigned char*>(s.data()), static_cast<int>(s.size()));
+    XFlush(display_);
+}
+
+void X11Window::set_min_size(int min_dip_w, int min_dip_h) {
+    min_dip_w_ = std::max(0, min_dip_w);
+    min_dip_h_ = std::max(0, min_dip_h);
+    if (!display_ || !window_ || is_child_) return;
+    XSizeHints* hints = XAllocSizeHints();
+    if (!hints) return;
+    hints->flags = 0;
+    if (min_dip_w_ > 0 || min_dip_h_ > 0) {
+        hints->flags |= PMinSize;
+        hints->min_width = std::max(1, static_cast<int>(std::lround(min_dip_w_ * dpi_scale_)));
+        hints->min_height = std::max(1, static_cast<int>(std::lround(min_dip_h_ * dpi_scale_)));
+    }
+    if (max_dip_w_ > 0 || max_dip_h_ > 0) {
+        hints->flags |= PMaxSize;
+        hints->max_width = max_dip_w_ > 0 ? static_cast<int>(std::lround(max_dip_w_ * dpi_scale_)) : 32767;
+        hints->max_height = max_dip_h_ > 0 ? static_cast<int>(std::lround(max_dip_h_ * dpi_scale_)) : 32767;
+    }
+    XSetWMNormalHints(display_, window_, hints);
+    XFree(hints);
+    XFlush(display_);
+}
+
+void X11Window::set_max_size(int max_dip_w, int max_dip_h) {
+    max_dip_w_ = std::max(0, max_dip_w);
+    max_dip_h_ = std::max(0, max_dip_h);
+    set_min_size(min_dip_w_, min_dip_h_);
+}
+
+bool X11Window::is_maximized() const {
+    if (!display_ || !window_ || is_child_) return false;
+    Atom net_state = XInternAtom(display_, "_NET_WM_STATE", False);
+    Atom max_h = XInternAtom(display_, "_NET_WM_STATE_MAXIMIZED_HORZ", False);
+    Atom max_v = XInternAtom(display_, "_NET_WM_STATE_MAXIMIZED_VERT", False);
+    Atom actual_type = kX11None;
+    int actual_fmt = 0;
+    unsigned long nitems = 0, bytes_after = 0;
+    unsigned char* data = nullptr;
+    bool has_h = false, has_v = false;
+    if (XGetWindowProperty(display_, window_, net_state, 0, 64, False, XA_ATOM,
+                           &actual_type, &actual_fmt, &nitems, &bytes_after, &data) == Success && data) {
+        auto* atoms = reinterpret_cast<Atom*>(data);
+        for (unsigned long i = 0; i < nitems; ++i) {
+            if (atoms[i] == max_h) has_h = true;
+            if (atoms[i] == max_v) has_v = true;
+        }
+        XFree(data);
+    }
+    return has_h && has_v;
+}
+
+void X11Window::set_window_icon_rgba8(int width, int height, const uint8_t* rgba8) {
+    if (!display_ || !window_ || is_child_ || !rgba8 || width <= 0 || height <= 0) return;
+    // EWMH _NET_WM_ICON expects an array of `unsigned long`: [width, height, ARGB32...]
+    const size_t count = static_cast<size_t>(width) * static_cast<size_t>(height);
+    std::vector<unsigned long> icon_data(2u + count);
+    icon_data[0] = static_cast<unsigned long>(width);
+    icon_data[1] = static_cast<unsigned long>(height);
+    for (size_t i = 0; i < count; ++i) {
+        unsigned long r = rgba8[i * 4 + 0];
+        unsigned long g = rgba8[i * 4 + 1];
+        unsigned long b = rgba8[i * 4 + 2];
+        unsigned long a = rgba8[i * 4 + 3];
+        icon_data[2u + i] = (a << 24) | (r << 16) | (g << 8) | b;
+    }
+    Atom net_icon = XInternAtom(display_, "_NET_WM_ICON", False);
+    XChangeProperty(display_, window_, net_icon, XA_CARDINAL, 32, PropModeReplace,
+                    reinterpret_cast<const unsigned char*>(icon_data.data()),
+                    static_cast<int>(icon_data.size()));
+    XFlush(display_);
+}
+
 void X11Window::minimize() {
     if (display_ && window_ && !is_child_) {
         XIconifyWindow(display_, window_, DefaultScreen(display_));
@@ -645,6 +726,14 @@ std::optional<std::string> X11Window::open_file_dialog(const FileDialogOptions& 
     return posix_detail::run_file_dialog_safe(false, opts);
 }
 
+std::vector<std::string> X11Window::open_files_dialog(const FileDialogOptions& opts) const {
+    return posix_detail::run_open_files_dialog_safe(opts);
+}
+
+std::optional<std::string> X11Window::open_folder_dialog(const FileDialogOptions& opts) const {
+    return posix_detail::run_folder_dialog_safe(opts);
+}
+
 std::optional<std::string> X11Window::save_file_dialog(const FileDialogOptions& opts) const {
     return posix_detail::run_file_dialog_safe(true, opts);
 }
@@ -682,6 +771,10 @@ void X11Window::pump_events() {
 }
 
 void X11Window::wait_events() {
+    wait_events_timeout(anim_timer_ ? 8 : -1);
+}
+
+void X11Window::wait_events_timeout(int timeout_ms) {
     if (!display_) return;
     if (XPending(display_) > 0) return;
     struct pollfd fds[2]{};
@@ -693,7 +786,7 @@ void X11Window::wait_events() {
         fds[1].events = POLLIN;
         nfds = 2;
     }
-    poll(fds, static_cast<nfds_t>(nfds), anim_timer_ ? 8 : -1);
+    poll(fds, static_cast<nfds_t>(nfds), timeout_ms);
 }
 
 void X11Window::init_xinput2() {
@@ -1157,8 +1250,17 @@ void X11Window::handle_event(XEvent& ev) {
             }
             break;
         }
+        case FocusIn:
+            if (cbs_.on_window_focus) cbs_.on_window_focus(true);
+            break;
+        case FocusOut:
+            if (cbs_.on_window_focus) cbs_.on_window_focus(false);
+            break;
         case ClientMessage: {
             if (static_cast<Atom>(ev.xclient.data.l[0]) == wm_delete_) {
+                if (cbs_.on_close_requested && !cbs_.on_close_requested()) {
+                    break; // Close vetoed by application
+                }
                 open_ = false;
                 if (cbs_.on_close) cbs_.on_close();
             } else if (ev.xclient.message_type == atom_xdnd_enter_) {

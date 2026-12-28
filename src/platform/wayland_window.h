@@ -39,6 +39,10 @@ public:
     void destroy_child_viewport_surface(void* child_handle) override;
     void show() override;
     void close() override;
+    void set_title(std::string_view title) override;
+    void set_min_size(int min_dip_w, int min_dip_h) override;
+    void set_max_size(int max_dip_w, int max_dip_h) override;
+    bool is_maximized() const override { return maximized_; }
     void minimize() override;
     void toggle_maximize() override;
     void start_system_move() override;
@@ -69,11 +73,14 @@ public:
     std::string clipboard_text() const override;
     void set_clipboard_text(std::string_view text) const override;
     std::optional<std::string> open_file_dialog(const FileDialogOptions& opts) const override;
+    std::vector<std::string> open_files_dialog(const FileDialogOptions& opts) const override;
+    std::optional<std::string> open_folder_dialog(const FileDialogOptions& opts) const override;
     std::optional<std::string> save_file_dialog(const FileDialogOptions& opts) const override;
 
     void wake_event_loop() const override;
     void pump_events() override;
     void wait_events() override;
+    void wait_events_timeout(int timeout_ms) override;
     void collect_poll_fds(std::vector<int>& out_fds) const override;
 
     // Protocol listener hooks (public for C listener structs)
@@ -83,6 +90,7 @@ public:
     void on_pointer_motion(wl_fixed_t sx, wl_fixed_t sy);
     void on_pointer_button(uint32_t serial, uint32_t button, uint32_t state);
     void on_pointer_axis(uint32_t axis, wl_fixed_t value);
+    void on_keyboard_focus(bool active);
     void on_keyboard_key(uint32_t key, uint32_t state);
     void on_keyboard_modifiers(uint32_t mods_depressed);
     void on_surface_scale(int32_t factor);
