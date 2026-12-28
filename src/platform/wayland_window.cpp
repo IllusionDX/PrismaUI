@@ -228,6 +228,130 @@ const xdg_toplevel_listener kXdgToplevelListener = {
 };
 #endif
 
+#ifdef PRISMAUI_HAS_WAYLAND_TABLET
+constexpr uint32_t kLinuxBtnStylus  = 0x14bu;
+constexpr uint32_t kLinuxBtnStylus2 = 0x14cu;
+
+const zwp_tablet_tool_v2_listener kTabletToolListener = {
+    // type
+    [](void* data, zwp_tablet_tool_v2*, uint32_t tool_type) {
+        auto* ts = static_cast<WaylandWindow::WaylandTabletToolState*>(data);
+        ts->is_eraser = (tool_type == ZWP_TABLET_TOOL_V2_TYPE_ERASER);
+    },
+    // hardware_serial
+    [](void*, zwp_tablet_tool_v2*, uint32_t, uint32_t) {},
+    // hardware_id_wacom
+    [](void*, zwp_tablet_tool_v2*, uint32_t, uint32_t) {},
+    // capability
+    [](void*, zwp_tablet_tool_v2*, uint32_t) {},
+    // done
+    [](void*, zwp_tablet_tool_v2*) {},
+    // removed
+    [](void* data, zwp_tablet_tool_v2* tool) {
+        auto* ts = static_cast<WaylandWindow::WaylandTabletToolState*>(data);
+        if (ts && ts->owner) ts->owner->on_tablet_tool_removed(tool);
+    },
+    // proximity_in
+    [](void* data, zwp_tablet_tool_v2*, uint32_t serial, zwp_tablet_v2*, wl_surface* surf) {
+        auto* ts = static_cast<WaylandWindow::WaylandTabletToolState*>(data);
+        if (ts && ts->owner) ts->owner->on_tablet_tool_proximity_in(*ts, serial, surf);
+    },
+    // proximity_out
+    [](void* data, zwp_tablet_tool_v2*) {
+        auto* ts = static_cast<WaylandWindow::WaylandTabletToolState*>(data);
+        if (ts && ts->owner) ts->owner->on_tablet_tool_proximity_out(*ts);
+    },
+    // down
+    [](void* data, zwp_tablet_tool_v2*, uint32_t serial) {
+        auto* ts = static_cast<WaylandWindow::WaylandTabletToolState*>(data);
+        if (!ts) return;
+        ts->enter_serial = serial;
+        ts->tip_down = true;
+        if (ts->pressure <= 0.0f) ts->pressure = 1.0f;
+        ts->dirty = true;
+    },
+    // up
+    [](void* data, zwp_tablet_tool_v2*) {
+        auto* ts = static_cast<WaylandWindow::WaylandTabletToolState*>(data);
+        if (!ts) return;
+        ts->tip_down = false;
+        ts->pressure = 0.0f;
+        ts->dirty = true;
+    },
+    // motion
+    [](void* data, zwp_tablet_tool_v2*, wl_fixed_t x, wl_fixed_t y) {
+        auto* ts = static_cast<WaylandWindow::WaylandTabletToolState*>(data);
+        if (!ts) return;
+        ts->pos = {static_cast<float>(wl_fixed_to_double(x)),
+                   static_cast<float>(wl_fixed_to_double(y))};
+        ts->dirty = true;
+    },
+    // pressure (0..65535)
+    [](void* data, zwp_tablet_tool_v2*, uint32_t pressure) {
+        auto* ts = static_cast<WaylandWindow::WaylandTabletToolState*>(data);
+        if (!ts) return;
+        ts->pressure = std::clamp(static_cast<float>(pressure) / 65535.0f, 0.0f, 1.0f);
+        ts->tip_down = (pressure > 0u);
+        ts->dirty = true;
+    },
+    // distance
+    [](void*, zwp_tablet_tool_v2*, uint32_t) {},
+    // tilt (wl_fixed degrees)
+    [](void* data, zwp_tablet_tool_v2*, wl_fixed_t tx, wl_fixed_t ty) {
+        auto* ts = static_cast<WaylandWindow::WaylandTabletToolState*>(data);
+        if (!ts) return;
+        ts->tilt_x = std::clamp(static_cast<float>(wl_fixed_to_double(tx)), -90.0f, 90.0f);
+        ts->tilt_y = std::clamp(static_cast<float>(wl_fixed_to_double(ty)), -90.0f, 90.0f);
+        ts->dirty = true;
+    },
+    // rotation (wl_fixed degrees)
+    [](void* data, zwp_tablet_tool_v2*, wl_fixed_t deg) {
+        auto* ts = static_cast<WaylandWindow::WaylandTabletToolState*>(data);
+        if (!ts) return;
+        double d = wl_fixed_to_double(deg);
+        while (d < 0.0) d += 360.0;
+        while (d >= 360.0) d -= 360.0;
+        ts->twist = static_cast<float>(d);
+        ts->dirty = true;
+    },
+    // slider (-65535..65535)
+    [](void* data, zwp_tablet_tool_v2*, int32_t position) {
+        auto* ts = static_cast<WaylandWindow::WaylandTabletToolState*>(data);
+        if (!ts) return;
+        ts->tangential_pressure = std::clamp(static_cast<float>(position) / 65535.0f, -1.0f, 1.0f);
+        ts->dirty = true;
+    },
+    // wheel
+    [](void*, zwp_tablet_tool_v2*, wl_fixed_t, int32_t) {},
+    // button
+    [](void* data, zwp_tablet_tool_v2*, uint32_t, uint32_t button, uint32_t state) {
+        auto* ts = static_cast<WaylandWindow::WaylandTabletToolState*>(data);
+        if (!ts) return;
+        const bool down = (state == ZWP_TABLET_TOOL_V2_BUTTON_STATE_PRESSED);
+        if (button == kLinuxBtnStylus) ts->barrel_down = down;
+        else if (button == kLinuxBtnStylus2) ts->secondary_barrel_down = down;
+        ts->dirty = true;
+    },
+    // frame
+    [](void* data, zwp_tablet_tool_v2*, uint32_t time_ms) {
+        auto* ts = static_cast<WaylandWindow::WaylandTabletToolState*>(data);
+        if (ts && ts->owner) ts->owner->on_tablet_tool_frame(*ts, time_ms);
+    }
+};
+
+const zwp_tablet_seat_v2_listener kTabletSeatListener = {
+    [](void* data, zwp_tablet_seat_v2*, zwp_tablet_v2* tablet) {
+        static_cast<WaylandWindow*>(data)->on_tablet_added(tablet);
+    },
+    [](void* data, zwp_tablet_seat_v2*, zwp_tablet_tool_v2* tool) {
+        static_cast<WaylandWindow*>(data)->on_tablet_tool_added(tool);
+    },
+    [](void* data, zwp_tablet_seat_v2*, zwp_tablet_pad_v2* pad) {
+        static_cast<WaylandWindow*>(data)->on_tablet_pad_added(pad);
+    }
+};
+#endif
+
 } // namespace
 
 WaylandWindow::~WaylandWindow() {
@@ -336,7 +460,17 @@ void WaylandWindow::on_registry_global(wl_registry* reg, uint32_t name, const ch
     } else if (std::strcmp(iface, wl_seat_interface.name) == 0) {
         seat_ = static_cast<wl_seat*>(wl_registry_bind(reg, name, &wl_seat_interface, std::min(version, 5u)));
         wl_seat_add_listener(seat_, &kSeatListener, this);
+#ifdef PRISMAUI_HAS_WAYLAND_TABLET
+        ensure_tablet_seat();
+#endif
     }
+#ifdef PRISMAUI_HAS_WAYLAND_TABLET
+    else if (std::strcmp(iface, zwp_tablet_manager_v2_interface.name) == 0) {
+        tablet_manager_ = static_cast<zwp_tablet_manager_v2*>(
+            wl_registry_bind(reg, name, &zwp_tablet_manager_v2_interface, 1u));
+        ensure_tablet_seat();
+    }
+#endif
 #ifdef PRISMAUI_HAS_WAYLAND_XDG
     else if (std::strcmp(iface, xdg_wm_base_interface.name) == 0) {
         xdg_wm_base_ = static_cast<xdg_wm_base*>(wl_registry_bind(reg, name, &xdg_wm_base_interface, std::min(version, 2u)));
@@ -760,6 +894,22 @@ void WaylandWindow::close() {
 #endif
     if (subsurface_)    { wl_subsurface_destroy(subsurface_);       subsurface_ = nullptr; }
     if (surface_)       { wl_surface_destroy(surface_);             surface_ = nullptr; }
+#ifdef PRISMAUI_HAS_WAYLAND_TABLET
+    for (auto& kv : tablet_tools_) {
+        if (kv.first) zwp_tablet_tool_v2_destroy(kv.first);
+    }
+    tablet_tools_.clear();
+    for (auto* pad : tablet_pads_) {
+        if (pad) zwp_tablet_pad_v2_destroy(pad);
+    }
+    tablet_pads_.clear();
+    for (auto* tab : tablets_) {
+        if (tab) zwp_tablet_v2_destroy(tab);
+    }
+    tablets_.clear();
+    if (tablet_seat_)    { zwp_tablet_seat_v2_destroy(tablet_seat_);       tablet_seat_ = nullptr; }
+    if (tablet_manager_) { zwp_tablet_manager_v2_destroy(tablet_manager_); tablet_manager_ = nullptr; }
+#endif
     if (pointer_)       { wl_pointer_destroy(pointer_);             pointer_ = nullptr; }
     if (keyboard_)      { wl_keyboard_destroy(keyboard_);           keyboard_ = nullptr; }
     if (seat_)          { wl_seat_destroy(seat_);                   seat_ = nullptr; }
@@ -776,6 +926,13 @@ void WaylandWindow::set_cursor(CursorKind kind) {
     if (cursor_ == kind) return;
     cursor_ = kind;
     apply_wayland_cursor();
+#ifdef PRISMAUI_HAS_WAYLAND_TABLET
+    for (auto& kv : tablet_tools_) {
+        if (kv.second && kv.second->in_surface) {
+            apply_tablet_tool_cursor(*kv.second);
+        }
+    }
+#endif
 }
 
 void WaylandWindow::set_capture(bool) {
@@ -937,6 +1094,141 @@ void WaylandWindow::wait_events_timeout(int timeout_ms) {
         if (cbs_.on_wake) cbs_.on_wake();
     }
 }
+
+
+#ifdef PRISMAUI_HAS_WAYLAND_TABLET
+void WaylandWindow::ensure_tablet_seat() {
+    if (tablet_manager_ && seat_ && !tablet_seat_) {
+        tablet_seat_ = zwp_tablet_manager_v2_get_tablet_seat(tablet_manager_, seat_);
+        if (tablet_seat_) {
+            zwp_tablet_seat_v2_add_listener(tablet_seat_, &kTabletSeatListener, this);
+        }
+    }
+}
+
+void WaylandWindow::apply_tablet_tool_cursor(WaylandTabletToolState& ts) {
+    if (!ts.tool || !ts.in_surface) return;
+    if (cursor_ == CursorKind::Hidden) {
+        zwp_tablet_tool_v2_set_cursor(ts.tool, ts.enter_serial, nullptr, 0, 0);
+        if (display_) wl_display_flush(display_);
+        return;
+    }
+#ifdef PRISMAUI_HAS_WAYLAND_CURSOR
+    if (!shm_ || !compositor_) return;
+    if (!cursor_theme_) {
+        int px_size = std::max(16, static_cast<int>(std::lround(24.0f * dpi_scale_)));
+        cursor_theme_ = wl_cursor_theme_load(nullptr, px_size, shm_);
+    }
+    if (!cursor_surface_) {
+        cursor_surface_ = wl_compositor_create_surface(compositor_);
+    }
+    if (!cursor_theme_ || !cursor_surface_) return;
+    wl_cursor* cur = wl_cursor_theme_get_cursor(cursor_theme_, cursor_kind_to_xcursor(cursor_));
+    if (!cur && cursor_ != CursorKind::Default) {
+        cur = wl_cursor_theme_get_cursor(cursor_theme_, "left_ptr");
+    }
+    if (!cur || cur->image_count == 0) return;
+    wl_cursor_image* img = cur->images[0];
+    wl_buffer* buf = wl_cursor_image_get_buffer(img);
+    if (!buf) return;
+    int32_t scale = std::max(1, static_cast<int32_t>(std::lround(dpi_scale_)));
+    wl_surface_set_buffer_scale(cursor_surface_, scale);
+    zwp_tablet_tool_v2_set_cursor(ts.tool, ts.enter_serial, cursor_surface_,
+                                  static_cast<int32_t>(img->hotspot_x) / scale,
+                                  static_cast<int32_t>(img->hotspot_y) / scale);
+    wl_surface_attach(cursor_surface_, buf, 0, 0);
+    wl_surface_damage(cursor_surface_, 0, 0, static_cast<int32_t>(img->width), static_cast<int32_t>(img->height));
+    wl_surface_commit(cursor_surface_);
+    if (display_) wl_display_flush(display_);
+#endif
+}
+
+void WaylandWindow::on_tablet_added(zwp_tablet_v2* tablet) {
+    if (tablet) tablets_.push_back(tablet);
+}
+
+void WaylandWindow::on_tablet_pad_added(zwp_tablet_pad_v2* pad) {
+    if (pad) tablet_pads_.push_back(pad);
+}
+
+void WaylandWindow::on_tablet_tool_added(zwp_tablet_tool_v2* tool) {
+    if (!tool) return;
+    auto state = std::make_unique<WaylandTabletToolState>();
+    state->owner = this;
+    state->tool = tool;
+    state->pointer_id = next_tablet_tool_id_++;
+    WaylandTabletToolState* raw = state.get();
+    tablet_tools_[tool] = std::move(state);
+    zwp_tablet_tool_v2_add_listener(tool, &kTabletToolListener, raw);
+}
+
+void WaylandWindow::on_tablet_tool_removed(zwp_tablet_tool_v2* tool) {
+    auto it = tablet_tools_.find(tool);
+    if (it == tablet_tools_.end()) return;
+    if (it->second && it->second->in_surface) {
+        on_tablet_tool_proximity_out(*it->second);
+    }
+    if (it->first) zwp_tablet_tool_v2_destroy(it->first);
+    tablet_tools_.erase(it);
+}
+
+void WaylandWindow::on_tablet_tool_proximity_in(WaylandTabletToolState& ts, uint32_t serial, wl_surface* surf) {
+    ts.in_surface = (surf != nullptr && surf == surface_);
+    if (ts.in_surface) {
+        ts.enter_serial = serial;
+        last_button_serial_ = serial;
+        std::vector<PointerEvent> events;
+        ts.coalescer.set_proximity(true, mods_, events);
+        apply_tablet_tool_cursor(ts);
+    }
+}
+
+void WaylandWindow::on_tablet_tool_proximity_out(WaylandTabletToolState& ts) {
+    if (ts.in_surface) {
+        std::vector<PointerEvent> events;
+        ts.coalescer.set_proximity(false, mods_, events);
+        if (cbs_.on_pointer) {
+            for (auto& ev : events) cbs_.on_pointer(ev);
+        }
+    }
+    ts.in_surface = false;
+    ts.tip_down = false;
+    ts.pressure = 0.0f;
+    ts.dirty = false;
+}
+
+void WaylandWindow::on_tablet_tool_frame(WaylandTabletToolState& ts, uint32_t time_ms) {
+    if (!ts.in_surface || !ts.dirty) {
+        ts.dirty = false;
+        return;
+    }
+    ts.dirty = false;
+    last_button_serial_ = ts.enter_serial;
+    if (!cbs_.on_pointer) return;
+
+    RawTabletPacket pkt{};
+    pkt.pointer_id = ts.pointer_id;
+    pkt.position_dip = ts.pos;
+    pkt.pressure = ts.tip_down ? ts.pressure : 0.0f;
+    pkt.tangential_pressure = ts.tangential_pressure;
+    pkt.tilt_x = ts.tilt_x;
+    pkt.tilt_y = ts.tilt_y;
+    pkt.twist = ts.twist;
+    pkt.timestamp_us = static_cast<uint64_t>(time_ms) * 1000ull;
+    pkt.tip_down = ts.tip_down;
+    pkt.barrel_down = ts.barrel_down;
+    pkt.secondary_barrel_down = ts.secondary_barrel_down;
+    pkt.is_eraser = ts.is_eraser;
+
+    std::vector<PointerEvent> events;
+    ts.coalescer.process_packets(std::span<const RawTabletPacket>(&pkt, 1), mods_, events);
+    for (auto& ev : events) {
+        last_mouse_ = ev.sample.position;
+        has_last_mouse_ = true;
+        cbs_.on_pointer(ev);
+    }
+}
+#endif
 
 } // namespace prismaui
 

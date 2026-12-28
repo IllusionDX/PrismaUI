@@ -14,6 +14,7 @@ add_library(prismaui STATIC
     src/core/executor.cpp
     src/input/actions.cpp
     src/input/dnd.cpp
+    src/input/tablet.cpp
     src/input/text_input.cpp
     src/layout/flexbox.cpp
     src/gfx/msdf_atlas.cpp
@@ -148,6 +149,24 @@ elseif (UNIX)
                     target_include_directories(prismaui PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
                     target_compile_definitions(prismaui PRIVATE PRISMAUI_HAS_WAYLAND_XDG)
                 endif()
+
+                set(WL_TABLET_V2_XML "${WL_PROTO_DIR}/unstable/tablet/tablet-unstable-v2.xml")
+                if (EXISTS "${WL_TABLET_V2_XML}")
+                    set(WL_TABLET_V2_H "${CMAKE_CURRENT_BINARY_DIR}/tablet-unstable-v2-client-protocol.h")
+                    set(WL_TABLET_V2_C "${CMAKE_CURRENT_BINARY_DIR}/tablet-unstable-v2-client-protocol.c")
+                    add_custom_command(
+                        OUTPUT "${WL_TABLET_V2_H}" "${WL_TABLET_V2_C}"
+                        COMMAND ${WAYLAND_SCANNER} client-header "${WL_TABLET_V2_XML}" "${WL_TABLET_V2_H}"
+                        COMMAND ${WAYLAND_SCANNER} private-code "${WL_TABLET_V2_XML}" "${WL_TABLET_V2_C}"
+                        DEPENDS "${WL_TABLET_V2_XML}"
+                        COMMENT "Generating Wayland tablet-unstable-v2 client protocol"
+                    )
+                    set_source_files_properties("${WL_TABLET_V2_C}" PROPERTIES LANGUAGE C)
+                    enable_language(C)
+                    target_sources(prismaui PRIVATE "${WL_TABLET_V2_C}")
+                    target_include_directories(prismaui PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+                    target_compile_definitions(prismaui PRIVATE PRISMAUI_HAS_WAYLAND_TABLET)
+                endif()
             endif()
         endif()
 
@@ -233,6 +252,7 @@ if (PRISMAUI_BUILD_TESTS)
         tests/test_gfx_scene_backends.cpp
         tests/test_ui_retained_desktop.cpp
         tests/test_hardened_invariants.cpp
+        tests/test_tablet_input.cpp
     )
     target_link_libraries(prismaui_tests PRIVATE prismaui Catch2::Catch2WithMain)
 

@@ -12,10 +12,14 @@
 #ifdef PRISMAUI_HAS_WAYLAND_XDG
 #include "xdg-shell-client-protocol.h"
 #endif
+#ifdef PRISMAUI_HAS_WAYLAND_TABLET
+#include "tablet-unstable-v2-client-protocol.h"
+#endif
 
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <memory>
 #include <unordered_map>
 #include <vector>
 #include "prismaui/platform/platform_window.h"
@@ -97,6 +101,38 @@ public:
     void on_xdg_configure(int32_t width, int32_t height);
     void on_xdg_close();
 
+#ifdef PRISMAUI_HAS_WAYLAND_TABLET
+    struct WaylandTabletToolState {
+        WaylandWindow* owner = nullptr;
+        zwp_tablet_tool_v2* tool = nullptr;
+        uint32_t pointer_id = 1;
+        uint32_t enter_serial = 0;
+        bool is_eraser = false;
+        bool in_surface = false;
+        bool tip_down = false;
+        bool barrel_down = false;
+        bool secondary_barrel_down = false;
+        bool dirty = false;
+        Vec2 pos{};
+        float pressure = 0.0f;
+        float tangential_pressure = 0.0f;
+        float tilt_x = 0.0f;
+        float tilt_y = 0.0f;
+        float twist = 0.0f;
+        TabletPacketCoalescer coalescer{};
+    };
+
+    void ensure_tablet_seat();
+    void apply_tablet_tool_cursor(WaylandTabletToolState& ts);
+    void on_tablet_added(zwp_tablet_v2* tablet);
+    void on_tablet_pad_added(zwp_tablet_pad_v2* pad);
+    void on_tablet_tool_added(zwp_tablet_tool_v2* tool);
+    void on_tablet_tool_removed(zwp_tablet_tool_v2* tool);
+    void on_tablet_tool_proximity_in(WaylandTabletToolState& ts, uint32_t serial, wl_surface* surf);
+    void on_tablet_tool_proximity_out(WaylandTabletToolState& ts);
+    void on_tablet_tool_frame(WaylandTabletToolState& ts, uint32_t time_ms);
+#endif
+
 private:
     void release_shm();
     bool ensure_shm_buffer(int w, int h);
@@ -124,6 +160,15 @@ private:
     xdg_wm_base* xdg_wm_base_ = nullptr;
     xdg_surface* xdg_surface_ = nullptr;
     xdg_toplevel* xdg_toplevel_ = nullptr;
+#endif
+
+#ifdef PRISMAUI_HAS_WAYLAND_TABLET
+    zwp_tablet_manager_v2* tablet_manager_ = nullptr;
+    zwp_tablet_seat_v2* tablet_seat_ = nullptr;
+    std::vector<zwp_tablet_v2*> tablets_;
+    std::vector<zwp_tablet_pad_v2*> tablet_pads_;
+    std::unordered_map<zwp_tablet_tool_v2*, std::unique_ptr<WaylandTabletToolState>> tablet_tools_;
+    uint32_t next_tablet_tool_id_ = 1;
 #endif
 
 #ifdef PRISMAUI_HAS_EGL

@@ -57,6 +57,7 @@ struct WindowOptions {
     bool always_on_top = false;
     bool vsync = true;
     bool enable_wintab = false;
+    TabletBackendMode tablet_backend = TabletBackendMode::WindowsInk;
     LogCallback log_callback;
 };
 
@@ -372,6 +373,8 @@ public:
         return std::make_unique<DedicatedExecutor>();
     }
 
+    virtual void set_tablet_backend(TabletBackendMode /*mode*/) {}
+    virtual TabletBackendMode tablet_backend() const { return TabletBackendMode::WindowsInk; }
     virtual void request_redraw() = 0;
     void notify() { request_redraw(); }
     virtual void quit() {}

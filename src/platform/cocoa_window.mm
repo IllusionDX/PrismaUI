@@ -136,6 +136,9 @@ uint32_t cocoa_pressed_buttons_mask() {
 @property (nonatomic, strong) NSTrackingArea* trackingArea;
 @property (nonatomic, copy) NSString* fallbackMarkedText;
 @property (nonatomic, assign) BOOL allowExternalMove;
+@property (nonatomic, assign) BOOL tabletInProximity;
+@property (nonatomic, assign) uint32_t tabletDeviceID;
+@property (nonatomic, assign) prismaui::PointerType tabletPointerType;
 @end
 
 @implementation PrismaNSView
@@ -144,6 +147,8 @@ uint32_t cocoa_pressed_buttons_mask() {
     self = [super initWithFrame:frameRect];
     if (self) {
         _owner = owner;
+        _tabletDeviceID = 1;
+        _tabletPointerType = prismaui::PointerType::Pen;
         self.wantsLayer = YES;
         _metalLayer = [CAMetalLayer layer];
         _metalLayer.contentsScale = [NSScreen mainScreen] ? [NSScreen mainScreen].backingScaleFactor : 1.0;
@@ -192,28 +197,95 @@ uint32_t cocoa_pressed_buttons_mask() {
     return {static_cast<float>(p.x), static_cast<float>(p.y)};
 }
 
+- (void)updateTabletProximityFromEvent:(NSEvent*)ev {
+    _tabletInProximity = ev.isEnteringProximity;
+    if (_tabletInProximity) {
+        _tabletDeviceID = static_cast<uint32_t>(ev.pointingDeviceID != 0 ? ev.pointingDeviceID : 1);
+        _tabletPointerType = (ev.pointingDeviceType == NSPointingDeviceTypeEraser)
+                                 ? prismaui::PointerType::Eraser
+                                 : prismaui::PointerType::Pen;
+    } else {
+        _tabletPointerType = prismaui::PointerType::Pen;
+    }
+}
+
+- (void)tabletProximity:(NSEvent*)ev {
+    [self updateTabletProximityFromEvent:ev];
+}
+
+- (prismaui::PointerSample)sampleFromTabletEvent:(NSEvent*)sampleEv forceZeroPressure:(BOOL)zeroPressure {
+    prismaui::PointerSample s{};
+    s.position = [self localPos:sampleEv];
+    if (sampleEv.type == NSEventTypeTabletPoint || sampleEv.subtype == NSEventSubtypeTabletPoint) {
+        s.pressure = zeroPressure ? 0.0f : std::clamp(sampleEv.pressure, 0.0f, 1.0f);
+        s.tangential_pressure = std::clamp(sampleEv.tangentialPressure, -1.0f, 1.0f);
+        // AppKit `tilt` spans [-1, +1] with +Y pointing toward the top of the tablet;
+        // invert Y and scale to [-90, +90] degrees to match W3C / WM_POINTER / X11 / Wayland conventions.
+        s.tilt_x = std::clamp(static_cast<float>(sampleEv.tilt.x * 90.0), -90.0f, 90.0f);
+        s.tilt_y = std::clamp(static_cast<float>(-sampleEv.tilt.y * 90.0), -90.0f, 90.0f);
+        s.twist  = std::clamp(sampleEv.rotation, 0.0f, 360.0f);
+    } else {
+        s.pressure = zeroPressure ? 0.0f : 1.0f;
+    }
+    s.timestamp_us = static_cast<uint64_t>(sampleEv.timestamp * 1000000.0);
+    return s;
+}
+
 - (BOOL)tryEmitTabletEvent:(NSEvent*)ev action:(prismaui::PointerAction)action button:(prismaui::MouseButton)btn {
-    if (ev.subtype != NSEventSubtypeTabletPoint) return NO;
+    if (ev.subtype == NSEventSubtypeTabletProximity) {
+        [self updateTabletProximityFromEvent:ev];
+    }
+    const BOOL isTabletPoint = (ev.type == NSEventTypeTabletPoint) ||
+                               (ev.subtype == NSEventSubtypeTabletPoint);
+    if (!isTabletPoint && !_tabletInProximity) return NO;
+
+    const BOOL isUpOrCancel = (action == prismaui::PointerAction::Up ||
+                               action == prismaui::PointerAction::Cancel);
     prismaui::PointerEvent pe{};
-    pe.pointer_id = static_cast<uint32_t>(ev.pointingDeviceID);
-    pe.pointer_type = (ev.pointingDeviceType == NSPointingDeviceTypeEraser)
-                          ? prismaui::PointerType::Eraser
-                          : prismaui::PointerType::Pen;
+    pe.pointer_id = _tabletDeviceID != 0 ? _tabletDeviceID : 1u;
+    pe.pointer_type = _tabletPointerType;
     pe.action = action;
     pe.is_primary = true;
     pe.button = btn;
     pe.buttons_mask = cocoa_pressed_buttons_mask();
-    if (pe.pointer_type == prismaui::PointerType::Eraser) pe.buttons_mask |= prismaui::pointer_buttons::Eraser;
-    pe.sample.position = [self localPos:ev];
-    pe.sample.pressure = std::clamp(ev.pressure, 0.0f, 1.0f);
-    pe.sample.tilt_x = static_cast<float>(ev.tilt.x * 60.0);
-    pe.sample.tilt_y = static_cast<float>(ev.tilt.y * 60.0);
-    pe.sample.twist  = ev.rotation;
-    pe.sample.timestamp_us = static_cast<uint64_t>(ev.timestamp * 1000000.0);
-    pe.coalesced.push_back(pe.sample);
+    if (isUpOrCancel && btn == prismaui::MouseButton::Left) {
+        pe.buttons_mask &= ~prismaui::pointer_buttons::Left;
+    }
+    if (isTabletPoint) {
+        const NSEventButtonMask bmask = ev.buttonMask;
+        if (!isUpOrCancel && (bmask & NSEventButtonMaskPenTip)) {
+            pe.buttons_mask |= prismaui::pointer_buttons::Left;
+        }
+        if (bmask & NSEventButtonMaskPenLowerSide) pe.buttons_mask |= prismaui::pointer_buttons::Barrel;
+        if (bmask & NSEventButtonMaskPenUpperSide) pe.buttons_mask |= prismaui::pointer_buttons::Right;
+    }
+    if (pe.pointer_type == prismaui::PointerType::Eraser) {
+        pe.buttons_mask |= prismaui::pointer_buttons::Eraser;
+    }
+
+    const BOOL zeroPressure = isUpOrCancel || ((pe.buttons_mask & prismaui::pointer_buttons::Left) == 0);
+    pe.sample = [self sampleFromTabletEvent:ev forceZeroPressure:zeroPressure];
+
+    if (action == prismaui::PointerAction::Move) {
+        NSArray<NSEvent*>* coalesced = [NSEvent coalescedEventsForEvent:ev];
+        if (coalesced.count > 1) {
+            pe.coalesced.reserve(coalesced.count);
+            for (NSEvent* ce in coalesced) {
+                pe.coalesced.push_back([self sampleFromTabletEvent:ce forceZeroPressure:zeroPressure]);
+            }
+        }
+    }
+    if (pe.coalesced.empty()) {
+        pe.coalesced.push_back(pe.sample);
+    }
     pe.mods = cocoa_mods(ev.modifierFlags);
     self.owner->dispatch_pointer(pe);
     return YES;
+}
+
+- (void)tabletPoint:(NSEvent*)ev {
+    if (!self.owner) return;
+    [self tryEmitTabletEvent:ev action:prismaui::PointerAction::Move button:prismaui::MouseButton::Left];
 }
 
 - (void)mouseDown:(NSEvent*)ev {
@@ -230,7 +302,9 @@ uint32_t cocoa_pressed_buttons_mask() {
 }
 - (void)otherMouseDown:(NSEvent*)ev {
     if (!self.owner) return;
-    self.owner->dispatch_mouse_down([self localPos:ev], prismaui::MouseButton::Middle, cocoa_mods(ev.modifierFlags));
+    if (![self tryEmitTabletEvent:ev action:prismaui::PointerAction::Down button:prismaui::MouseButton::Middle]) {
+        self.owner->dispatch_mouse_down([self localPos:ev], prismaui::MouseButton::Middle, cocoa_mods(ev.modifierFlags));
+    }
 }
 
 - (void)mouseDragged:(NSEvent*)ev {
@@ -239,8 +313,18 @@ uint32_t cocoa_pressed_buttons_mask() {
         self.owner->dispatch_mouse_move([self localPos:ev], cocoa_pressed_buttons_mask(), cocoa_mods(ev.modifierFlags));
     }
 }
-- (void)rightMouseDragged:(NSEvent*)ev { [self mouseDragged:ev]; }
-- (void)otherMouseDragged:(NSEvent*)ev { [self mouseDragged:ev]; }
+- (void)rightMouseDragged:(NSEvent*)ev {
+    if (!self.owner) return;
+    if (![self tryEmitTabletEvent:ev action:prismaui::PointerAction::Move button:prismaui::MouseButton::Right]) {
+        self.owner->dispatch_mouse_move([self localPos:ev], cocoa_pressed_buttons_mask(), cocoa_mods(ev.modifierFlags));
+    }
+}
+- (void)otherMouseDragged:(NSEvent*)ev {
+    if (!self.owner) return;
+    if (![self tryEmitTabletEvent:ev action:prismaui::PointerAction::Move button:prismaui::MouseButton::Middle]) {
+        self.owner->dispatch_mouse_move([self localPos:ev], cocoa_pressed_buttons_mask(), cocoa_mods(ev.modifierFlags));
+    }
+}
 - (void)mouseMoved:(NSEvent*)ev {
     if (!self.owner) return;
     if (![self tryEmitTabletEvent:ev action:prismaui::PointerAction::Move button:prismaui::MouseButton::Left]) {
@@ -262,7 +346,9 @@ uint32_t cocoa_pressed_buttons_mask() {
 }
 - (void)otherMouseUp:(NSEvent*)ev {
     if (!self.owner) return;
-    self.owner->dispatch_mouse_up([self localPos:ev], prismaui::MouseButton::Middle, cocoa_mods(ev.modifierFlags));
+    if (![self tryEmitTabletEvent:ev action:prismaui::PointerAction::Up button:prismaui::MouseButton::Middle]) {
+        self.owner->dispatch_mouse_up([self localPos:ev], prismaui::MouseButton::Middle, cocoa_mods(ev.modifierFlags));
+    }
 }
 
 - (void)scrollWheel:(NSEvent*)ev {

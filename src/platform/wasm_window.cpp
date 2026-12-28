@@ -102,6 +102,34 @@ bool WasmWindow::init_canvas(const std::string& selector, const std::string& tit
     emscripten_set_touchmove_callback(sel, this, EM_TRUE, s_touch_cb);
     emscripten_set_touchend_callback(sel, this, EM_TRUE, s_touch_cb);
     emscripten_set_touchcancel_callback(sel, this, EM_TRUE, s_touch_cb);
+    EM_ASM({
+        var el = document.querySelector(UTF8ToString($0));
+        if (!el || el.__prismauiPenBound) return;
+        el.__prismauiPenBound = true;
+        var selfPtr = $1;
+        var forward = function(act, ev) {
+            if (ev.pointerType !== 'pen') return;
+            ev.preventDefault();
+            var rect = el.getBoundingClientRect();
+            var isEraser = (ev.button === 5 || (ev.buttons & 32) !== 0) ? 1 : 0;
+            var mask = 0;
+            if (act !== 2 && act !== 3 && ((ev.buttons & 1) !== 0 || isEraser)) mask |= 1;
+            if ((ev.buttons & 2) !== 0) mask |= 2;
+            if ((ev.buttons & 4) !== 0) mask |= 4;
+            if ((ev.buttons & 2) !== 0 && ev.pressure === 0) mask |= 8;
+            _prismaui_wasm_pen_event(
+                selfPtr, act, ev.pointerId || 1, isEraser, mask,
+                ev.clientX - rect.left, ev.clientY - rect.top,
+                ev.pressure || 0.0, ev.tangentialPressure || 0.0,
+                ev.tiltX || 0.0, ev.tiltY || 0.0, ev.twist || 0.0,
+                ev.timeStamp || 0.0,
+                ev.shiftKey ? 1 : 0, ev.ctrlKey ? 1 : 0, ev.altKey ? 1 : 0, ev.metaKey ? 1 : 0);
+        };
+        el.addEventListener('pointerdown',   function(e) { forward(0, e); }, {passive: false});
+        el.addEventListener('pointermove',   function(e) { forward(1, e); }, {passive: false});
+        el.addEventListener('pointerup',     function(e) { forward(2, e); }, {passive: false});
+        el.addEventListener('pointercancel', function(e) { forward(3, e); }, {passive: false});
+    }, sel, this);
     emscripten_set_keydown_callback(EMSCRIPTEN_EVENT_TARGET_WINDOW, this, EM_TRUE, s_key_cb);
     emscripten_set_keyup_callback(EMSCRIPTEN_EVENT_TARGET_WINDOW, this, EM_TRUE, s_key_cb);
     emscripten_set_resize_callback(EMSCRIPTEN_EVENT_TARGET_WINDOW, this, EM_TRUE, s_resize_cb);
@@ -252,7 +280,7 @@ void WasmWindow::present_canvas2d_bgra8(const uint32_t* pixels, int w, int h,
 }
 
 EM_BOOL WasmWindow::on_mouse_cb(int type, const EmscriptenMouseEvent* e) {
-    if (!e) return EM_FALSE;
+    if (!e || pen_active_) return EM_FALSE;
     Vec2 pos{static_cast<float>(e->targetX), static_cast<float>(e->targetY)};
     Modifiers mods = wasm_mods(e->shiftKey, e->ctrlKey, e->altKey, e->metaKey);
 
@@ -310,9 +338,57 @@ EM_BOOL WasmWindow::on_wheel_cb(const EmscriptenWheelEvent* e) {
     return EM_TRUE;
 }
 
+extern "C" EMSCRIPTEN_KEEPALIVE void prismaui_wasm_pen_event(
+    void* user_data, int action, uint32_t pointer_id, int is_eraser, uint32_t buttons_mask,
+    float x, float y, float pressure, float tangential,
+    float tilt_x, float tilt_y, float twist, double time_ms,
+    int shift, int ctrl, int alt, int meta) {
+    if (!user_data) return;
+    static_cast<WasmWindow*>(user_data)->on_pen_pointer_cb(
+        action, pointer_id, is_eraser, buttons_mask,
+        x, y, pressure, tangential, tilt_x, tilt_y, twist, time_ms,
+        shift, ctrl, alt, meta);
+}
+
+void WasmWindow::on_pen_pointer_cb(
+    int action, uint32_t pointer_id, int is_eraser, uint32_t buttons_mask,
+    float x, float y, float pressure, float tangential,
+    float tilt_x, float tilt_y, float twist, double time_ms,
+    int shift, int ctrl, int alt, int meta) {
+    pen_active_ = (action != 2 && action != 3);
+    if (!cbs_.on_pointer) return;
+    PointerEvent pe{};
+    pe.pointer_id = pointer_id;
+    pe.pointer_type = is_eraser ? PointerType::Eraser : PointerType::Pen;
+    pe.is_primary = true;
+    pe.action = (action == 0) ? PointerAction::Down
+              : (action == 2) ? PointerAction::Up
+              : (action == 3) ? PointerAction::Cancel
+              : PointerAction::Move;
+    pe.buttons_mask = buttons_mask;
+    if (is_eraser) pe.buttons_mask |= pointer_buttons::Eraser;
+    pe.button = (buttons_mask & pointer_buttons::Right) ? MouseButton::Right : MouseButton::Left;
+    pe.sample.position = {x, y};
+    pe.sample.pressure = (pe.action == PointerAction::Up || pe.action == PointerAction::Cancel)
+                             ? 0.0f
+                             : std::clamp(pressure, 0.0f, 1.0f);
+    pe.sample.tangential_pressure = std::clamp(tangential, -1.0f, 1.0f);
+    pe.sample.tilt_x = std::clamp(tilt_x, -90.0f, 90.0f);
+    pe.sample.tilt_y = std::clamp(tilt_y, -90.0f, 90.0f);
+    pe.sample.twist = std::clamp(twist, 0.0f, 360.0f);
+    pe.sample.timestamp_us = static_cast<uint64_t>(std::max(0.0, time_ms) * 1000.0);
+    pe.coalesced.push_back(pe.sample);
+    pe.mods = wasm_mods(shift != 0, ctrl != 0, alt != 0, meta != 0);
+    cbs_.on_pointer(pe);
+}
+
 EM_BOOL WasmWindow::on_touch_cb(int type, const EmscriptenTouchEvent* e) {
     if (!e || !cbs_.on_pointer || e->numTouches <= 0) return EM_FALSE;
-    const EmscriptenTouchPoint& tp = e->touches[0];
+    int idx = 0;
+    for (int i = 0; i < e->numTouches; ++i) {
+        if (e->touches[i].isChanged) { idx = i; break; }
+    }
+    const EmscriptenTouchPoint& tp = e->touches[idx];
     PointerEvent pe{};
     pe.pointer_id = static_cast<uint32_t>(tp.identifier);
     pe.pointer_type = PointerType::Touch;
