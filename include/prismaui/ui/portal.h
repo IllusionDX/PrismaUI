@@ -84,7 +84,7 @@ public:
         root_style.height = Length::px(vp.height);
         LayoutNodeId root_node = overlay_tree_.add_node(root_style, kInvalidLayoutNode);
 
-        LayoutContext olcx{overlay_tree_, cx.glyphs, cx.dpi_scale};
+        LayoutContext olcx{overlay_tree_, cx.glyphs, cx.dpi_scale, window.image_cache()};
         child_node_ = child_->request_layout(root_node, olcx);
         overlay_tree_.compute(root_node, vp);
 
@@ -153,7 +153,9 @@ public:
                 tree_shift_,
                 root_cx.hitboxes,
                 root_cx.deferred_queue,
-                root_cx.active_drop_target_id
+                root_cx.active_drop_target_id,
+                root_cx.vectors,
+                root_cx.images
             };
             child_->paint(placed_bounds_, scene, ocx);
         };
@@ -180,7 +182,9 @@ public:
             tree_shift_,
             cx.hitboxes,
             cx.deferred_queue,
-            cx.active_drop_target_id
+            cx.active_drop_target_id,
+            cx.vectors,
+            cx.images
         };
         child_->paint(placed_bounds_, scene, ocx);
     }

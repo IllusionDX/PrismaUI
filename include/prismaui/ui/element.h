@@ -23,6 +23,7 @@ class Window;
 class TransitionStore;
 class GlyphCache;
 class VectorCache;
+class ImageCache;
 
 struct DeferredOverlayEntry {
     int priority = 1;
@@ -91,6 +92,7 @@ struct LayoutContext {
     LayoutTree& tree;
     GlyphCache* glyphs = nullptr;
     float dpi_scale = 1.0f;
+    ImageCache* images = nullptr;
 };
 
 struct PrepaintContext {
@@ -127,6 +129,7 @@ struct PaintContext {
     DeferredOverlayQueue* deferred_queue = nullptr;
     uint64_t active_drop_target_id = 0;
     VectorCache* vectors = nullptr;
+    ImageCache* images = nullptr;
 
     void flush_deferred(Scene& scene) {
         if (deferred_queue) deferred_queue->flush_paint(scene, *this);

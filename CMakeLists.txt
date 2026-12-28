@@ -17,6 +17,7 @@ add_library(prismaui STATIC
     src/input/tablet.cpp
     src/input/text_input.cpp
     src/layout/flexbox.cpp
+    src/gfx/image.cpp
     src/gfx/msdf_atlas.cpp
     src/gfx/path.cpp
     src/gfx/software_backend.cpp
@@ -27,6 +28,7 @@ add_library(prismaui STATIC
     src/text/glyph_cache.cpp
     src/text/text_shaper.cpp
     src/ui/div.cpp
+    src/ui/image.cpp
     src/ui/canvas.cpp
     src/ui/retained_view.cpp
     src/ui/styled_text.cpp
@@ -222,7 +224,12 @@ if (PRISMAUI_ENABLE_THORVG)
     include(cmake/ThorVG.cmake)
     if (TARGET thorvg::thorvg)
         target_link_libraries(prismaui PRIVATE thorvg::thorvg)
-        target_compile_definitions(prismaui PRIVATE PRISMAUI_HAS_THORVG)
+        target_compile_definitions(prismaui PRIVATE PRISMAUI_HAS_THORVG PRISMAUI_HAS_IMAGE_CODECS)
+        if (DEFINED PRISMAUI_THORVG_SRC_DIR)
+            set_source_files_properties(src/gfx/image.cpp PROPERTIES
+                INCLUDE_DIRECTORIES "${CMAKE_CURRENT_BINARY_DIR}/thorvg_gen;${PRISMAUI_THORVG_SRC_DIR}/common;${PRISMAUI_THORVG_SRC_DIR}/modules/png/static;${PRISMAUI_THORVG_SRC_DIR}/modules/jpg/static;${PRISMAUI_THORVG_SRC_DIR}/modules/webp/static"
+            )
+        endif()
     endif()
 endif()
 
@@ -260,6 +267,7 @@ if (PRISMAUI_BUILD_TESTS)
         tests/test_hardened_invariants.cpp
         tests/test_tablet_input.cpp
         tests/test_software_simd.cpp
+        tests/test_image_and_animation.cpp
     )
     target_link_libraries(prismaui_tests PRIVATE prismaui Catch2::Catch2WithMain)
 

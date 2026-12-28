@@ -1,4 +1,5 @@
 #include "prismaui/ui/app.h"
+#include "prismaui/gfx/image.h"
 
 #include <algorithm>
 #include <chrono>
@@ -115,6 +116,7 @@ struct UiSurface::Impl final : public Window {
     std::unique_ptr<FontRasterizer> font_rasterizer;
     std::unique_ptr<GlyphCache> glyph_cache;
     std::unique_ptr<VectorCache> vector_cache;
+    std::unique_ptr<ImageCache> image_cache_ptr;
     WindowOptions opts{};
     RenderRootFn render_fn;
     FileDropHandler file_drop_fn;
@@ -204,6 +206,7 @@ struct UiSurface::Impl final : public Window {
     float dpi_scale() const override { return plat->dpi_scale(); }
     WindowAppearance appearance() const override { return plat->appearance(); }
     GpuContext& gpu() override { return renderer->gpu(); }
+    ImageCache* image_cache() override { return image_cache_ptr.get(); }
     Vec2 mouse_position() const override { return mouse_pos; }
 
     void set_cursor(CursorKind cursor) override { plat->set_cursor(cursor); }
@@ -514,6 +517,7 @@ struct UiSurface::Impl final : public Window {
             log(LogLevel::Warning, "No platform font rasterizer available; text rendering disabled");
         }
         vector_cache = std::make_unique<VectorCache>(renderer->gpu(), 128);
+        image_cache_ptr = std::make_unique<ImageCache>(renderer->gpu());
         last_status = Status::Ok();
         return true;
     }
@@ -540,6 +544,7 @@ struct UiSurface::Impl final : public Window {
             glyph_cache = std::make_unique<GlyphCache>(*font_rasterizer, renderer->gpu(), 1024);
         }
         vector_cache = std::make_unique<VectorCache>(renderer->gpu(), 128);
+        image_cache_ptr = std::make_unique<ImageCache>(renderer->gpu());
         if (device_lost_fn) {
             device_lost_fn(*this);
         }
@@ -1256,7 +1261,7 @@ struct UiSurface::Impl final : public Window {
             }
 
             layout.clear();
-            LayoutContext lcx{layout, glyph_cache.get(), plat->dpi_scale()};
+            LayoutContext lcx{layout, glyph_cache.get(), plat->dpi_scale(), image_cache_ptr.get()};
             LayoutNodeId root_id = root->request_layout(kInvalidLayoutNode, lcx);
             layout.compute(root_id, vp);
 
@@ -1309,7 +1314,8 @@ struct UiSurface::Impl final : public Window {
                 &hitboxes,
                 &deferred_queue,
                 drag_controller_.hovered_drop_target_id(),
-                vector_cache.get()
+                vector_cache.get(),
+                image_cache_ptr.get()
             };
             root->paint(layout.bounds(root_id), scene, paint_cx);
             paint_cx.flush_deferred(scene);
