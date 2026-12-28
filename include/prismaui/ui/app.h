@@ -6,7 +6,10 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
+#include "prismaui/core/arena.h"
+#include "prismaui/core/state.h"
 #include "prismaui/core/status.h"
 #include "prismaui/core/types.h"
 #include "prismaui/gfx/gpu_context.h"
@@ -59,8 +62,90 @@ public:
     virtual void release_mouse() = 0;
     virtual uint64_t captured_hitbox() const = 0;
 
-    virtual uint64_t focused_id() const { return 0; }
-    virtual void set_focus(uint64_t /*id*/) {}
+    virtual uint64_t focused_id() const { return local_focused_id_; }
+    virtual void set_focus(uint64_t id) {
+        local_focused_id_ = id;
+        request_redraw();
+    }
+
+    FocusHandle create_focus_handle() {
+        return FocusHandle{0x4000000000000000ull | (next_focus_handle_id_++)};
+    }
+
+    virtual FrameArena& frame_arena() { return frame_arena_; }
+    virtual StateStore& state_store() { return state_store_; }
+    virtual EntityStore& entity_store() { return entity_store_; }
+    virtual const EntityStore& entity_store() const { return entity_store_; }
+
+    // ---- Retained per-element state (`use_state<T>`) ----
+    template <typename T>
+    T& use_state(uint64_t id, T initial_value = T{}) {
+        return state_store().get_or_init<T>(id, std::move(initial_value), false);
+    }
+
+    template <typename T>
+    T& use_state(std::string_view stable_name, T initial_value = T{}) {
+        return state_store().get_or_init<T>(element_id(stable_name), std::move(initial_value), false);
+    }
+
+    template <typename T, typename InitFn>
+    T& use_state_with(uint64_t id, InitFn&& init_fn) {
+        return state_store().get_or_init_with<T>(id, std::forward<InitFn>(init_fn), false);
+    }
+
+    template <typename T, typename InitFn>
+    T& use_state_with(std::string_view stable_name, InitFn&& init_fn) {
+        return state_store().get_or_init_with<T>(element_id(stable_name), std::forward<InitFn>(init_fn), false);
+    }
+
+    template <typename T>
+    T& use_persisted_state(uint64_t id, T initial_value = T{}) {
+        return state_store().get_or_init<T>(id, std::move(initial_value), true);
+    }
+
+    template <typename T>
+    T& use_persisted_state(std::string_view stable_name, T initial_value = T{}) {
+        return state_store().get_or_init<T>(element_id(stable_name), std::move(initial_value), true);
+    }
+
+    // ---- Reactive Entity model (`Entity<T>`, `observe`, `notify_entity`) ----
+    template <typename T, typename... Args>
+    Entity<T> create_entity(Args&&... args) {
+        return entity_store().create<T>(std::forward<Args>(args)...);
+    }
+
+    template <typename T>
+    const T* read_entity(Entity<T> handle) const {
+        return entity_store().read<T>(handle);
+    }
+
+    template <typename T, typename MutFn>
+    bool update_entity(Entity<T> handle, MutFn&& fn) {
+        bool ok = entity_store().update<T>(handle, *this, std::forward<MutFn>(fn));
+        if (ok) request_redraw();
+        return ok;
+    }
+
+    template <typename T>
+    bool notify_entity(Entity<T> handle) {
+        bool ok = entity_store().notify<T>(handle, *this);
+        if (ok) request_redraw();
+        return ok;
+    }
+
+    template <typename T>
+    SubscriptionId observe(Entity<T> handle, std::function<void(const T&, Window&)> callback) {
+        return entity_store().observe<T>(handle, std::move(callback));
+    }
+
+    bool unobserve(SubscriptionId sub_id) {
+        return entity_store().unobserve(sub_id);
+    }
+
+    template <typename T>
+    bool destroy_entity(Entity<T> handle) {
+        return entity_store().destroy<T>(handle);
+    }
 
     virtual void request_redraw() = 0;
     void notify() { request_redraw(); }
@@ -80,7 +165,22 @@ public:
     virtual std::optional<std::string> save_file_dialog(const FileDialogOptions& /*opts*/) const { return std::nullopt; }
 
     virtual void log(LogLevel /*level*/, std::string_view /*message*/) const {}
+
+protected:
+    FrameArena frame_arena_{64 * 1024};
+    StateStore state_store_{};
+    EntityStore entity_store_{};
+    uint64_t next_focus_handle_id_ = 1;
+    uint64_t local_focused_id_ = 0;
 };
+
+inline bool FocusHandle::is_focused(const Window& window) const {
+    return valid() && window.focused_id() == id;
+}
+
+inline void FocusHandle::focus(Window& window) const {
+    if (valid()) window.set_focus(id);
+}
 
 class View {
 public:

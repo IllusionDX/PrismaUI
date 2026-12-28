@@ -61,6 +61,12 @@ public:
     void on_action(std::string action_name, ActionHandler handler);
     bool dispatch_action(std::string_view action_name, Window& window) const;
     bool handle_key(const KeyEvent& ev, Window& window, std::string_view active_context = {}) const;
+
+    /// Matches against a hierarchical context chain (`outermost -> innermost`), giving highest priority
+    /// to the innermost context, walking outward to ancestors, and falling back to global (`""`) bindings.
+    bool handle_key_chain(const KeyEvent& ev, Window& window,
+                          const std::vector<std::string>& outer_to_inner_contexts) const;
+
     const std::vector<KeyBinding>& bindings() const { return bindings_; }
 
 private:
