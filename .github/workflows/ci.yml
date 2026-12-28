@@ -11,6 +11,7 @@ concurrency:
 
 env:
   CPM_SOURCE_CACHE: ${{ github.workspace }}/.cpm-cache
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
 
 jobs:
   linux-x64:
@@ -102,7 +103,7 @@ jobs:
 
   macos:
     name: macOS (Cocoa / Metal / CoreText)
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
 

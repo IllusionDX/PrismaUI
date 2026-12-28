@@ -510,34 +510,47 @@ void test_gl3_backend_init_and_batched_rendering() {
     HWND dummy = CreateWindowExW(0, L"STATIC", L"", WS_POPUP, 0, 0, 128, 128, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
     CHECK(dummy != nullptr);
     GL3Backend gl3;
-    bool ok = gl3.initialize(dummy, 128, 128);
-    CHECK(ok);
-    CHECK(gl3.backend_kind() == GpuBackendKind::OpenGL3);
+    if (gl3.initialize(dummy, 128, 128)) {
+        CHECK(gl3.is_initialized());
+        CHECK(gl3.backend_kind() == GpuBackendKind::OpenGL3);
 
-    std::vector<uint8_t> px(4 * 4 * 4, 255);
-    TextureHandle tex = gl3.create_rgba8_texture(4, 4, px.data());
-    CHECK(tex.valid());
+        std::vector<uint8_t> px(4 * 4 * 4, 255);
+        TextureHandle tex = gl3.create_rgba8_texture(4, 4, px.data());
+        CHECK(tex.valid());
 
-    Scene sc;
-    sc.clear({0, 0, 128, 128});
-    // 10 rounded quads + shadow -> 1 batch
-    for (int i = 0; i < 10; ++i) {
-        sc.paint_quad({{static_cast<float>(i * 4), 0.0f, 32.0f, 24.0f}, rgb(0x282830), rgb(0x18181E),
-                       GradientDirection::Vertical, rgb(0x40404C), 1.0f, Corners::all(6.0f), true});
-    }
-    // 100 text glyph TextureQuads -> 1 batch
-    for (int i = 0; i < 100; ++i) {
-        sc.paint_texture({static_cast<float>(i % 64), 32.0f, 8.0f, 8.0f}, tex, {0, 0, 1, 1}, true, rgb(0xFFFFFF));
-    }
-    // 20 MSDF icons -> 1 batch
-    for (int i = 0; i < 20; ++i) {
-        sc.paint_msdf_icon({static_cast<float>(i % 64), 64.0f, 16.0f, 16.0f}, tex, {0, 0, 1, 1}, rgb(0x5B8DD6), 4.0f);
-    }
+        Scene sc;
+        sc.clear({0, 0, 128, 128});
+        // 10 rounded quads + shadow -> 1 batch
+        for (int i = 0; i < 10; ++i) {
+            sc.paint_quad({{static_cast<float>(i * 4), 0.0f, 32.0f, 24.0f}, rgb(0x282830), rgb(0x18181E),
+                           GradientDirection::Vertical, rgb(0x40404C), 1.0f, Corners::all(6.0f), true});
+        }
+        // 100 text glyph TextureQuads -> 1 batch
+        for (int i = 0; i < 100; ++i) {
+            sc.paint_texture({static_cast<float>(i % 64), 32.0f, 8.0f, 8.0f}, tex, {0, 0, 1, 1}, true, rgb(0xFFFFFF));
+        }
+        // 20 MSDF icons -> 1 batch
+        for (int i = 0; i < 20; ++i) {
+            sc.paint_msdf_icon({static_cast<float>(i % 64), 64.0f, 16.0f, 16.0f}, tex, {0, 0, 1, 1}, rgb(0x5B8DD6), 4.0f);
+        }
 
-    gl3.render(sc, rgb(0x141414), 1.0f);
-    CHECK(gl3.last_draw_call_count() == 3u);
-    CHECK(!gl3.has_gl_error());
-    gl3.destroy_texture(tex);
+        gl3.render(sc, rgb(0x141414), 1.0f);
+        CHECK(gl3.last_draw_call_count() == 3u);
+        CHECK(!gl3.has_gl_error());
+        gl3.destroy_texture(tex);
+    } else {
+        // Headless Windows Server runners without a GPU OpenGL 3.x ICD expose only GDI Generic 1.1;
+        // verify failed initialization cleans up partial WGL state and guards subsequent calls.
+        CHECK(!gl3.is_initialized());
+        CHECK(gl3.native_device() == nullptr);
+        const uint8_t px[16] = {};
+        TextureHandle tex = gl3.create_rgba8_texture(2, 2, px);
+        CHECK(!tex.valid());
+        Scene sc;
+        sc.clear({0, 0, 128, 128});
+        gl3.render(sc, rgb(0x141414), 1.0f);
+        CHECK(!gl3.present(false).ok());
+    }
     DestroyWindow(dummy);
 }
 #endif
