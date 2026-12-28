@@ -149,6 +149,7 @@ using PFN_WTOpenW = HCTX(WINAPI*)(HWND, WtLogContextW*, BOOL);
 using PFN_WTClose = BOOL(WINAPI*)(HCTX);
 using PFN_WTPacketsGet = int(WINAPI*)(HCTX, int, LPVOID);
 using PFN_WTQueueSizeSet = BOOL(WINAPI*)(HCTX, int);
+using PFN_WTOverlap = BOOL(WINAPI*)(HCTX, BOOL);
 
 using PFN_GetPointerType = BOOL(WINAPI*)(UINT32, POINTER_INPUT_TYPE*);
 using PFN_GetPointerPenInfo = BOOL(WINAPI*)(UINT32, POINTER_PEN_INFO*);
@@ -190,7 +191,17 @@ struct Win32Window::WinTabState {
     PFN_WTClose WTClose = nullptr;
     PFN_WTPacketsGet WTPacketsGet = nullptr;
     PFN_WTQueueSizeSet WTQueueSizeSet = nullptr;
+    PFN_WTOverlap WTOverlap = nullptr;
+    LONG min_pressure = 0;
     LONG max_pressure = 1024;
+    LONG in_org_x = 0;
+    LONG in_org_y = 0;
+    LONG in_ext_x = 1;
+    LONG in_ext_y = 1;
+    int sys_org_x = 0;
+    int sys_org_y = 0;
+    int sys_ext_x = 1;
+    int sys_ext_y = 1;
     bool was_down = false;
 
     ~WinTabState() {
@@ -212,10 +223,21 @@ struct Win32Window::WinTabState {
         WTClose = reinterpret_cast<PFN_WTClose>(reinterpret_cast<void*>(GetProcAddress(dll, "WTClose")));
         WTPacketsGet = reinterpret_cast<PFN_WTPacketsGet>(reinterpret_cast<void*>(GetProcAddress(dll, "WTPacketsGet")));
         WTQueueSizeSet = reinterpret_cast<PFN_WTQueueSizeSet>(reinterpret_cast<void*>(GetProcAddress(dll, "WTQueueSizeSet")));
+        WTOverlap = reinterpret_cast<PFN_WTOverlap>(reinterpret_cast<void*>(GetProcAddress(dll, "WTOverlap")));
         if (!WTInfoW || !WTOpenW || !WTClose || !WTPacketsGet) return false;
 
         WtLogContextW lc{};
         if (!WTInfoW(kWTI_DEFSYSCTX, 0, &lc)) return false;
+
+        in_org_x = lc.lcInOrgX;
+        in_org_y = lc.lcInOrgY;
+        in_ext_x = (lc.lcInExtX != 0) ? lc.lcInExtX : 1;
+        in_ext_y = (lc.lcInExtY != 0) ? lc.lcInExtY : 1;
+
+        sys_org_x = (lc.lcSysExtX != 0) ? lc.lcSysOrgX : GetSystemMetrics(SM_XVIRTUALSCREEN);
+        sys_org_y = (lc.lcSysExtY != 0) ? lc.lcSysOrgY : GetSystemMetrics(SM_YVIRTUALSCREEN);
+        sys_ext_x = (lc.lcSysExtX != 0) ? lc.lcSysExtX : GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        sys_ext_y = (lc.lcSysExtY != 0) ? lc.lcSysExtY : GetSystemMetrics(SM_CYVIRTUALSCREEN);
 
         lc.lcOptions |= kCXO_SYSTEM | kCXO_MESSAGES;
         lc.lcPktData = kPK_STATUS | kPK_TIME | kPK_BUTTONS | kPK_X | kPK_Y | kPK_NORMAL_PRESSURE | kPK_ORIENTATION;
@@ -223,13 +245,16 @@ struct Win32Window::WinTabState {
         lc.lcMoveMask = lc.lcPktData;
         lc.lcBtnUpMask = lc.lcBtnDnMask;
 
-        lc.lcOutOrgX = GetSystemMetrics(SM_XVIRTUALSCREEN);
-        lc.lcOutOrgY = GetSystemMetrics(SM_YVIRTUALSCREEN);
-        lc.lcOutExtX = GetSystemMetrics(SM_CXVIRTUALSCREEN);
-        lc.lcOutExtY = -GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        // Keep full native tablet resolution in output extents; map to virtual screen in float
+        // so Y is never inverted offscreen and sub-pixel stylus precision is preserved.
+        lc.lcOutOrgX = lc.lcInOrgX;
+        lc.lcOutOrgY = lc.lcInOrgY;
+        lc.lcOutExtX = lc.lcInExtX;
+        lc.lcOutExtY = lc.lcInExtY;
 
         WtAxis pressure_axis{};
-        if (WTInfoW(kWTI_DEVICES, kDVC_NPRESSURE, &pressure_axis) && pressure_axis.axMax > 0) {
+        if (WTInfoW(kWTI_DEVICES, kDVC_NPRESSURE, &pressure_axis) && pressure_axis.axMax > pressure_axis.axMin) {
+            min_pressure = pressure_axis.axMin;
             max_pressure = pressure_axis.axMax;
         }
 
@@ -1132,15 +1157,25 @@ bool Win32Window::handle_wintab_packet(HWND hwnd, WPARAM, LPARAM) {
     bool is_eraser = false;
     DWORD last_buttons = 0;
 
+    const double pressure_span = static_cast<double>(std::max<LONG>(1, wintab_->max_pressure - wintab_->min_pressure));
+    POINT client_origin{0, 0};
+    ClientToScreen(hwnd, &client_origin);
+
     for (int i = 0; i < count; ++i) {
         const WtPacket& p = pkts[i];
-        POINT pt{p.pkX, p.pkY};
-        ScreenToClient(hwnd, &pt);
+        const double fx = static_cast<double>(p.pkX - wintab_->in_org_x) / static_cast<double>(wintab_->in_ext_x);
+        const double fy = 1.0 - static_cast<double>(p.pkY - wintab_->in_org_y) / static_cast<double>(wintab_->in_ext_y);
+        const double screen_x = static_cast<double>(wintab_->sys_org_x) + fx * static_cast<double>(wintab_->sys_ext_x);
+        const double screen_y = static_cast<double>(wintab_->sys_org_y) + fy * static_cast<double>(wintab_->sys_ext_y);
 
         PointerSample s{};
-        s.position = {pt.x / dpi_scale_, pt.y / dpi_scale_};
+        s.position = {
+            static_cast<float>((screen_x - static_cast<double>(client_origin.x)) / dpi_scale_),
+            static_cast<float>((screen_y - static_cast<double>(client_origin.y)) / dpi_scale_)
+        };
         s.pressure = std::clamp(
-            static_cast<float>(p.pkNormalPressure) / static_cast<float>(std::max<LONG>(1, wintab_->max_pressure)),
+            static_cast<float>((static_cast<double>(static_cast<LONG>(p.pkNormalPressure)) -
+                                static_cast<double>(wintab_->min_pressure)) / pressure_span),
             0.0f, 1.0f);
         constexpr float kDegToRad = 3.14159265f / 180.0f;
         float az_rad = (static_cast<float>(p.pkOrientation.orAzimuth) * 0.1f) * kDegToRad;
@@ -1151,12 +1186,14 @@ bool Win32Window::handle_wintab_packet(HWND hwnd, WPARAM, LPARAM) {
         s.timestamp_us = static_cast<uint64_t>(p.pkTime) * 1000ull;
 
         ev.coalesced.push_back(s);
-        if ((p.pkButtons & 1u) != 0 || p.pkNormalPressure > 0) any_down = true;
+        if ((p.pkButtons & 1u) != 0 || s.pressure > 0.0005f) any_down = true;
         is_eraser = (p.pkStatus & kTPS_INVERT) != 0;
         last_buttons = p.pkButtons;
     }
 
+    wintab_in_proximity_ = true;
     ev.pointer_type = is_eraser ? PointerType::Eraser : PointerType::Pen;
+    ev.button = (last_buttons & 4u) ? MouseButton::Right : MouseButton::Left;
     ev.sample = ev.coalesced.back();
     if (any_down) ev.buttons_mask |= pointer_buttons::Left;
     if (last_buttons & 2u) ev.buttons_mask |= pointer_buttons::Barrel;
@@ -1607,6 +1644,9 @@ LRESULT Win32Window::handle_msg(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 
         case WM_ACTIVATE: {
             const bool active = (LOWORD(wParam) != WA_INACTIVE);
+            if (wintab_ && wintab_->ctx && wintab_->WTOverlap) {
+                wintab_->WTOverlap(wintab_->ctx, active ? TRUE : FALSE);
+            }
             if (cbs_.on_window_focus) cbs_.on_window_focus(active);
             return 0;
         }
