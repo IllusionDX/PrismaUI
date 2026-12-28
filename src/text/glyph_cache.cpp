@@ -55,6 +55,62 @@ size_t GlyphCache::CacheKeyHash::operator()(const CacheKey& k) const noexcept {
     return h;
 }
 
+size_t GlyphCache::LayoutCacheKeyHash::operator()(const LayoutCacheKey& k) const noexcept {
+    size_t h = std::hash<std::string>{}(k.text);
+    auto mix = [&](size_t v) { h ^= v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2); };
+    mix(std::hash<std::string>{}(k.family));
+    if (!k.ellipsis.empty()) mix(std::hash<std::string>{}(k.ellipsis));
+    mix(static_cast<size_t>(k.size_tenths));
+    mix(static_cast<size_t>(k.dpi_percent));
+    mix(static_cast<size_t>(k.letter_spacing_hundredths));
+    mix(static_cast<size_t>(k.max_width_tenths));
+    mix(static_cast<size_t>(k.weight));
+    mix(static_cast<size_t>(k.flags) | (static_cast<size_t>(k.mode) << 8));
+    return h;
+}
+
+GlyphCache::LayoutCacheKey GlyphCache::make_layout_key(std::string_view utf8, const FontKey& font, float dpi_scale,
+                                                       uint8_t mode, float max_width, std::string_view ellipsis) const {
+    const float clamped_dpi = std::max(0.5f, dpi_scale);
+    const bool use_subpx = subpixel_positioning_ && rasterizer_.supports_subpixel_positioning();
+    LayoutCacheKey k{};
+    k.text.assign(utf8);
+    k.family = font.family;
+    k.ellipsis.assign(ellipsis);
+    k.size_tenths = static_cast<int>(std::lround(font.size_px * 10.0f));
+    k.dpi_percent = static_cast<int>(std::lround(clamped_dpi * 100.0f));
+    k.letter_spacing_hundredths = static_cast<int>(std::lround(font.letter_spacing * 100.0f));
+    k.max_width_tenths = static_cast<int>(std::lround(max_width * 10.0f));
+    k.weight = font.effective_weight();
+    k.flags = static_cast<uint8_t>(
+        (font.italic ? 1u : 0u) |
+        (font.tabular_nums ? 2u : 0u) |
+        (font.underline ? 4u : 0u) |
+        (font.strikethrough ? 8u : 0u) |
+        (use_subpx ? 16u : 0u));
+    k.mode = mode;
+    return k;
+}
+
+void GlyphCache::touch_layout_pages(const TextLayout& layout) noexcept {
+    for (const auto& g : layout.glyphs) {
+        if (g.page_index < pages_.size()) {
+            pages_[g.page_index].last_used_frame = frame_tick_;
+        }
+    }
+}
+
+void GlyphCache::store_layout_cache(LayoutCacheKey key, const TextLayout& layout) {
+    if (layout_cache_.size() >= max_layout_entries_ && !layout_cache_.empty()) {
+        auto oldest = layout_cache_.begin();
+        for (auto it = layout_cache_.begin(); it != layout_cache_.end(); ++it) {
+            if (it->second.last_used < oldest->second.last_used) oldest = it;
+        }
+        layout_cache_.erase(oldest);
+    }
+    layout_cache_[std::move(key)] = LayoutCacheEntry{layout, ++layout_tick_};
+}
+
 GlyphCache::GlyphCache(FontRasterizer& rasterizer, GpuContext& gpu, int atlas_size, size_t max_pages)
     : rasterizer_(rasterizer)
     , gpu_(gpu)
@@ -70,6 +126,7 @@ GlyphCache::~GlyphCache() {
 
 void GlyphCache::clear() {
     entries_.clear();
+    layout_cache_.clear();
     for (auto& p : pages_) {
         if (p.tex.valid()) gpu_.destroy_texture(p.tex);
     }
@@ -122,6 +179,7 @@ bool GlyphCache::evict_lru_page(int min_dim, uint32_t& out_page) {
             ++it;
         }
     }
+    layout_cache_.clear();
     ++eviction_count_;
     out_page = victim;
     return true;
@@ -348,6 +406,13 @@ Vec2 TextLayout::cursor_pos_for_byte(size_t byte_offset) const {
 }
 
 TextLayout GlyphCache::layout_text(std::string_view utf8, const FontKey& font, float dpi_scale) {
+    LayoutCacheKey lkey = make_layout_key(utf8, font, dpi_scale, 0, 0.0f, {});
+    if (auto it = layout_cache_.find(lkey); it != layout_cache_.end()) {
+        it->second.last_used = ++layout_tick_;
+        touch_layout_pages(it->second.layout);
+        return it->second.layout;
+    }
+
     TextLayout out{};
     const float clamped_dpi = std::max(0.5f, dpi_scale);
     const bool use_subpx = subpixel_positioning_ && rasterizer_.supports_subpixel_positioning();
@@ -409,11 +474,19 @@ TextLayout GlyphCache::layout_text(std::string_view utf8, const FontKey& font, f
     append_line_decorations(font, half_leading, fm.ascent, pen_x, out.decoration_rects);
     out.line_count = 1;
     out.size = {pen_x, fm.line_height};
+    store_layout_cache(std::move(lkey), out);
     return out;
 }
 
 TextLayout GlyphCache::layout_text_wrapped(std::string_view utf8, const FontKey& font, float dpi_scale, float max_width) {
     if (max_width <= 0.0f) return layout_text(utf8, font, dpi_scale);
+
+    LayoutCacheKey lkey = make_layout_key(utf8, font, dpi_scale, 1, max_width, {});
+    if (auto it = layout_cache_.find(lkey); it != layout_cache_.end()) {
+        it->second.last_used = ++layout_tick_;
+        touch_layout_pages(it->second.layout);
+        return it->second.layout;
+    }
 
     TextLayout out{};
     const float clamped_dpi = std::max(0.5f, dpi_scale);
@@ -533,18 +606,31 @@ TextLayout GlyphCache::layout_text_wrapped(std::string_view utf8, const FontKey&
     max_line_w = std::max(max_line_w, pen_x);
     out.line_count = line + 1;
     out.size = {max_line_w, static_cast<float>(out.line_count) * fm.line_height};
+    store_layout_cache(std::move(lkey), out);
     return out;
 }
 
 TextLayout GlyphCache::layout_text_elided(std::string_view utf8, const FontKey& font, float dpi_scale,
                                           float max_width, std::string_view ellipsis) {
     if (max_width <= 0.0f) return {};
+    LayoutCacheKey lkey = make_layout_key(utf8, font, dpi_scale, 2, max_width, ellipsis);
+    if (auto it = layout_cache_.find(lkey); it != layout_cache_.end()) {
+        it->second.last_used = ++layout_tick_;
+        touch_layout_pages(it->second.layout);
+        return it->second.layout;
+    }
+
     TextLayout full = layout_text(utf8, font, dpi_scale);
-    if (full.size.width <= max_width) return full;
+    if (full.size.width <= max_width) {
+        store_layout_cache(std::move(lkey), full);
+        return full;
+    }
 
     float ell_w = measure_text(ellipsis, font, dpi_scale).width;
     if (ell_w >= max_width) {
-        return layout_text(ellipsis, font, dpi_scale);
+        TextLayout res = layout_text(ellipsis, font, dpi_scale);
+        store_layout_cache(std::move(lkey), res);
+        return res;
     }
 
     float budget = max_width - ell_w;
@@ -560,10 +646,18 @@ TextLayout GlyphCache::layout_text_elided(std::string_view utf8, const FontKey& 
     truncated.reserve(cut_byte + ellipsis.size());
     truncated.append(utf8.data(), cut_byte);
     truncated.append(ellipsis.data(), ellipsis.size());
-    return layout_text(truncated, font, dpi_scale);
+    TextLayout res = layout_text(truncated, font, dpi_scale);
+    store_layout_cache(std::move(lkey), res);
+    return res;
 }
 
 Size GlyphCache::measure_text(std::string_view utf8, const FontKey& font, float dpi_scale) {
+    LayoutCacheKey lkey = make_layout_key(utf8, font, dpi_scale, 0, 0.0f, {});
+    if (auto it = layout_cache_.find(lkey); it != layout_cache_.end()) {
+        it->second.last_used = ++layout_tick_;
+        touch_layout_pages(it->second.layout);
+        return it->second.layout.size;
+    }
     const float clamped_dpi = std::max(0.5f, dpi_scale);
     auto adv_fn = [&](uint32_t cp) { return get_glyph(font, cp, clamped_dpi, 0).metrics.advance_x; };
     ShapedRun shaped = shape_text(rasterizer_, utf8, font, clamped_dpi, adv_fn);
