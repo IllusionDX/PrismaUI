@@ -15,6 +15,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <thread>
 #include <vector>
 
 namespace prismaui {
@@ -155,8 +156,13 @@ public:
         return S_FALSE;
     }
     HRESULT STDMETHODCALLTYPE Skip(ULONG celt) override {
-        index_ = std::min<ULONG>(1u, index_ + celt);
-        return (index_ <= 1u && celt == 0) ? S_OK : (index_ == 1u && celt == 1u ? S_OK : S_FALSE);
+        if (celt == 0) return S_OK;
+        if (index_ == 0 && celt == 1) {
+            index_ = 1;
+            return S_OK;
+        }
+        index_ = 1;
+        return S_FALSE;
     }
     HRESULT STDMETHODCALLTYPE Reset() override {
         index_ = 0;
@@ -280,13 +286,68 @@ private:
     std::atomic<ULONG> refs_{1};
 };
 
-constexpr wchar_t kWinClassName[] = L"PrismaUIWindowClass";
 constexpr UINT_PTR kAnimTimerId = 1;
 constexpr UINT kMsgWakeLoop = WM_APP + 1;
-
 constexpr UINT kWT_DEFBASE = 0x7FF0u;
 constexpr UINT kWT_PACKET_OFFSET = 0u;
+constexpr UINT kWT_CTXUPDATE_OFFSET = 2u;
 constexpr UINT kWT_PROXIMITY_OFFSET = 5u;
+constexpr UINT kMsgDpiChangedAfterParent = 0x02E3u;
+
+HINSTANCE owning_module_hinstance() noexcept {
+    HINSTANCE hinst = nullptr;
+    if (GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            reinterpret_cast<LPCWSTR>(&owning_module_hinstance),
+            &hinst) && hinst) {
+        return hinst;
+    }
+    return GetModuleHandleW(nullptr);
+}
+
+std::wstring module_scoped_class_name(const wchar_t* prefix, HINSTANCE hinst) {
+    wchar_t buf[96]{};
+    swprintf_s(buf, L"%ls_%p", prefix, static_cast<const void*>(hinst));
+    return std::wstring(buf);
+}
+
+bool open_clipboard_with_retry(HWND hwnd) {
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        if (OpenClipboard(hwnd)) return true;
+        Sleep(2);
+    }
+    return false;
+}
+
+uint8_t extract_bitfield_channel(uint32_t pixel, uint32_t mask) noexcept {
+    if (mask == 0u) return 0u;
+    unsigned shift = 0u;
+    uint32_t m = mask;
+    while ((m & 1u) == 0u) {
+        m >>= 1u;
+        ++shift;
+    }
+    const uint32_t val = (pixel & mask) >> shift;
+    if (m == 0xFFu) return static_cast<uint8_t>(val);
+    return static_cast<uint8_t>((val * 255u + (m >> 1u)) / m);
+}
+
+using PFN_GetDpiForMonitor = HRESULT(WINAPI*)(HMONITOR, int, UINT*, UINT*);
+
+float query_monitor_dpi_scale(HMONITOR hmon) {
+    if (!hmon) return 1.0f;
+    static HMODULE shcore = LoadLibraryW(L"shcore.dll");
+    static auto pGetDpiForMonitor = shcore
+        ? reinterpret_cast<PFN_GetDpiForMonitor>(reinterpret_cast<void*>(GetProcAddress(shcore, "GetDpiForMonitor")))
+        : nullptr;
+    if (pGetDpiForMonitor) {
+        UINT dx = 96, dy = 96;
+        if (SUCCEEDED(pGetDpiForMonitor(hmon, 0 /* MDT_EFFECTIVE_DPI */, &dx, &dy)) && dx > 0) {
+            return std::max(1.0f, static_cast<float>(dx) / 96.0f);
+        }
+    }
+    return 1.0f;
+}
 constexpr UINT kWTI_DEFSYSCTX = 4u;
 constexpr UINT kWTI_DEVICES = 100u;
 constexpr UINT kDVC_NPRESSURE = 15u;
@@ -374,6 +435,7 @@ struct WtPacket {
 
 using PFN_WTInfoW = UINT(WINAPI*)(UINT, UINT, LPVOID);
 using PFN_WTOpenW = HCTX(WINAPI*)(HWND, WtLogContextW*, BOOL);
+using PFN_WTGetW = BOOL(WINAPI*)(HCTX, WtLogContextW*);
 using PFN_WTClose = BOOL(WINAPI*)(HCTX);
 using PFN_WTPacketsGet = int(WINAPI*)(HCTX, int, LPVOID);
 using PFN_WTQueueSizeSet = BOOL(WINAPI*)(HCTX, int);
@@ -407,20 +469,24 @@ bool is_synthetic_pen_or_touch_mouse() {
         static_cast<uint64_t>(static_cast<uintptr_t>(GetMessageExtraInfo())));
 }
 
-bool ensure_window_class(HINSTANCE hinst, WNDPROC proc) {
+std::wstring ensure_window_class(HINSTANCE hinst, WNDPROC proc) {
+    std::wstring cls = module_scoped_class_name(L"PrismaUIWindowClass", hinst);
     WNDCLASSEXW existing{};
-    if (GetClassInfoExW(hinst, kWinClassName, &existing)) {
-        return true;
+    if (GetClassInfoExW(hinst, cls.c_str(), &existing)) {
+        return cls;
     }
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(WNDCLASSEXW);
-    wc.style = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS;
+    wc.style = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS | CS_OWNDC;
     wc.lpfnWndProc = proc;
     wc.hInstance = hinst;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     wc.hbrBackground = nullptr;
-    wc.lpszClassName = kWinClassName;
-    return RegisterClassExW(&wc) != 0;
+    wc.lpszClassName = cls.c_str();
+    if (RegisterClassExW(&wc) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+        return {};
+    }
+    return cls;
 }
 
 } // namespace
@@ -430,6 +496,7 @@ struct Win32Window::WinTabState {
     HCTX ctx = nullptr;
     PFN_WTInfoW WTInfoW = nullptr;
     PFN_WTOpenW WTOpenW = nullptr;
+    PFN_WTGetW WTGetW = nullptr;
     PFN_WTClose WTClose = nullptr;
     PFN_WTPacketsGet WTPacketsGet = nullptr;
     PFN_WTQueueSizeSet WTQueueSizeSet = nullptr;
@@ -468,11 +535,32 @@ struct Win32Window::WinTabState {
         }
     }
 
+    void refresh_extents() {
+        if (!ctx) return;
+        WtLogContextW lc{};
+        if (WTGetW && WTGetW(ctx, &lc)) {
+            in_org_x = lc.lcInOrgX;
+            in_org_y = lc.lcInOrgY;
+            in_ext_x = (lc.lcInExtX != 0) ? lc.lcInExtX : 1;
+            in_ext_y = (lc.lcInExtY != 0) ? lc.lcInExtY : 1;
+            sys_org_x = (lc.lcSysExtX != 0) ? lc.lcSysOrgX : GetSystemMetrics(SM_XVIRTUALSCREEN);
+            sys_org_y = (lc.lcSysExtY != 0) ? lc.lcSysOrgY : GetSystemMetrics(SM_YVIRTUALSCREEN);
+            sys_ext_x = (lc.lcSysExtX != 0) ? lc.lcSysExtX : GetSystemMetrics(SM_CXVIRTUALSCREEN);
+            sys_ext_y = (lc.lcSysExtY != 0) ? lc.lcSysExtY : GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        } else {
+            sys_org_x = GetSystemMetrics(SM_XVIRTUALSCREEN);
+            sys_org_y = GetSystemMetrics(SM_YVIRTUALSCREEN);
+            sys_ext_x = std::max(1, GetSystemMetrics(SM_CXVIRTUALSCREEN));
+            sys_ext_y = std::max(1, GetSystemMetrics(SM_CYVIRTUALSCREEN));
+        }
+    }
+
     bool open(HWND hwnd) {
         dll = LoadLibraryW(L"wintab32.dll");
         if (!dll) return false;
         WTInfoW = reinterpret_cast<PFN_WTInfoW>(reinterpret_cast<void*>(GetProcAddress(dll, "WTInfoW")));
         WTOpenW = reinterpret_cast<PFN_WTOpenW>(reinterpret_cast<void*>(GetProcAddress(dll, "WTOpenW")));
+        WTGetW = reinterpret_cast<PFN_WTGetW>(reinterpret_cast<void*>(GetProcAddress(dll, "WTGetW")));
         WTClose = reinterpret_cast<PFN_WTClose>(reinterpret_cast<void*>(GetProcAddress(dll, "WTClose")));
         WTPacketsGet = reinterpret_cast<PFN_WTPacketsGet>(reinterpret_cast<void*>(GetProcAddress(dll, "WTPacketsGet")));
         WTQueueSizeSet = reinterpret_cast<PFN_WTQueueSizeSet>(reinterpret_cast<void*>(GetProcAddress(dll, "WTQueueSizeSet")));
@@ -493,25 +581,27 @@ struct Win32Window::WinTabState {
         sys_ext_x = (lc.lcSysExtX != 0) ? lc.lcSysExtX : GetSystemMetrics(SM_CXVIRTUALSCREEN);
         sys_ext_y = (lc.lcSysExtY != 0) ? lc.lcSysExtY : GetSystemMetrics(SM_CYVIRTUALSCREEN);
 
+        const UINT dev_category = kWTI_DEVICES + ((lc.lcDevice != static_cast<UINT>(-1)) ? lc.lcDevice : 0u);
         lc.lcMsgBase = kWT_DEFBASE;
         lc.lcOptions |= kCXO_SYSTEM | kCXO_MESSAGES;
         // Request only axes actually advertised by the driver so packet stride never mismatches.
-        WTPKT wanted = kPK_STATUS | kPK_TIME | kPK_BUTTONS | kPK_X | kPK_Y | kPK_NORMAL_PRESSURE;
+        WTPKT wanted = kPK_STATUS | kPK_TIME | kPK_BUTTONS | kPK_X | kPK_Y;
         WtAxis pressure_axis{};
-        if (WTInfoW(kWTI_DEVICES, kDVC_NPRESSURE, &pressure_axis) && pressure_axis.axMax > pressure_axis.axMin) {
+        if (WTInfoW(dev_category, kDVC_NPRESSURE, &pressure_axis) && pressure_axis.axMax > pressure_axis.axMin) {
             min_pressure = pressure_axis.axMin;
             max_pressure = pressure_axis.axMax;
             has_pressure_axis = true;
+            wanted |= kPK_NORMAL_PRESSURE;
         }
         WtAxis tangent_axis{};
-        if (WTInfoW(kWTI_DEVICES, kDVC_TPRESSURE, &tangent_axis) && tangent_axis.axMax > tangent_axis.axMin) {
+        if (WTInfoW(dev_category, kDVC_TPRESSURE, &tangent_axis) && tangent_axis.axMax > tangent_axis.axMin) {
             min_tangent_pressure = tangent_axis.axMin;
             max_tangent_pressure = tangent_axis.axMax;
             has_tangent_pressure = true;
             wanted |= kPK_TANGENT_PRESSURE;
         }
         WtAxis orient_axes[3]{};
-        if (WTInfoW(kWTI_DEVICES, kDVC_ORIENTATION, orient_axes) &&
+        if (WTInfoW(dev_category, kDVC_ORIENTATION, orient_axes) &&
             orient_axes[0].axMax > 0 && orient_axes[1].axMax > 0) {
             has_orientation = true;
             azimuth_scale_deg = 360.0f / static_cast<float>(orient_axes[0].axMax);
@@ -536,6 +626,12 @@ struct Win32Window::WinTabState {
 
         ctx = WTOpenW(hwnd, &lc, TRUE);
         if (!ctx) return false;
+        if (WTGetW) {
+            WtLogContextW confirmed{};
+            if (WTGetW(ctx, &confirmed)) {
+                lc = confirmed;
+            }
+        }
         active_pkt_data = lc.lcPktData;
         packet_stride_bytes = compute_wintab_packet_stride(static_cast<uint32_t>(active_pkt_data));
         if (packet_stride_bytes == 0) {
@@ -556,13 +652,14 @@ struct Win32Window::WinTabState {
 Win32Window::Win32Window() = default;
 
 Win32Window::~Win32Window() {
+    set_pointer_lock(false);
     wintab_.reset();
     if (zoom_in_cursor_) {
-        DestroyIcon(zoom_in_cursor_);
+        DestroyCursor(zoom_in_cursor_);
         zoom_in_cursor_ = nullptr;
     }
     if (zoom_out_cursor_) {
-        DestroyIcon(zoom_out_cursor_);
+        DestroyCursor(zoom_out_cursor_);
         zoom_out_cursor_ = nullptr;
     }
     if (owned_icon_) {
@@ -570,9 +667,17 @@ Win32Window::~Win32Window() {
         owned_icon_ = nullptr;
     }
     if (hwnd_) {
-        if (timer_active_) KillTimer(hwnd_, kAnimTimerId);
-        DestroyWindow(hwnd_);
+        HWND doomed = hwnd_;
         hwnd_ = nullptr;
+        open_ = false;
+        if (timer_active_) {
+            KillTimer(doomed, kAnimTimerId);
+            timer_active_ = false;
+        }
+        if (IsWindow(doomed)) {
+            SetWindowLongPtrW(doomed, GWLP_USERDATA, 0);
+            DestroyWindow(doomed);
+        }
     }
 }
 
@@ -630,7 +735,9 @@ void Win32Window::set_window_icon_rgba8(int width, int height, const uint8_t* rg
         dst[i * 4 + 3] = rgba8[i * 4 + 3]; // A
     }
 
-    HBITMAP mask_bmp = CreateBitmap(width, height, 1, 1, nullptr);
+    const size_t mask_stride = (static_cast<size_t>(width) + 15u) / 16u * 2u;
+    std::vector<uint8_t> mask_bits(mask_stride * static_cast<size_t>(height), 0u);
+    HBITMAP mask_bmp = CreateBitmap(width, height, 1, 1, mask_bits.data());
     ICONINFO ii{};
     ii.fIcon = TRUE;
     ii.hbmMask = mask_bmp;
@@ -714,9 +821,10 @@ LRESULT CALLBACK child_viewport_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPA
     return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
-bool ensure_child_viewport_class(HINSTANCE hinst) {
+std::wstring ensure_child_viewport_class(HINSTANCE hinst) {
+    std::wstring cls = module_scoped_class_name(L"PrismaUIChildViewport", hinst);
     WNDCLASSEXW existing{};
-    if (GetClassInfoExW(hinst, kChildViewportClassName, &existing)) return true;
+    if (GetClassInfoExW(hinst, cls.c_str(), &existing)) return cls;
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
     wc.style = CS_HREDRAW | CS_VREDRAW;
@@ -724,8 +832,11 @@ bool ensure_child_viewport_class(HINSTANCE hinst) {
     wc.hInstance = hinst;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     wc.hbrBackground = nullptr;
-    wc.lpszClassName = kChildViewportClassName;
-    return RegisterClassExW(&wc) != 0;
+    wc.lpszClassName = cls.c_str();
+    if (RegisterClassExW(&wc) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+        return {};
+    }
+    return cls;
 }
 
 } // namespace
@@ -746,8 +857,9 @@ bool Win32Window::create_toplevel(const std::string& title, int dip_w, int dip_h
     is_child_ = false;
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
-    HINSTANCE hinst = GetModuleHandleW(nullptr);
-    if (!ensure_window_class(hinst, &Win32Window::static_wnd_proc)) return false;
+    HINSTANCE hinst = owning_module_hinstance();
+    std::wstring win_cls = ensure_window_class(hinst, &Win32Window::static_wnd_proc);
+    if (win_cls.empty()) return false;
 
     DWORD style = WS_OVERLAPPEDWINDOW;
     DWORD ex_style = always_on_top_ ? WS_EX_TOPMOST : 0;
@@ -759,8 +871,16 @@ bool Win32Window::create_toplevel(const std::string& title, int dip_w, int dip_h
     }
 
     UINT dpi = GetDpiForSystem();
+    if (initial_pos_px_.has_value()) {
+        POINT pt{static_cast<LONG>(std::lround(initial_pos_px_->x)),
+                 static_cast<LONG>(std::lround(initial_pos_px_->y))};
+        HMONITOR hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        float mscale = query_monitor_dpi_scale(hmon);
+        dpi = static_cast<UINT>(std::lround(mscale * 96.0f));
+    }
     dpi_scale_ = std::max(1.0f, static_cast<float>(dpi) / 96.0f);
-    RECT wr{0, 0, static_cast<LONG>(dip_w * dpi_scale_), static_cast<LONG>(dip_h * dpi_scale_)};
+    RECT wr{0, 0, static_cast<LONG>(std::lround(dip_w * dpi_scale_)),
+            static_cast<LONG>(std::lround(dip_h * dpi_scale_))};
     if (decorations_ == WindowDecorations::ServerSide && style != WS_POPUP) {
         AdjustWindowRectExForDpi(&wr, style, FALSE, ex_style, dpi);
     }
@@ -772,12 +892,24 @@ bool Win32Window::create_toplevel(const std::string& title, int dip_w, int dip_h
     const HWND owner_for_toplevel = (owner_hwnd_ && IsWindow(owner_hwnd_)) ? owner_hwnd_ : nullptr;
     std::wstring wtitle = utf8_to_wide(title);
     hwnd_ = CreateWindowExW(
-        ex_style, kWinClassName, wtitle.c_str(),
+        ex_style, win_cls.c_str(), wtitle.c_str(),
         style,
         init_x, init_y,
         wr.right - wr.left, wr.bottom - wr.top,
         owner_for_toplevel, nullptr, hinst, this);
     if (!hwnd_) return false;
+
+    const UINT actual_dpi = GetDpiForWindow(hwnd_);
+    if (actual_dpi > 0 && actual_dpi != dpi) {
+        dpi_scale_ = std::max(1.0f, static_cast<float>(actual_dpi) / 96.0f);
+        RECT wr2{0, 0, static_cast<LONG>(std::lround(dip_w * dpi_scale_)),
+                 static_cast<LONG>(std::lround(dip_h * dpi_scale_))};
+        if (decorations_ == WindowDecorations::ServerSide && style != WS_POPUP) {
+            AdjustWindowRectExForDpi(&wr2, style, FALSE, ex_style, actual_dpi);
+        }
+        SetWindowPos(hwnd_, nullptr, 0, 0, wr2.right - wr2.left, wr2.bottom - wr2.top,
+                     SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
 
     BOOL dark = TRUE;
     DwmSetWindowAttribute(hwnd_, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &dark, sizeof(dark));
@@ -795,6 +927,7 @@ bool Win32Window::create_toplevel(const std::string& title, int dip_w, int dip_h
     phys_w_ = std::max(1, static_cast<int>(cr.right - cr.left));
     phys_h_ = std::max(1, static_cast<int>(cr.bottom - cr.top));
     open_ = true;
+    if (wintab_enabled_) set_tablet_backend(tablet_backend_);
     return true;
 }
 
@@ -804,8 +937,9 @@ bool Win32Window::create_embedded(void* native_parent, int dip_w, int dip_h, Pla
     cbs_ = std::move(cbs);
     is_child_ = true;
 
-    HINSTANCE hinst = GetModuleHandleW(nullptr);
-    if (!ensure_window_class(hinst, &Win32Window::static_wnd_proc)) return false;
+    HINSTANCE hinst = owning_module_hinstance();
+    std::wstring win_cls = ensure_window_class(hinst, &Win32Window::static_wnd_proc);
+    if (win_cls.empty()) return false;
 
     UINT dpi = GetDpiForWindow(parent);
     if (dpi == 0) dpi = 96;
@@ -814,7 +948,7 @@ bool Win32Window::create_embedded(void* native_parent, int dip_w, int dip_h, Pla
     int ph = std::max(1, static_cast<int>(std::lround(dip_h * dpi_scale_)));
 
     hwnd_ = CreateWindowExW(
-        0, kWinClassName, L"",
+        0, win_cls.c_str(), L"",
         WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
         0, 0, pw, ph,
         parent, nullptr, hinst, this);
@@ -829,9 +963,16 @@ bool Win32Window::create_embedded(void* native_parent, int dip_w, int dip_h, Pla
 
 void Win32Window::set_bounds(int dip_w, int dip_h) {
     if (!hwnd_) return;
-    int pw = std::max(1, static_cast<int>(std::lround(dip_w * dpi_scale_)));
-    int ph = std::max(1, static_cast<int>(std::lround(dip_h * dpi_scale_)));
-    SetWindowPos(hwnd_, nullptr, 0, 0, pw, ph, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    RECT wr{0, 0, std::max<LONG>(1, static_cast<LONG>(std::lround(dip_w * dpi_scale_))),
+            std::max<LONG>(1, static_cast<LONG>(std::lround(dip_h * dpi_scale_)))};
+    if (!is_child_ && decorations_ == WindowDecorations::ServerSide && kind_ != WindowKind::PopUp) {
+        const DWORD style = static_cast<DWORD>(GetWindowLongPtrW(hwnd_, GWL_STYLE));
+        const DWORD ex_style = static_cast<DWORD>(GetWindowLongPtrW(hwnd_, GWL_EXSTYLE));
+        const UINT dpi = GetDpiForWindow(hwnd_);
+        AdjustWindowRectExForDpi(&wr, style, FALSE, ex_style, dpi > 0 ? dpi : 96u);
+    }
+    SetWindowPos(hwnd_, nullptr, 0, 0, wr.right - wr.left, wr.bottom - wr.top,
+                 SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
 void Win32Window::set_animation_timer(bool active) {
@@ -870,14 +1011,15 @@ void Win32Window::bring_to_front() {
 
 void* Win32Window::create_child_viewport_surface(Rect bounds_dip) {
     if (!hwnd_) return nullptr;
-    HINSTANCE hinst = GetModuleHandleW(nullptr);
-    if (!ensure_child_viewport_class(hinst)) return nullptr;
+    HINSTANCE hinst = owning_module_hinstance();
+    std::wstring child_cls = ensure_child_viewport_class(hinst);
+    if (child_cls.empty()) return nullptr;
     const int x = static_cast<int>(std::lround(bounds_dip.x * dpi_scale_));
     const int y = static_cast<int>(std::lround(bounds_dip.y * dpi_scale_));
     const int w = std::max(1, static_cast<int>(std::lround(bounds_dip.w * dpi_scale_)));
     const int h = std::max(1, static_cast<int>(std::lround(bounds_dip.h * dpi_scale_)));
     HWND child = CreateWindowExW(
-        0, kChildViewportClassName, L"",
+        0, child_cls.c_str(), L"",
         WS_CHILD | WS_CLIPSIBLINGS | WS_VISIBLE,
         x, y, w, h,
         hwnd_, nullptr, hinst, nullptr);
@@ -933,9 +1075,9 @@ void Win32Window::start_system_move() {
 }
 
 void Win32Window::set_pointer_lock(bool locked) {
+    if (locked && !hwnd_) return;
     if (pointer_locked_ == locked) return;
     pointer_locked_ = locked;
-    if (!hwnd_) return;
     if (locked) {
         GetCursorPos(&pointer_lock_anchor_screen_);
         RECT cr{};
@@ -946,12 +1088,24 @@ void Win32Window::set_pointer_lock(bool locked) {
         RECT clip_rc{tl.x, tl.y, br.x, br.y};
         ClipCursor(&clip_rc);
         SetCapture(hwnd_);
-        ShowCursor(FALSE);
+        if (!cursor_hidden_) {
+            ShowCursor(FALSE);
+            cursor_hidden_ = true;
+        }
     } else {
         ClipCursor(nullptr);
-        ReleaseCapture();
-        SetCursorPos(pointer_lock_anchor_screen_.x, pointer_lock_anchor_screen_.y);
-        ShowCursor(TRUE);
+        if (hwnd_ && GetCapture() == hwnd_) {
+            releasing_capture_ = true;
+            ReleaseCapture();
+            releasing_capture_ = false;
+        }
+        if (hwnd_) {
+            SetCursorPos(pointer_lock_anchor_screen_.x, pointer_lock_anchor_screen_.y);
+        }
+        if (cursor_hidden_) {
+            ShowCursor(TRUE);
+            cursor_hidden_ = false;
+        }
     }
 }
 
@@ -978,7 +1132,7 @@ std::vector<MonitorInfo> Win32Window::monitors() const {
                     static_cast<float>(mi.rcWork.right - mi.rcWork.left),
                     static_cast<float>(mi.rcWork.bottom - mi.rcWork.top)
                 };
-                info.dpi_scale = 1.0f;
+                info.dpi_scale = query_monitor_dpi_scale(hmon);
                 info.is_primary = (mi.dwFlags & MONITORINFOF_PRIMARY) != 0;
                 c->list.push_back(std::move(info));
             }
@@ -1005,14 +1159,18 @@ WindowAppearance Win32Window::appearance() const {
 }
 
 std::string Win32Window::clipboard_text() const {
-    if (!OpenClipboard(hwnd_)) return {};
+    if (!open_clipboard_with_retry(hwnd_)) return {};
     std::string result;
     if (HANDLE h = GetClipboardData(CF_UNICODETEXT)) {
+        const SIZE_T max_wchars = GlobalSize(h) / sizeof(wchar_t);
         if (const wchar_t* wstr = static_cast<const wchar_t*>(GlobalLock(h))) {
-            int len = WideCharToMultiByte(CP_UTF8, 0, wstr, -1, nullptr, 0, nullptr, nullptr);
-            if (len > 1) {
-                result.resize(static_cast<size_t>(len - 1));
-                WideCharToMultiByte(CP_UTF8, 0, wstr, -1, result.data(), len - 1, nullptr, nullptr);
+            const size_t wlen = wcsnlen(wstr, max_wchars);
+            if (wlen > 0) {
+                int len = WideCharToMultiByte(CP_UTF8, 0, wstr, static_cast<int>(wlen), nullptr, 0, nullptr, nullptr);
+                if (len > 0) {
+                    result.resize(static_cast<size_t>(len));
+                    WideCharToMultiByte(CP_UTF8, 0, wstr, static_cast<int>(wlen), result.data(), len, nullptr, nullptr);
+                }
             }
             GlobalUnlock(h);
         }
@@ -1022,7 +1180,7 @@ std::string Win32Window::clipboard_text() const {
 }
 
 void Win32Window::set_clipboard_text(std::string_view text) const {
-    if (!OpenClipboard(hwnd_)) return;
+    if (!open_clipboard_with_retry(hwnd_)) return;
     EmptyClipboard();
     std::wstring w = utf8_to_wide(std::string(text));
     size_t bytes = (w.size() + 1) * sizeof(wchar_t);
@@ -1030,7 +1188,9 @@ void Win32Window::set_clipboard_text(std::string_view text) const {
         if (void* dst = GlobalLock(h)) {
             std::memcpy(dst, w.c_str(), bytes);
             GlobalUnlock(h);
-            SetClipboardData(CF_UNICODETEXT, h);
+            if (!SetClipboardData(CF_UNICODETEXT, h)) {
+                GlobalFree(h);
+            }
         } else {
             GlobalFree(h);
         }
@@ -1039,7 +1199,7 @@ void Win32Window::set_clipboard_text(std::string_view text) const {
 }
 
 std::optional<ClipboardImage> Win32Window::clipboard_image_rgba8() const {
-    if (!OpenClipboard(hwnd_)) return std::nullopt;
+    if (!open_clipboard_with_retry(hwnd_)) return std::nullopt;
     std::optional<ClipboardImage> result;
 
     const UINT fmt = IsClipboardFormatAvailable(CF_DIBV5) ? CF_DIBV5
@@ -1050,35 +1210,66 @@ std::optional<ClipboardImage> Win32Window::clipboard_image_rgba8() const {
                 const SIZE_T total_size = GlobalSize(h);
                 if (total_size >= sizeof(BITMAPINFOHEADER)) {
                     const auto* bih = reinterpret_cast<const BITMAPINFOHEADER*>(raw);
+                    const bool header_ok = (bih->biSize >= sizeof(BITMAPINFOHEADER) && bih->biSize <= total_size);
+                    const int64_t raw_h = static_cast<int64_t>(bih->biHeight);
+                    const bool top_down = raw_h < 0;
+                    const int64_t h_px64 = top_down ? -raw_h : raw_h;
                     const int w = bih->biWidth;
-                    const bool top_down = bih->biHeight < 0;
-                    const int h_px = std::abs(bih->biHeight);
                     const int bpp = bih->biBitCount;
-                    if (w > 0 && h_px > 0 && w <= 16384 && h_px <= 16384 &&
+                    if (header_ok && w > 0 && h_px64 > 0 && w <= 16384 && h_px64 <= 16384 &&
                         (bpp == 32 || bpp == 24) &&
                         (bih->biCompression == BI_RGB || bih->biCompression == BI_BITFIELDS)) {
+                        const int h_px = static_cast<int>(h_px64);
                         size_t pixel_offset = bih->biSize;
-                        if (bih->biSize == sizeof(BITMAPINFOHEADER) && bih->biCompression == BI_BITFIELDS) {
-                            pixel_offset += 12u;
+                        uint32_t r_mask = 0x00FF0000u;
+                        uint32_t g_mask = 0x0000FF00u;
+                        uint32_t b_mask = 0x000000FFu;
+                        uint32_t a_mask = 0xFF000000u;
+                        bool has_explicit_masks = false;
+                        if (bih->biCompression == BI_BITFIELDS) {
+                            if (bih->biSize >= sizeof(BITMAPV4HEADER)) {
+                                const auto* v4 = reinterpret_cast<const BITMAPV4HEADER*>(raw);
+                                r_mask = v4->bV4RedMask;
+                                g_mask = v4->bV4GreenMask;
+                                b_mask = v4->bV4BlueMask;
+                                a_mask = v4->bV4AlphaMask;
+                                has_explicit_masks = true;
+                            } else if (bih->biSize == sizeof(BITMAPINFOHEADER) &&
+                                       pixel_offset + 12u <= total_size) {
+                                std::memcpy(&r_mask, raw + pixel_offset + 0u, 4u);
+                                std::memcpy(&g_mask, raw + pixel_offset + 4u, 4u);
+                                std::memcpy(&b_mask, raw + pixel_offset + 8u, 4u);
+                                a_mask = 0u;
+                                pixel_offset += 12u;
+                                has_explicit_masks = true;
+                            }
                         }
                         if (bih->biClrUsed > 0) {
                             pixel_offset += static_cast<size_t>(bih->biClrUsed) * 4u;
                         }
                         const size_t src_stride = (static_cast<size_t>(w) * static_cast<size_t>(bpp) + 31u) / 32u * 4u;
-                        if (pixel_offset + src_stride * static_cast<size_t>(h_px) <= total_size) {
+                        const size_t img_bytes = src_stride * static_cast<size_t>(h_px);
+                        if (pixel_offset <= total_size && img_bytes <= total_size - pixel_offset) {
                             ClipboardImage img{};
                             img.width = w;
                             img.height = h_px;
                             img.rgba8.resize(static_cast<size_t>(w) * static_cast<size_t>(h_px) * 4u);
                             const uint8_t* src_base = raw + pixel_offset;
 
-                            // Check whether 32-bit clipboard data carries non-zero alpha (some apps leave alpha=0)
                             bool any_nonzero_alpha = false;
-                            if (bpp == 32) {
+                            const bool standard_bgra = (!has_explicit_masks) ||
+                                (r_mask == 0x00FF0000u && g_mask == 0x0000FF00u && b_mask == 0x000000FFu &&
+                                 (a_mask == 0xFF000000u || a_mask == 0u));
+                            if (bpp == 32 && (!has_explicit_masks || a_mask != 0u)) {
                                 for (int y = 0; y < h_px && !any_nonzero_alpha; ++y) {
                                     const uint8_t* srow = src_base + static_cast<size_t>(y) * src_stride;
                                     for (int x = 0; x < w; ++x) {
-                                        if (srow[x * 4 + 3] != 0) { any_nonzero_alpha = true; break; }
+                                        uint32_t px32 = 0;
+                                        std::memcpy(&px32, srow + static_cast<size_t>(x) * 4u, 4u);
+                                        const uint8_t a = has_explicit_masks
+                                            ? extract_bitfield_channel(px32, a_mask)
+                                            : srow[x * 4 + 3];
+                                        if (a != 0u) { any_nonzero_alpha = true; break; }
                                     }
                                 }
                             }
@@ -1088,11 +1279,24 @@ std::optional<ClipboardImage> Win32Window::clipboard_image_rgba8() const {
                                 const uint8_t* srow = src_base + static_cast<size_t>(sy) * src_stride;
                                 uint8_t* drow = img.rgba8.data() + static_cast<size_t>(y) * static_cast<size_t>(w) * 4u;
                                 if (bpp == 32) {
-                                    for (int x = 0; x < w; ++x) {
-                                        drow[x * 4 + 0] = srow[x * 4 + 2];
-                                        drow[x * 4 + 1] = srow[x * 4 + 1];
-                                        drow[x * 4 + 2] = srow[x * 4 + 0];
-                                        drow[x * 4 + 3] = any_nonzero_alpha ? srow[x * 4 + 3] : 255u;
+                                    if (standard_bgra) {
+                                        const bool use_alpha = any_nonzero_alpha && (!has_explicit_masks || a_mask != 0u);
+                                        for (int x = 0; x < w; ++x) {
+                                            drow[x * 4 + 0] = srow[x * 4 + 2];
+                                            drow[x * 4 + 1] = srow[x * 4 + 1];
+                                            drow[x * 4 + 2] = srow[x * 4 + 0];
+                                            drow[x * 4 + 3] = use_alpha ? srow[x * 4 + 3] : 255u;
+                                        }
+                                    } else {
+                                        const bool use_alpha = any_nonzero_alpha && (a_mask != 0u);
+                                        for (int x = 0; x < w; ++x) {
+                                            uint32_t px32 = 0;
+                                            std::memcpy(&px32, srow + static_cast<size_t>(x) * 4u, 4u);
+                                            drow[x * 4 + 0] = extract_bitfield_channel(px32, r_mask);
+                                            drow[x * 4 + 1] = extract_bitfield_channel(px32, g_mask);
+                                            drow[x * 4 + 2] = extract_bitfield_channel(px32, b_mask);
+                                            drow[x * 4 + 3] = use_alpha ? extract_bitfield_channel(px32, a_mask) : 255u;
+                                        }
                                     }
                                 } else {
                                     for (int x = 0; x < w; ++x) {
@@ -1116,8 +1320,8 @@ std::optional<ClipboardImage> Win32Window::clipboard_image_rgba8() const {
 }
 
 bool Win32Window::set_clipboard_image_rgba8(int width, int height, const uint8_t* rgba8) const {
-    if (!rgba8 || width <= 0 || height <= 0) return false;
-    if (!OpenClipboard(hwnd_)) return false;
+    if (!rgba8 || width <= 0 || height <= 0 || width > 16384 || height > 16384) return false;
+    if (!open_clipboard_with_retry(hwnd_)) return false;
     EmptyClipboard();
 
     const size_t pixel_bytes = static_cast<size_t>(width) * static_cast<size_t>(height) * 4u;
@@ -1134,7 +1338,7 @@ bool Win32Window::set_clipboard_image_rgba8(int width, int height, const uint8_t
         std::memset(hdr, 0, sizeof(BITMAPV5HEADER));
         hdr->bV5Size = sizeof(BITMAPV5HEADER);
         hdr->bV5Width = width;
-        hdr->bV5Height = -height; // top-down BGRA8
+        hdr->bV5Height = height; // bottom-up BGRA8 for maximum Win32 app compatibility
         hdr->bV5Planes = 1;
         hdr->bV5BitCount = 32;
         hdr->bV5Compression = BI_BITFIELDS;
@@ -1147,12 +1351,16 @@ bool Win32Window::set_clipboard_image_rgba8(int width, int height, const uint8_t
         hdr->bV5Intent    = LCS_GM_IMAGES;
 
         uint8_t* px = dst + sizeof(BITMAPV5HEADER);
-        const size_t count = static_cast<size_t>(width) * static_cast<size_t>(height);
-        for (size_t i = 0; i < count; ++i) {
-            px[i * 4 + 0] = rgba8[i * 4 + 2]; // B
-            px[i * 4 + 1] = rgba8[i * 4 + 1]; // G
-            px[i * 4 + 2] = rgba8[i * 4 + 0]; // R
-            px[i * 4 + 3] = rgba8[i * 4 + 3]; // A
+        const size_t row_px = static_cast<size_t>(width);
+        for (int y = 0; y < height; ++y) {
+            const uint8_t* srow = rgba8 + static_cast<size_t>(height - 1 - y) * row_px * 4u;
+            uint8_t* drow = px + static_cast<size_t>(y) * row_px * 4u;
+            for (int x = 0; x < width; ++x) {
+                drow[x * 4 + 0] = srow[x * 4 + 2]; // B
+                drow[x * 4 + 1] = srow[x * 4 + 1]; // G
+                drow[x * 4 + 2] = srow[x * 4 + 0]; // R
+                drow[x * 4 + 3] = srow[x * 4 + 3]; // A
+            }
         }
         GlobalUnlock(h);
         if (SetClipboardData(CF_DIBV5, h) != nullptr) {
@@ -1171,7 +1379,18 @@ bool Win32Window::set_clipboard_image_rgba8(int width, int height, const uint8_t
 void Win32Window::set_cursor(CursorKind kind) {
     if (cursor_ == kind) return;
     cursor_ = kind;
-    apply_cursor();
+    if (!hwnd_) return;
+    if (GetCapture() == hwnd_) {
+        apply_cursor();
+        return;
+    }
+    POINT pt{};
+    if (GetCursorPos(&pt)) {
+        const LRESULT ht = SendMessageW(hwnd_, WM_NCHITTEST, 0, MAKELPARAM(pt.x, pt.y));
+        if (ht == HTCLIENT) {
+            apply_cursor();
+        }
+    }
 }
 
 namespace {
@@ -1349,8 +1568,13 @@ void Win32Window::apply_cursor() {
 
 void Win32Window::set_capture(bool capture) {
     if (!hwnd_) return;
-    if (capture) SetCapture(hwnd_);
-    else if (GetCapture() == hwnd_) ReleaseCapture();
+    if (capture) {
+        SetCapture(hwnd_);
+    } else if (GetCapture() == hwnd_) {
+        releasing_capture_ = true;
+        ReleaseCapture();
+        releasing_capture_ = false;
+    }
 }
 
 void Win32Window::invalidate() {
@@ -1365,6 +1589,7 @@ void Win32Window::pump_events() {
     while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
         if (msg.message == WM_QUIT) {
             open_ = false;
+            PostQuitMessage(static_cast<int>(msg.wParam));
             return;
         }
         TranslateMessage(&msg);
@@ -1381,7 +1606,8 @@ void Win32Window::wait_events_timeout(int timeout_ms) {
         WaitMessage();
         return;
     }
-    MsgWaitForMultipleObjects(0, nullptr, FALSE, static_cast<DWORD>(timeout_ms), QS_ALLINPUT);
+    MsgWaitForMultipleObjectsEx(0, nullptr, static_cast<DWORD>(timeout_ms),
+                                QS_ALLINPUT, MWMO_INPUTAVAILABLE);
 }
 
 ExternalDragResult Win32Window::start_external_file_drag(const FileDragOptions& drag) {
@@ -1486,35 +1712,52 @@ std::vector<std::string> Win32Window::open_files_dialog(const FileDialogOptions&
 }
 
 std::optional<std::string> Win32Window::open_folder_dialog(const FileDialogOptions& opts) const {
-    const HRESULT co_hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-    const bool need_uninit = SUCCEEDED(co_hr);
-
-    std::optional<std::string> result;
-    IFileOpenDialog* dlg = nullptr;
-    if (SUCCEEDED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_ALL,
-                                   IID_IFileOpenDialog, reinterpret_cast<void**>(&dlg))) && dlg) {
-        DWORD flags = 0;
-        if (SUCCEEDED(dlg->GetOptions(&flags))) {
-            dlg->SetOptions(flags | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
-        }
-        if (!opts.title.empty()) {
-            std::wstring wtitle = utf8_to_wide(opts.title);
-            dlg->SetTitle(wtitle.c_str());
-        }
-        if (SUCCEEDED(dlg->Show(hwnd_))) {
-            IShellItem* item = nullptr;
-            if (SUCCEEDED(dlg->GetResult(&item)) && item) {
-                PWSTR path = nullptr;
-                if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path)) && path) {
-                    result = wide_to_utf8(path);
-                    CoTaskMemFree(path);
-                }
-                item->Release();
+    auto run_dialog = [](HWND owner, const std::string& title) -> std::optional<std::string> {
+        std::optional<std::string> result;
+        IFileOpenDialog* dlg = nullptr;
+        if (SUCCEEDED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_ALL,
+                                       IID_IFileOpenDialog, reinterpret_cast<void**>(&dlg))) && dlg) {
+            DWORD flags = 0;
+            if (SUCCEEDED(dlg->GetOptions(&flags))) {
+                dlg->SetOptions(flags | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
             }
+            if (!title.empty()) {
+                std::wstring wtitle = utf8_to_wide(title);
+                dlg->SetTitle(wtitle.c_str());
+            }
+            if (SUCCEEDED(dlg->Show(owner))) {
+                IShellItem* item = nullptr;
+                if (SUCCEEDED(dlg->GetResult(&item)) && item) {
+                    PWSTR path = nullptr;
+                    if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path)) && path) {
+                        result = wide_to_utf8(path);
+                        CoTaskMemFree(path);
+                    }
+                    item->Release();
+                }
+            }
+            dlg->Release();
         }
-        dlg->Release();
+        return result;
+    };
+
+    const HRESULT co_hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    if (co_hr == RPC_E_CHANGED_MODE) {
+        // Host thread is initialized as MTA; run the STA-only Shell dialog on a dedicated STA thread.
+        std::optional<std::string> result;
+        std::thread sta_thread([&, owner = hwnd_]() {
+            const HRESULT thr_hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+            if (SUCCEEDED(thr_hr)) {
+                result = run_dialog(owner, opts.title);
+                CoUninitialize();
+            }
+        });
+        sta_thread.join();
+        return result;
     }
 
+    const bool need_uninit = SUCCEEDED(co_hr);
+    std::optional<std::string> result = SUCCEEDED(co_hr) ? run_dialog(hwnd_, opts.title) : std::nullopt;
     if (need_uninit) CoUninitialize();
     return result;
 }
@@ -1547,12 +1790,60 @@ LRESULT CALLBACK Win32Window::static_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam
     if (msg == WM_NCCREATE) {
         auto* cs = reinterpret_cast<CREATESTRUCTW*>(lParam);
         self = static_cast<Win32Window*>(cs->lpCreateParams);
+        if (self) self->hwnd_ = hwnd;
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
     } else {
         self = reinterpret_cast<Win32Window*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
     }
     if (self) return self->handle_msg(hwnd, msg, wParam, lParam);
     return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+void Win32Window::release_held_inputs_on_focus_loss(HWND hwnd) {
+    set_pointer_lock(false);
+    pending_high_surrogate_ = 0;
+
+    if (is_wintab_context_active()) {
+        wintab_in_proximity_ = false;
+        std::vector<PointerEvent> cancel_events;
+        wintab_coalescer_.set_proximity(false, read_modifiers(), cancel_events);
+        if (cbs_.on_pointer) {
+            for (auto& ev : cancel_events) cbs_.on_pointer(ev);
+        }
+    }
+
+    if (held_mouse_buttons_ != 0 && cbs_.on_mouse_up) {
+        const uint32_t mask = held_mouse_buttons_;
+        held_mouse_buttons_ = 0;
+        const Modifiers mods = read_modifiers();
+        auto emit_up = [&](MouseButton btn) {
+            MouseUpEvent ev{};
+            ev.position = last_mouse_;
+            ev.button = btn;
+            ev.mods = mods;
+            cbs_.on_mouse_up(ev);
+        };
+        if (mask & pointer_buttons::Left)   emit_up(MouseButton::Left);
+        if (mask & pointer_buttons::Right)  emit_up(MouseButton::Right);
+        if (mask & pointer_buttons::Middle) emit_up(MouseButton::Middle);
+    } else {
+        held_mouse_buttons_ = 0;
+    }
+
+    if (!held_keys_.empty() && cbs_.on_key) {
+        std::vector<uint32_t> keys;
+        keys.swap(held_keys_);
+        for (uint32_t vk : keys) {
+            KeyEvent ev{};
+            ev.key_code = vk;
+            ev.pressed = false;
+            ev.mods = {};
+            cbs_.on_key(ev);
+        }
+    } else {
+        held_keys_.clear();
+    }
+    (void)hwnd;
 }
 
 bool Win32Window::handle_wm_pointer(HWND hwnd, UINT msg, WPARAM wParam) {
@@ -1596,6 +1887,9 @@ bool Win32Window::handle_wm_pointer(HWND hwnd, UINT msg, WPARAM wParam) {
         return true;
     }
 
+    if (msg == WM_POINTERDOWN && GetFocus() != hwnd) {
+        SetFocus(hwnd);
+    }
     PointerEvent ev{};
     ev.pointer_id = pid;
     ev.mods = read_modifiers();
@@ -1639,7 +1933,11 @@ bool Win32Window::handle_wm_pointer(HWND hwnd, UINT msg, WPARAM wParam) {
         if (pen.pointerInfo.pointerFlags & POINTER_FLAG_SECONDBUTTON) ev.buttons_mask |= pointer_buttons::Right;
         if (pen.penFlags & PEN_FLAG_BARREL) ev.buttons_mask |= pointer_buttons::Barrel;
         if (is_eraser) ev.buttons_mask |= pointer_buttons::Eraser;
-        ev.button = (pen.pointerInfo.pointerFlags & POINTER_FLAG_SECONDBUTTON) ? MouseButton::Right : MouseButton::Left;
+        const bool is_secondary_btn =
+            (pen.pointerInfo.ButtonChangeType == POINTER_CHANGE_SECONDBUTTON_DOWN) ||
+            (pen.pointerInfo.ButtonChangeType == POINTER_CHANGE_SECONDBUTTON_UP) ||
+            ((pen.pointerInfo.pointerFlags & POINTER_FLAG_SECONDBUTTON) != 0);
+        ev.button = is_secondary_btn ? MouseButton::Right : MouseButton::Left;
 
         ev.sample = fill_from_pen(pen, is_up_or_cancel);
 
@@ -1818,10 +2116,28 @@ LRESULT Win32Window::handle_msg(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             }
             return 0;
         }
+        if (msg == wintab_->msg_base + kWT_CTXUPDATE_OFFSET) {
+            wintab_->refresh_extents();
+            return 0;
+        }
         if (msg == wintab_->msg_base + kWT_PACKET_OFFSET) {
             drain_wintab_packets(hwnd);
             return 0;
         }
+    }
+
+    if (msg == WM_DISPLAYCHANGE && is_wintab_context_active()) {
+        wintab_->refresh_extents();
+    }
+
+    if (msg == kMsgDpiChangedAfterParent) {
+        const UINT new_dpi = GetDpiForWindow(hwnd);
+        if (new_dpi > 0) {
+            dpi_scale_ = std::max(1.0f, static_cast<float>(new_dpi) / 96.0f);
+            if (cbs_.on_resize) cbs_.on_resize(phys_w_, phys_h_, dpi_scale_);
+            if (cbs_.on_paint) cbs_.on_paint();
+        }
+        return 0;
     }
 
     switch (msg) {
@@ -1834,7 +2150,8 @@ LRESULT Win32Window::handle_msg(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             break;
 
         case WM_NCCALCSIZE:
-            if (!is_child_ && decorations_ == WindowDecorations::ClientSide && wParam == TRUE) {
+            if (!is_child_ && kind_ != WindowKind::PopUp &&
+                decorations_ == WindowDecorations::ClientSide && wParam == TRUE) {
                 if (IsZoomed(hwnd)) {
                     // When maximized, Win32 extends the frame off-screen by the sizing border;
                     // inset rgrc[0] so custom titlebar buttons never clip off the monitor edges.
@@ -1871,7 +2188,7 @@ LRESULT Win32Window::handle_msg(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
                 ScreenToClient(hwnd, &pt);
                 const float border_px = std::round(5.0f * dpi_scale_);
-                if (!IsZoomed(hwnd)) {
+                if (kind_ != WindowKind::PopUp && !IsZoomed(hwnd)) {
                     const bool left = pt.x >= 0 && pt.x < border_px;
                     const bool right = pt.x < phys_w_ && pt.x >= phys_w_ - border_px;
                     const bool top = pt.y >= 0 && pt.y < border_px;
@@ -1910,6 +2227,8 @@ LRESULT Win32Window::handle_msg(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         case WM_DPICHANGED: {
             UINT new_dpi = HIWORD(wParam);
             dpi_scale_ = std::max(1.0f, static_cast<float>(new_dpi) / 96.0f);
+            if (zoom_in_cursor_) { DestroyCursor(zoom_in_cursor_); zoom_in_cursor_ = nullptr; }
+            if (zoom_out_cursor_) { DestroyCursor(zoom_out_cursor_); zoom_out_cursor_ = nullptr; }
             auto* suggested = reinterpret_cast<const RECT*>(lParam);
             SetWindowPos(hwnd, nullptr, suggested->left, suggested->top,
                          suggested->right - suggested->left, suggested->bottom - suggested->top,
@@ -1918,8 +2237,13 @@ LRESULT Win32Window::handle_msg(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         }
 
         case WM_SIZE: {
-            phys_w_ = std::max(1, static_cast<int>(LOWORD(lParam)));
-            phys_h_ = std::max(1, static_cast<int>(HIWORD(lParam)));
+            const int nw = static_cast<int>(LOWORD(lParam));
+            const int nh = static_cast<int>(HIWORD(lParam));
+            if (wParam == SIZE_MINIMIZED || nw == 0 || nh == 0) {
+                return 0;
+            }
+            phys_w_ = nw;
+            phys_h_ = nh;
             if (cbs_.on_resize) cbs_.on_resize(phys_w_, phys_h_, dpi_scale_);
             if (cbs_.on_paint) cbs_.on_paint();
             return 0;
@@ -1942,6 +2266,9 @@ LRESULT Win32Window::handle_msg(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             if (should_suppress_win32_mouse(hwnd)) {
                 return 0;
             }
+            if (GetFocus() != hwnd) {
+                SetFocus(hwnd);
+            }
             Vec2 pos{GET_X_LPARAM(lParam) / dpi_scale_, GET_Y_LPARAM(lParam) / dpi_scale_};
             last_mouse_ = pos;
             has_last_mouse_ = true;
@@ -1949,6 +2276,9 @@ LRESULT Win32Window::handle_msg(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             ev.position = pos;
             ev.button = (msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK) ? MouseButton::Left
                       : (msg == WM_RBUTTONDOWN || msg == WM_RBUTTONDBLCLK) ? MouseButton::Right : MouseButton::Middle;
+            if (ev.button == MouseButton::Left)        held_mouse_buttons_ |= pointer_buttons::Left;
+            else if (ev.button == MouseButton::Right)  held_mouse_buttons_ |= pointer_buttons::Right;
+            else if (ev.button == MouseButton::Middle) held_mouse_buttons_ |= pointer_buttons::Middle;
             ev.mods = read_modifiers();
             if (cbs_.on_mouse_down) cbs_.on_mouse_down(ev);
             return 0;
@@ -1957,6 +2287,15 @@ LRESULT Win32Window::handle_msg(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         case WM_MOUSEMOVE: {
             if (should_suppress_win32_mouse(hwnd)) {
                 return 0;
+            }
+            if (!tracking_mouse_leave_) {
+                TRACKMOUSEEVENT tme{};
+                tme.cbSize = sizeof(tme);
+                tme.dwFlags = TME_LEAVE;
+                tme.hwndTrack = hwnd;
+                if (TrackMouseEvent(&tme)) {
+                    tracking_mouse_leave_ = true;
+                }
             }
             Vec2 pos{GET_X_LPARAM(lParam) / dpi_scale_, GET_Y_LPARAM(lParam) / dpi_scale_};
             Vec2 delta{};
@@ -1989,6 +2328,18 @@ LRESULT Win32Window::handle_msg(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             return 0;
         }
 
+        case WM_MOUSELEAVE: {
+            tracking_mouse_leave_ = false;
+            if (GetCapture() != hwnd && !pointer_locked_ && cbs_.on_mouse_move) {
+                MouseMoveEvent ev{};
+                ev.position = {-10000.0f, -10000.0f};
+                ev.delta = {};
+                ev.mods = read_modifiers();
+                cbs_.on_mouse_move(ev);
+            }
+            return 0;
+        }
+
         case WM_LBUTTONUP:
         case WM_RBUTTONUP:
         case WM_MBUTTONUP: {
@@ -2000,18 +2351,32 @@ LRESULT Win32Window::handle_msg(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             ev.position = pos;
             ev.button = (msg == WM_LBUTTONUP) ? MouseButton::Left
                       : (msg == WM_RBUTTONUP) ? MouseButton::Right : MouseButton::Middle;
+            if (ev.button == MouseButton::Left)        held_mouse_buttons_ &= ~pointer_buttons::Left;
+            else if (ev.button == MouseButton::Right)  held_mouse_buttons_ &= ~pointer_buttons::Right;
+            else if (ev.button == MouseButton::Middle) held_mouse_buttons_ &= ~pointer_buttons::Middle;
             ev.mods = read_modifiers();
             if (cbs_.on_mouse_up) cbs_.on_mouse_up(ev);
             return 0;
         }
 
         case WM_CAPTURECHANGED: {
-            if (reinterpret_cast<HWND>(lParam) != hwnd && cbs_.on_mouse_up) {
-                MouseUpEvent ev{};
-                ev.position = last_mouse_;
-                ev.button = MouseButton::Left;
-                ev.mods = read_modifiers();
-                cbs_.on_mouse_up(ev);
+            if (reinterpret_cast<HWND>(lParam) != hwnd && !releasing_capture_) {
+                set_pointer_lock(false);
+                if (held_mouse_buttons_ != 0 && cbs_.on_mouse_up) {
+                    const uint32_t mask = held_mouse_buttons_;
+                    held_mouse_buttons_ = 0;
+                    const Modifiers mods = read_modifiers();
+                    auto emit_up = [&](MouseButton btn) {
+                        MouseUpEvent ev{};
+                        ev.position = last_mouse_;
+                        ev.button = btn;
+                        ev.mods = mods;
+                        cbs_.on_mouse_up(ev);
+                    };
+                    if (mask & pointer_buttons::Left)   emit_up(MouseButton::Left);
+                    if (mask & pointer_buttons::Right)  emit_up(MouseButton::Right);
+                    if (mask & pointer_buttons::Middle) emit_up(MouseButton::Middle);
+                }
             }
             return 0;
         }
@@ -2055,6 +2420,13 @@ LRESULT Win32Window::handle_msg(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             ev.key_code = static_cast<uint32_t>(wParam);
             ev.pressed = (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN);
             ev.mods = read_modifiers();
+            if (ev.pressed) {
+                if (std::find(held_keys_.begin(), held_keys_.end(), ev.key_code) == held_keys_.end()) {
+                    held_keys_.push_back(ev.key_code);
+                }
+            } else {
+                held_keys_.erase(std::remove(held_keys_.begin(), held_keys_.end(), ev.key_code), held_keys_.end());
+            }
             if (cbs_.on_key) cbs_.on_key(ev);
             if ((msg == WM_SYSKEYDOWN || msg == WM_SYSKEYUP) && wParam == VK_F4) {
                 return DefWindowProcW(hwnd, msg, wParam, lParam);
@@ -2173,6 +2545,10 @@ LRESULT Win32Window::handle_msg(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             }
             ImmReleaseContext(hwnd, himc);
             if (consumed_result) {
+                const LPARAM remaining = lParam & ~static_cast<LPARAM>(GCS_RESULTSTR);
+                if (remaining != 0) {
+                    return DefWindowProcW(hwnd, msg, wParam, remaining);
+                }
                 return 0; // Prevent duplicate WM_IME_CHAR / WM_CHAR when on_ime_composition handled commit
             }
             return DefWindowProcW(hwnd, msg, wParam, lParam);
@@ -2193,7 +2569,10 @@ LRESULT Win32Window::handle_msg(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 return 0;
             }
             uint32_t cp = ch;
-            if (ch >= 0xDC00u && ch <= 0xDFFFu && pending_high_surrogate_ != 0) {
+            if (ch >= 0xDC00u && ch <= 0xDFFFu) {
+                if (pending_high_surrogate_ == 0) {
+                    return 0; // Drop unpaired low surrogate
+                }
                 cp = 0x10000u + ((static_cast<uint32_t>(pending_high_surrogate_ - 0xD800u) << 10) |
                                  static_cast<uint32_t>(ch - 0xDC00u));
                 pending_high_surrogate_ = 0;
@@ -2240,40 +2619,76 @@ LRESULT Win32Window::handle_msg(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 
         case WM_GETMINMAXINFO: {
             auto* mmi = reinterpret_cast<MINMAXINFO*>(lParam);
+            LONG frame_w = 0;
+            LONG frame_h = 0;
+            if (!is_child_ && decorations_ == WindowDecorations::ServerSide && kind_ != WindowKind::PopUp) {
+                const DWORD style = static_cast<DWORD>(GetWindowLongPtrW(hwnd, GWL_STYLE));
+                const DWORD ex_style = static_cast<DWORD>(GetWindowLongPtrW(hwnd, GWL_EXSTYLE));
+                const UINT dpi = GetDpiForWindow(hwnd);
+                RECT fr{0, 0, 0, 0};
+                if (AdjustWindowRectExForDpi(&fr, style, FALSE, ex_style, dpi > 0 ? dpi : 96u)) {
+                    frame_w = fr.right - fr.left;
+                    frame_h = fr.bottom - fr.top;
+                }
+            }
             if (min_dip_w_ > 0 || min_dip_h_ > 0) {
-                if (min_dip_w_ > 0) mmi->ptMinTrackSize.x = static_cast<LONG>(std::lround(min_dip_w_ * dpi_scale_));
-                if (min_dip_h_ > 0) mmi->ptMinTrackSize.y = static_cast<LONG>(std::lround(min_dip_h_ * dpi_scale_));
+                if (min_dip_w_ > 0) mmi->ptMinTrackSize.x = static_cast<LONG>(std::lround(min_dip_w_ * dpi_scale_)) + frame_w;
+                if (min_dip_h_ > 0) mmi->ptMinTrackSize.y = static_cast<LONG>(std::lround(min_dip_h_ * dpi_scale_)) + frame_h;
             }
             if (max_dip_w_ > 0 || max_dip_h_ > 0) {
-                if (max_dip_w_ > 0) mmi->ptMaxTrackSize.x = static_cast<LONG>(std::lround(max_dip_w_ * dpi_scale_));
-                if (max_dip_h_ > 0) mmi->ptMaxTrackSize.y = static_cast<LONG>(std::lround(max_dip_h_ * dpi_scale_));
+                if (max_dip_w_ > 0) mmi->ptMaxTrackSize.x = static_cast<LONG>(std::lround(max_dip_w_ * dpi_scale_)) + frame_w;
+                if (max_dip_h_ > 0) mmi->ptMaxTrackSize.y = static_cast<LONG>(std::lround(max_dip_h_ * dpi_scale_)) + frame_h;
+            }
+            return 0;
+        }
+
+        case WM_CANCELMODE: {
+            release_held_inputs_on_focus_loss(hwnd);
+            return DefWindowProcW(hwnd, msg, wParam, lParam);
+        }
+
+        case WM_SETFOCUS: {
+            if (is_child_) {
+                if (is_wintab_context_active()) {
+                    if (wintab_->WTEnable) wintab_->WTEnable(wintab_->ctx, TRUE);
+                    if (wintab_->WTOverlap) wintab_->WTOverlap(wintab_->ctx, TRUE);
+                }
+                if (cbs_.on_window_focus) cbs_.on_window_focus(true);
+            }
+            return 0;
+        }
+
+        case WM_KILLFOCUS: {
+            release_held_inputs_on_focus_loss(hwnd);
+            if (is_child_) {
+                if (is_wintab_context_active()) {
+                    if (wintab_->WTEnable) wintab_->WTEnable(wintab_->ctx, FALSE);
+                    if (wintab_->WTOverlap) wintab_->WTOverlap(wintab_->ctx, FALSE);
+                }
+                if (cbs_.on_window_focus) cbs_.on_window_focus(false);
             }
             return 0;
         }
 
         case WM_ACTIVATE: {
             const bool active = (LOWORD(wParam) != WA_INACTIVE);
+            if (!active) {
+                release_held_inputs_on_focus_loss(hwnd);
+            }
             if (is_wintab_context_active()) {
-                if (!active) {
-                    wintab_in_proximity_ = false;
-                    std::vector<PointerEvent> cancel_events;
-                    wintab_coalescer_.set_proximity(false, read_modifiers(), cancel_events);
-                    if (cbs_.on_pointer) {
-                        for (auto& ev : cancel_events) cbs_.on_pointer(ev);
-                    }
-                }
                 if (wintab_->WTEnable) wintab_->WTEnable(wintab_->ctx, active ? TRUE : FALSE);
                 if (wintab_->WTOverlap) wintab_->WTOverlap(wintab_->ctx, active ? TRUE : FALSE);
             }
             if (cbs_.on_window_focus) cbs_.on_window_focus(active);
-            return 0;
+            return DefWindowProcW(hwnd, msg, wParam, lParam);
         }
 
-        case WM_CLOSE:
+        case WM_CLOSE: {
             if (cbs_.on_close_requested && !cbs_.on_close_requested()) {
                 return 0; // Close vetoed by application (e.g. unsaved document prompt)
             }
             open_ = false;
+            set_pointer_lock(false);
             // Hide immediately so teardown (WinTab/GPU/document destruction) never looks frozen,
             // and close WinTab while `hwnd` is still valid to avoid driver IPC timeouts on dead HWNDs.
             ShowWindow(hwnd, SW_HIDE);
@@ -2282,13 +2697,28 @@ LRESULT Win32Window::handle_msg(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 KillTimer(hwnd, kAnimTimerId);
                 timer_active_ = false;
             }
-            if (cbs_.on_close) cbs_.on_close();
+            auto on_close_cb = cbs_.on_close;
             DestroyWindow(hwnd);
-            hwnd_ = nullptr;
+            // `WM_NCDESTROY` already cleared `GWLP_USERDATA` and `hwnd_`; invoke `on_close_cb` last
+            // without touching `this` afterwards in case the callback destroys `Win32Window`.
+            if (on_close_cb) on_close_cb();
             return 0;
+        }
 
         case WM_DESTROY:
             open_ = false;
+            return 0;
+
+        case WM_NCDESTROY:
+            set_pointer_lock(false);
+            wintab_.reset();
+            if (timer_active_) {
+                KillTimer(hwnd, kAnimTimerId);
+                timer_active_ = false;
+            }
+            open_ = false;
+            hwnd_ = nullptr;
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             return 0;
     }
     return DefWindowProcW(hwnd, msg, wParam, lParam);

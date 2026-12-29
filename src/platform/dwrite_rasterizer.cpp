@@ -7,6 +7,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstring>
+#include <mutex>
 
 namespace prismaui {
 
@@ -192,9 +193,15 @@ public:
     }
 
     uint64_t store_blob(const uint8_t* data, size_t size) {
+        std::lock_guard<std::mutex> lock(mutex_);
         uint64_t id = next_id_++;
         blobs_[id] = std::make_shared<std::vector<uint8_t>>(data, data + size);
         return id;
+    }
+
+    void erase_blob(uint64_t id) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        blobs_.erase(id);
     }
 
     HRESULT STDMETHODCALLTYPE CreateStreamFromKey(const void* fontFileReferenceKey,
@@ -205,14 +212,20 @@ public:
         }
         uint64_t id = 0;
         std::memcpy(&id, fontFileReferenceKey, sizeof(uint64_t));
-        auto it = blobs_.find(id);
-        if (it == blobs_.end()) return E_FAIL;
-        *fontFileStream = new MemoryFontStream(it->second);
+        std::shared_ptr<std::vector<uint8_t>> blob;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            auto it = blobs_.find(id);
+            if (it == blobs_.end()) return E_FAIL;
+            blob = it->second;
+        }
+        *fontFileStream = new MemoryFontStream(std::move(blob));
         return S_OK;
     }
 
 private:
     std::atomic<ULONG> ref_count_{1};
+    std::mutex mutex_;
     uint64_t next_id_ = 1;
     std::unordered_map<uint64_t, std::shared_ptr<std::vector<uint8_t>>> blobs_;
 };
@@ -251,6 +264,7 @@ bool DWriteFontRasterizer::register_font_bytes(const uint8_t* data, size_t size,
     Microsoft::WRL::ComPtr<IDWriteFontFile> font_file;
     if (FAILED(factory_->CreateCustomFontFileReference(&key, sizeof(key), mem_loader_.Get(), &font_file)) ||
         !font_file) {
+        mem_loader_impl_->erase_blob(key);
         return false;
     }
 
@@ -260,17 +274,26 @@ bool DWriteFontRasterizer::register_font_bytes(const uint8_t* data, size_t size,
     UINT32 num_faces = 0;
     if (FAILED(font_file->Analyze(&is_supported, &file_type, &face_type, &num_faces)) ||
         !is_supported || num_faces == 0) {
+        mem_loader_impl_->erase_blob(key);
         return false;
     }
 
     IDWriteFontFile* files[1] = {font_file.Get()};
     Microsoft::WRL::ComPtr<IDWriteFontFace> face;
     if (FAILED(factory_->CreateFontFace(face_type, 1, files, 0, DWRITE_FONT_SIMULATIONS_NONE, &face)) || !face) {
+        mem_loader_impl_->erase_blob(key);
         return false;
     }
 
     if (!alias.empty()) {
+        auto old_it = memory_face_keys_.find(alias);
+        if (old_it != memory_face_keys_.end()) {
+            mem_loader_impl_->erase_blob(old_it->second);
+        }
         memory_faces_[alias] = face;
+        memory_face_keys_[alias] = key;
+    } else {
+        mem_loader_impl_->erase_blob(key);
     }
     return true;
 }
@@ -379,28 +402,44 @@ RasterizedGlyph DWriteFontRasterizer::rasterize_dw_face_glyph(IDWriteFontFace* f
     if (FAILED(hr) || !analysis) return out;
 
     RECT bounds{};
+    bool use_aliased = false;
     hr = analysis->GetAlphaTextureBounds(DWRITE_TEXTURE_CLEARTYPE_3x1, &bounds);
     if (FAILED(hr) || bounds.right <= bounds.left || bounds.bottom <= bounds.top) {
-        return out;
+        hr = analysis->GetAlphaTextureBounds(DWRITE_TEXTURE_ALIASED_1x1, &bounds);
+        if (FAILED(hr) || bounds.right <= bounds.left || bounds.bottom <= bounds.top) {
+            return out;
+        }
+        use_aliased = true;
     }
 
     int w = static_cast<int>(bounds.right - bounds.left);
     int h = static_cast<int>(bounds.bottom - bounds.top);
-    std::vector<uint8_t> rgb3(static_cast<size_t>(w) * h * 3, 0);
-    hr = analysis->CreateAlphaTexture(DWRITE_TEXTURE_CLEARTYPE_3x1, &bounds,
-                                      rgb3.data(), static_cast<UINT32>(rgb3.size()));
-    if (FAILED(hr)) return out;
-
     out.metrics.width_px = w;
     out.metrics.height_px = h;
     out.metrics.bearing_x_px = static_cast<float>(bounds.left);
     out.metrics.bearing_y_px = static_cast<float>(-bounds.top);
     out.alpha8.resize(static_cast<size_t>(w) * h);
-    for (size_t i = 0; i < out.alpha8.size(); ++i) {
-        uint32_t avg = (static_cast<uint32_t>(rgb3[i * 3 + 0]) +
-                        static_cast<uint32_t>(rgb3[i * 3 + 1]) +
-                        static_cast<uint32_t>(rgb3[i * 3 + 2]) + 1u) / 3u;
-        out.alpha8[i] = static_cast<uint8_t>(avg);
+    if (use_aliased) {
+        hr = analysis->CreateAlphaTexture(DWRITE_TEXTURE_ALIASED_1x1, &bounds,
+                                          out.alpha8.data(), static_cast<UINT32>(out.alpha8.size()));
+        if (FAILED(hr)) {
+            out.alpha8.clear();
+            return out;
+        }
+    } else {
+        std::vector<uint8_t> rgb3(static_cast<size_t>(w) * h * 3, 0);
+        hr = analysis->CreateAlphaTexture(DWRITE_TEXTURE_CLEARTYPE_3x1, &bounds,
+                                          rgb3.data(), static_cast<UINT32>(rgb3.size()));
+        if (FAILED(hr)) {
+            out.alpha8.clear();
+            return out;
+        }
+        for (size_t i = 0; i < out.alpha8.size(); ++i) {
+            uint32_t avg = (static_cast<uint32_t>(rgb3[i * 3 + 0]) +
+                            static_cast<uint32_t>(rgb3[i * 3 + 1]) +
+                            static_cast<uint32_t>(rgb3[i * 3 + 2]) + 1u) / 3u;
+            out.alpha8[i] = static_cast<uint8_t>(avg);
+        }
     }
     return out;
 }
@@ -486,20 +525,25 @@ bool DWriteFontRasterizer::shape_text_run(std::string_view utf8, const FontKey& 
         if (c0 < 0x80u) {
             cp = c0;
         } else if ((c0 & 0xE0u) == 0xC0u && bi < utf8.size()) {
-            uint8_t c1 = static_cast<uint8_t>(utf8[bi++]);
-            if ((c1 & 0xC0u) == 0x80u) cp = ((c0 & 0x1Fu) << 6) | (c1 & 0x3Fu);
+            uint8_t c1 = static_cast<uint8_t>(utf8[bi]);
+            if ((c1 & 0xC0u) == 0x80u) {
+                uint32_t cand = ((c0 & 0x1Fu) << 6) | (c1 & 0x3Fu);
+                if (cand >= 0x80u) { cp = cand; ++bi; }
+            }
         } else if ((c0 & 0xF0u) == 0xE0u && bi + 1 < utf8.size()) {
-            uint8_t c1 = static_cast<uint8_t>(utf8[bi++]);
-            uint8_t c2 = static_cast<uint8_t>(utf8[bi++]);
+            uint8_t c1 = static_cast<uint8_t>(utf8[bi]);
+            uint8_t c2 = static_cast<uint8_t>(utf8[bi + 1]);
             if ((c1 & 0xC0u) == 0x80u && (c2 & 0xC0u) == 0x80u) {
-                cp = ((c0 & 0x0Fu) << 12) | ((c1 & 0x3Fu) << 6) | (c2 & 0x3Fu);
+                uint32_t cand = ((c0 & 0x0Fu) << 12) | ((c1 & 0x3Fu) << 6) | (c2 & 0x3Fu);
+                if (cand >= 0x800u && (cand < 0xD800u || cand > 0xDFFFu)) { cp = cand; bi += 2; }
             }
         } else if ((c0 & 0xF8u) == 0xF0u && bi + 2 < utf8.size()) {
-            uint8_t c1 = static_cast<uint8_t>(utf8[bi++]);
-            uint8_t c2 = static_cast<uint8_t>(utf8[bi++]);
-            uint8_t c3 = static_cast<uint8_t>(utf8[bi++]);
+            uint8_t c1 = static_cast<uint8_t>(utf8[bi]);
+            uint8_t c2 = static_cast<uint8_t>(utf8[bi + 1]);
+            uint8_t c3 = static_cast<uint8_t>(utf8[bi + 2]);
             if ((c1 & 0xC0u) == 0x80u && (c2 & 0xC0u) == 0x80u && (c3 & 0xC0u) == 0x80u) {
-                cp = ((c0 & 0x07u) << 18) | ((c1 & 0x3Fu) << 12) | ((c2 & 0x3Fu) << 6) | (c3 & 0x3Fu);
+                uint32_t cand = ((c0 & 0x07u) << 18) | ((c1 & 0x3Fu) << 12) | ((c2 & 0x3Fu) << 6) | (c3 & 0x3Fu);
+                if (cand >= 0x10000u && cand <= 0x10FFFFu) { cp = cand; bi += 3; }
             }
         }
         if (cp <= 0xFFFFu) {
@@ -544,24 +588,32 @@ bool DWriteFontRasterizer::shape_text_run(std::string_view utf8, const FontKey& 
         const UINT32* p_feat_lens = font.tabular_nums ? &feat_range_len : nullptr;
         const UINT32 feat_ranges = font.tabular_nums ? 1u : 0u;
 
-        HRESULT hr = analyzer_->GetGlyphs(
-            wtext.data() + srun.pos,
-            srun.len,
-            face,
-            FALSE,
-            FALSE,
-            &srun.analysis,
-            L"en-US",
-            nullptr,
-            pp_feats,
-            p_feat_lens,
-            feat_ranges,
-            max_glyphs,
-            cluster_map.data(),
-            text_props.data(),
-            glyph_indices.data(),
-            glyph_props.data(),
-            &actual_glyphs);
+        HRESULT hr = E_FAIL;
+        for (int attempt = 0; attempt < 6; ++attempt) {
+            hr = analyzer_->GetGlyphs(
+                wtext.data() + srun.pos,
+                srun.len,
+                face,
+                FALSE,
+                FALSE,
+                &srun.analysis,
+                L"en-US",
+                nullptr,
+                pp_feats,
+                p_feat_lens,
+                feat_ranges,
+                max_glyphs,
+                cluster_map.data(),
+                text_props.data(),
+                glyph_indices.data(),
+                glyph_props.data(),
+                &actual_glyphs);
+            if (hr != HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER)) break;
+            if (max_glyphs > (1u << 20)) break;
+            max_glyphs = std::max<UINT32>(max_glyphs * 2u, actual_glyphs + 16u);
+            glyph_indices.resize(max_glyphs, 0);
+            glyph_props.resize(max_glyphs);
+        }
         if (FAILED(hr) || actual_glyphs == 0) return false;
 
         std::vector<FLOAT> advances(actual_glyphs, 0.0f);

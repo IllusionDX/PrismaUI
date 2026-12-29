@@ -99,6 +99,7 @@ private:
         size_t pool_index = 0;
         float opacity = 1.0f;
         ClipStatePx parent_clip{};
+        bool valid = true;
     };
 
     void shutdown();
@@ -106,7 +107,7 @@ private:
     bool create_pipelines();
     void destroy_layer_pool();
     bool ensure_layer_fbo(size_t idx);
-    void make_current() const;
+    bool make_current() const;
     void bind_ui_state();
     void flush_quad_batch(const ClipStatePx& cs);
     void flush_tex_batch(const ClipStatePx& cs, GLuint tex_id, bool nearest, bool is_msdf);

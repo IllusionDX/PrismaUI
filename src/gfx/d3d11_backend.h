@@ -111,6 +111,7 @@ private:
         size_t pool_index = 0;
         float opacity = 1.0f;
         ClipStatePx parent_clip{};
+        bool valid = true;
     };
 
     bool create_render_target();
@@ -130,6 +131,8 @@ private:
     uint32_t last_draw_calls_ = 0;
     UINT swap_chain_flags_ = 0;
     HANDLE frame_latency_waitable_ = nullptr;
+    bool device_lost_ = false;
+    bool occluded_ = false;
 
     std::shared_ptr<SharedD3D11State> shared_;
     Microsoft::WRL::ComPtr<ID3D11Device> device_;

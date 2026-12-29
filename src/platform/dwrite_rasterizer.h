@@ -63,6 +63,7 @@ private:
     Microsoft::WRL::ComPtr<IDWriteFontFileLoader> mem_loader_;
     MemoryFontLoader* mem_loader_impl_ = nullptr;
     std::unordered_map<std::string, Microsoft::WRL::ComPtr<IDWriteFontFace>> memory_faces_;
+    std::unordered_map<std::string, uint64_t> memory_face_keys_;
     std::unordered_map<FaceKey, Microsoft::WRL::ComPtr<IDWriteFontFace>, FaceKeyHash> face_cache_;
 };
 

@@ -20,6 +20,10 @@ std::unique_ptr<Renderer> create_platform_renderer(PlatformWindow& window,
                                                    PreferredBackend preferred,
                                                    std::shared_ptr<SharedGpuDevice> shared_device) {
     HWND hwnd = static_cast<HWND>(window.native_handle());
+    HINSTANCE hwnd_hinst = hwnd
+        ? reinterpret_cast<HINSTANCE>(GetWindowLongPtrW(hwnd, GWLP_HINSTANCE))
+        : nullptr;
+    if (!hwnd_hinst) hwnd_hinst = GetModuleHandleW(nullptr);
     if (shared_device && preferred == PreferredBackend::Auto) {
         if (shared_device->backend_kind() == GpuBackendKind::Vulkan) preferred = PreferredBackend::Vulkan;
         else if (shared_device->backend_kind() == GpuBackendKind::D3D11) preferred = PreferredBackend::D3D11;
@@ -28,7 +32,7 @@ std::unique_ptr<Renderer> create_platform_renderer(PlatformWindow& window,
 
     if (preferred == PreferredBackend::Vulkan) {
         auto vk = std::make_unique<VulkanBackend>();
-        if (vk->initialize_win32(GetModuleHandleW(nullptr), hwnd,
+        if (vk->initialize_win32(hwnd_hinst, hwnd,
                                  window.phys_width(), window.phys_height(), shared_device)) {
             return vk;
         }
@@ -46,7 +50,7 @@ std::unique_ptr<Renderer> create_platform_renderer(PlatformWindow& window,
         }
         if (preferred == PreferredBackend::Auto) {
             auto vk = std::make_unique<VulkanBackend>();
-            if (vk->initialize_win32(GetModuleHandleW(nullptr), hwnd,
+            if (vk->initialize_win32(hwnd_hinst, hwnd,
                                      window.phys_width(), window.phys_height(), shared_device)) {
                 return vk;
             }

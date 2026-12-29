@@ -131,39 +131,47 @@ GL3Backend::~GL3Backend() {
 void GL3Backend::shutdown() {
     initialized_ = false;
     if (hdc_ && hglrc_) {
-        make_current();
-        destroy_layer_pool();
-        if (cpu_upload_tex_.valid()) {
-            auto it = textures_.find(cpu_upload_tex_.id);
-            if (it != textures_.end()) {
-                if (it->second.gl_id && !it->second.imported) glDeleteTextures(1, &it->second.gl_id);
-                textures_.erase(it);
+        if (make_current()) {
+            destroy_layer_pool();
+            if (cpu_upload_tex_.valid()) {
+                auto it = textures_.find(cpu_upload_tex_.id);
+                if (it != textures_.end()) {
+                    if (it->second.gl_id && !it->second.imported) glDeleteTextures(1, &it->second.gl_id);
+                    textures_.erase(it);
+                }
+                cpu_upload_tex_ = {};
             }
+            for (auto& kv : textures_) {
+                if (kv.second.gl_id && !kv.second.imported) glDeleteTextures(1, &kv.second.gl_id);
+            }
+            textures_.clear();
+            if (gl_) {
+                if (quad_prog_ && gl_->glDeleteProgram) gl_->glDeleteProgram(quad_prog_);
+                if (tex_prog_ && gl_->glDeleteProgram) gl_->glDeleteProgram(tex_prog_);
+                if (msdf_prog_ && gl_->glDeleteProgram) gl_->glDeleteProgram(msdf_prog_);
+                if (line_prog_ && gl_->glDeleteProgram) gl_->glDeleteProgram(line_prog_);
+                if (mesh_prog_ && gl_->glDeleteProgram) gl_->glDeleteProgram(mesh_prog_);
+                if (quad_vbo_ && gl_->glDeleteBuffers) gl_->glDeleteBuffers(1, &quad_vbo_);
+                if (tex_vbo_ && gl_->glDeleteBuffers) gl_->glDeleteBuffers(1, &tex_vbo_);
+                if (line_vbo_ && gl_->glDeleteBuffers) gl_->glDeleteBuffers(1, &line_vbo_);
+                if (mesh_vbo_ && gl_->glDeleteBuffers) gl_->glDeleteBuffers(1, &mesh_vbo_);
+                if (quad_vao_ && gl_->glDeleteVertexArrays) gl_->glDeleteVertexArrays(1, &quad_vao_);
+                if (tex_vao_ && gl_->glDeleteVertexArrays) gl_->glDeleteVertexArrays(1, &tex_vao_);
+                if (line_vao_ && gl_->glDeleteVertexArrays) gl_->glDeleteVertexArrays(1, &line_vao_);
+                if (mesh_vao_ && gl_->glDeleteVertexArrays) gl_->glDeleteVertexArrays(1, &mesh_vao_);
+            }
+        } else {
+            layer_pool_.clear();
+            textures_.clear();
             cpu_upload_tex_ = {};
         }
-        for (auto& kv : textures_) {
-            if (kv.second.gl_id && !kv.second.imported) glDeleteTextures(1, &kv.second.gl_id);
+        if (wglGetCurrentContext() == hglrc_) {
+            wglMakeCurrent(nullptr, nullptr);
         }
-        textures_.clear();
-        if (gl_) {
-            if (quad_prog_ && gl_->glDeleteProgram) gl_->glDeleteProgram(quad_prog_);
-            if (tex_prog_ && gl_->glDeleteProgram) gl_->glDeleteProgram(tex_prog_);
-            if (msdf_prog_ && gl_->glDeleteProgram) gl_->glDeleteProgram(msdf_prog_);
-            if (line_prog_ && gl_->glDeleteProgram) gl_->glDeleteProgram(line_prog_);
-            if (mesh_prog_ && gl_->glDeleteProgram) gl_->glDeleteProgram(mesh_prog_);
-            if (quad_vbo_ && gl_->glDeleteBuffers) gl_->glDeleteBuffers(1, &quad_vbo_);
-            if (tex_vbo_ && gl_->glDeleteBuffers) gl_->glDeleteBuffers(1, &tex_vbo_);
-            if (line_vbo_ && gl_->glDeleteBuffers) gl_->glDeleteBuffers(1, &line_vbo_);
-            if (mesh_vbo_ && gl_->glDeleteBuffers) gl_->glDeleteBuffers(1, &mesh_vbo_);
-            if (quad_vao_ && gl_->glDeleteVertexArrays) gl_->glDeleteVertexArrays(1, &quad_vao_);
-            if (tex_vao_ && gl_->glDeleteVertexArrays) gl_->glDeleteVertexArrays(1, &tex_vao_);
-            if (line_vao_ && gl_->glDeleteVertexArrays) gl_->glDeleteVertexArrays(1, &line_vao_);
-            if (mesh_vao_ && gl_->glDeleteVertexArrays) gl_->glDeleteVertexArrays(1, &mesh_vao_);
-        }
-        wglMakeCurrent(nullptr, nullptr);
         wglDeleteContext(hglrc_);
         hglrc_ = nullptr;
     } else {
+        layer_pool_.clear();
         textures_.clear();
         cpu_upload_tex_ = {};
     }
@@ -224,15 +232,15 @@ bool GL3Backend::ensure_layer_fbo(size_t idx) {
     return true;
 }
 
-void GL3Backend::make_current() const {
-    if (hdc_ && hglrc_ && wglGetCurrentContext() != hglrc_) {
-        wglMakeCurrent(hdc_, hglrc_);
-    }
+bool GL3Backend::make_current() const {
+    if (!hdc_ || !hglrc_) return false;
+    if (wglGetCurrentContext() == hglrc_ && wglGetCurrentDC() == hdc_) return true;
+    return wglMakeCurrent(hdc_, hglrc_) != FALSE;
 }
 
 bool GL3Backend::has_gl_error() const {
     if (!initialized_ || !hdc_ || !hglrc_) return false;
-    make_current();
+    if (!make_current()) return true;
     return glGetError() != GL_NO_ERROR;
 }
 
@@ -312,10 +320,12 @@ bool GL3Backend::initialize(HWND hwnd, int phys_w, int phys_h) {
     pfd.cAlphaBits = 8;
     pfd.iLayerType = PFD_MAIN_PLANE;
 
-    int pf = ChoosePixelFormat(hdc_, &pfd);
-    if (pf == 0 || !SetPixelFormat(hdc_, pf, &pfd)) {
-        shutdown();
-        return false;
+    if (GetPixelFormat(hdc_) == 0) {
+        int pf = ChoosePixelFormat(hdc_, &pfd);
+        if (pf == 0 || !SetPixelFormat(hdc_, pf, &pfd)) {
+            shutdown();
+            return false;
+        }
     }
 
     HGLRC legacy = wglCreateContext(hdc_);
@@ -374,6 +384,7 @@ bool GL3Backend::initialize(HWND hwnd, int phys_w, int phys_h) {
 }
 
 bool GL3Backend::create_pipelines() {
+    while (glGetError() != GL_NO_ERROR) {}
     auto compile_shader = [&](GLenum type, const char* src) -> GLuint {
         GLuint s = gl_->glCreateShader(type);
         gl_->glShaderSource(s, 1, &src, nullptr);
@@ -519,7 +530,9 @@ void GL3Backend::resize(int phys_w, int phys_h) {
 
 void GL3Backend::bind_ui_state() {
     glViewport(0, 0, width_, height_);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     glDisable(GL_DEPTH_TEST);
+    glDisable(GL_STENCIL_TEST);
     glDisable(GL_CULL_FACE);
     glEnable(GL_SCISSOR_TEST);
     glEnable(GL_BLEND);
@@ -660,7 +673,7 @@ void GL3Backend::flush_mesh_batch(const ClipStatePx& cs) {
 
 void GL3Backend::render(const Scene& scene, Color clear_color, float dpi_scale) {
     if (!initialized_ || !hdc_ || !hglrc_ || !gl_) return;
-    make_current();
+    if (!make_current()) return;
     for (const auto& pre_cb : scene.pre_pass_callbacks()) {
         if (pre_cb) pre_cb(*this);
     }
@@ -718,7 +731,9 @@ void GL3Backend::render(const Scene& scene, Color clear_color, float dpi_scale) 
                 glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
                 glClear(GL_COLOR_BUFFER_BIT);
                 bind_ui_state();
-                active_layers.push_back({slot, std::clamp(cmd.layer.opacity, 0.0f, 1.0f), cs});
+                active_layers.push_back({slot, std::clamp(cmd.layer.opacity, 0.0f, 1.0f), cs, true});
+            } else {
+                active_layers.push_back({0, 0.0f, cs, false});
             }
             continue;
         }
@@ -727,7 +742,14 @@ void GL3Backend::render(const Scene& scene, Color clear_color, float dpi_scale) 
             if (!active_layers.empty()) {
                 ActiveLayer popped = active_layers.back();
                 active_layers.pop_back();
-                GLuint parent_fbo = active_layers.empty() ? 0 : layer_pool_[active_layers.back().pool_index].fbo;
+                if (!popped.valid) continue;
+                GLuint parent_fbo = 0;
+                for (auto it = active_layers.rbegin(); it != active_layers.rend(); ++it) {
+                    if (it->valid) {
+                        parent_fbo = layer_pool_[it->pool_index].fbo;
+                        break;
+                    }
+                }
                 gl_->glBindFramebuffer(kGL_FRAMEBUFFER, parent_fbo);
                 bind_ui_state();
                 if (popped.opacity > 0.0f && !popped.parent_clip.scissor.empty()) {
@@ -933,6 +955,13 @@ void GL3Backend::render(const Scene& scene, Color clear_color, float dpi_scale) 
                     Rect b_px{cmd.custom_bounds.x * dpi_scale, cmd.custom_bounds.y * dpi_scale,
                               cmd.custom_bounds.w * dpi_scale, cmd.custom_bounds.h * dpi_scale};
                     cmd.custom_draw(*this, b_px, cs.scissor);
+                    if (gl_->has_fbo()) {
+                        GLuint cur_fbo = 0;
+                        for (auto it = active_layers.rbegin(); it != active_layers.rend(); ++it) {
+                            if (it->valid) { cur_fbo = layer_pool_[it->pool_index].fbo; break; }
+                        }
+                        gl_->glBindFramebuffer(kGL_FRAMEBUFFER, cur_fbo);
+                    }
                     bind_ui_state();
                 }
                 break;
@@ -945,7 +974,11 @@ void GL3Backend::render(const Scene& scene, Color clear_color, float dpi_scale) 
     while (!active_layers.empty()) {
         ActiveLayer popped = active_layers.back();
         active_layers.pop_back();
-        GLuint parent_fbo = active_layers.empty() ? 0 : layer_pool_[active_layers.back().pool_index].fbo;
+        if (!popped.valid) continue;
+        GLuint parent_fbo = 0;
+        for (auto it = active_layers.rbegin(); it != active_layers.rend(); ++it) {
+            if (it->valid) { parent_fbo = layer_pool_[it->pool_index].fbo; break; }
+        }
         gl_->glBindFramebuffer(kGL_FRAMEBUFFER, parent_fbo);
         bind_ui_state();
         if (popped.opacity > 0.0f && !popped.parent_clip.scissor.empty()) {
@@ -961,7 +994,7 @@ void GL3Backend::render(const Scene& scene, Color clear_color, float dpi_scale) 
 
 Status GL3Backend::present(bool vsync) {
     if (!initialized_ || !hdc_ || !hglrc_ || !gl_) return Status::error(StatusCode::GraphicsError, "OpenGL context not initialized");
-    make_current();
+    if (!make_current()) return Status::error(StatusCode::GraphicsError, "WGL make_current failed");
     int want = vsync ? 1 : 0;
     if (gl_->wglSwapIntervalEXT && last_vsync_ != want) {
         gl_->wglSwapIntervalEXT(want);
@@ -1019,7 +1052,7 @@ bool GL3Backend::update_rgba8_texture(TextureHandle tex, int x, int y, int w, in
 
 TextureHandle GL3Backend::create_texture(const TextureDesc& desc) {
     if (!initialized_ || !hdc_ || !hglrc_ || desc.width <= 0 || desc.height <= 0) return {};
-    make_current();
+    if (!make_current()) return {};
     GLuint tex_id = 0;
     glGenTextures(1, &tex_id);
     if (!tex_id) return {};
@@ -1032,6 +1065,9 @@ TextureHandle GL3Backend::create_texture(const TextureDesc& desc) {
 
     glBindTexture(GL_TEXTURE_2D, tex_id);
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+    glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
+    glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, kGL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, kGL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
@@ -1077,9 +1113,12 @@ bool GL3Backend::update_texture(TextureHandle tex, int x, int y, int w, int h,
                             + static_cast<size_t>(y0 - y) * static_cast<size_t>(eff_stride)
                             + static_cast<size_t>(x0 - x) * static_cast<size_t>(bpp);
 
-    make_current();
+    if (!make_current()) return false;
     glBindTexture(GL_TEXTURE_2D, it->second.gl_id);
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+    glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
+    glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
     if (eff_stride == rw * bpp) {
         glTexSubImage2D(GL_TEXTURE_2D, 0, x0, y0, rw, rh, pixel_fmt, pixel_type, src_base);
     } else {
@@ -1120,8 +1159,9 @@ void GL3Backend::destroy_texture(TextureHandle& tex) {
         auto it = textures_.find(tex.id);
         if (it != textures_.end()) {
             if (initialized_ && hdc_ && hglrc_ && it->second.gl_id && !it->second.imported) {
-                make_current();
-                glDeleteTextures(1, &it->second.gl_id);
+                if (make_current()) {
+                    glDeleteTextures(1, &it->second.gl_id);
+                }
             }
             textures_.erase(it);
         }

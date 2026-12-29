@@ -82,6 +82,7 @@ private:
     bool should_suppress_win32_mouse(HWND hwnd);
     void apply_cursor();
     void apply_ime_rect();
+    void release_held_inputs_on_focus_loss(HWND hwnd);
 
     HWND hwnd_ = nullptr;
     HICON owned_icon_ = nullptr;
@@ -99,6 +100,11 @@ private:
     bool timer_active_ = false;
     bool wintab_enabled_ = false;
     bool wintab_in_proximity_ = false;
+    bool tracking_mouse_leave_ = false;
+    bool cursor_hidden_ = false;
+    bool releasing_capture_ = false;
+    uint32_t held_mouse_buttons_ = 0;
+    std::vector<uint32_t> held_keys_;
     uint64_t last_wintab_packet_us_ = 0;
     TabletPacketCoalescer wintab_coalescer_{};
     std::unique_ptr<WinTabState> wintab_;

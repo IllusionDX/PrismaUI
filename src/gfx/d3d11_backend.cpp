@@ -649,14 +649,24 @@ void D3D11Backend::resize(int phys_w, int phys_h) {
     context_->OMSetRenderTargets(0, nullptr, nullptr);
     rtv_.Reset();
     layer_pool_.clear();
-    swap_chain_->ResizeBuffers(0, static_cast<UINT>(width_), static_cast<UINT>(height_),
-                               DXGI_FORMAT_UNKNOWN, swap_chain_flags_);
-    create_render_target();
+    HRESULT hr = swap_chain_->ResizeBuffers(0, static_cast<UINT>(width_), static_cast<UINT>(height_),
+                                            DXGI_FORMAT_UNKNOWN, swap_chain_flags_);
+    if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
+        device_lost_ = true;
+        return;
+    }
+    if (SUCCEEDED(hr)) {
+        create_render_target();
+    }
 }
 
 void D3D11Backend::bind_ui_state(ID3D11RenderTargetView* active_rtv) {
     ID3D11RenderTargetView* rtvs[] = {active_rtv};
     context_->OMSetRenderTargets(1, rtvs, nullptr);
+    context_->OMSetDepthStencilState(nullptr, 0);
+    context_->GSSetShader(nullptr, nullptr, 0);
+    context_->HSSetShader(nullptr, nullptr, 0);
+    context_->DSSetShader(nullptr, nullptr, 0);
 
     D3D11_VIEWPORT vp{0.0f, 0.0f, static_cast<float>(width_), static_cast<float>(height_), 0.0f, 1.0f};
     context_->RSSetViewports(1, &vp);
@@ -816,7 +826,18 @@ void D3D11Backend::flush_mesh_batch(const ClipStatePx& cs) {
 }
 
 void D3D11Backend::render(const Scene& scene, Color clear_color, float dpi_scale) {
-    if (!rtv_ || !context_) return;
+    if (!rtv_ || !context_ || device_lost_) return;
+    if (occluded_ && swap_chain_) {
+        HRESULT test_hr = swap_chain_->Present(0, DXGI_PRESENT_TEST);
+        if (test_hr == DXGI_STATUS_OCCLUDED) {
+            Sleep(16);
+            return;
+        }
+        occluded_ = false;
+    }
+    if (frame_latency_waitable_) {
+        WaitForSingleObjectEx(frame_latency_waitable_, 50, FALSE);
+    }
 
     for (const auto& pre_cb : scene.pre_pass_callbacks()) {
         if (pre_cb) pre_cb(*this);
@@ -893,7 +914,9 @@ void D3D11Backend::render(const Scene& scene, Color clear_color, float dpi_scale
                 const float zero_rgba[4] = {0.0f, 0.0f, 0.0f, 0.0f};
                 context_->ClearRenderTargetView(current_rtv, zero_rgba);
                 bind_ui_state(current_rtv);
-                active_layers.push_back({slot, std::clamp(cmd.layer.opacity, 0.0f, 1.0f), cs});
+                active_layers.push_back({slot, std::clamp(cmd.layer.opacity, 0.0f, 1.0f), cs, true});
+            } else {
+                active_layers.push_back({0, 0.0f, cs, false});
             }
             continue;
         }
@@ -902,7 +925,14 @@ void D3D11Backend::render(const Scene& scene, Color clear_color, float dpi_scale
             if (!active_layers.empty()) {
                 ActiveLayer popped = active_layers.back();
                 active_layers.pop_back();
-                current_rtv = active_layers.empty() ? rtv_.Get() : layer_pool_[active_layers.back().pool_index].rtv.Get();
+                if (!popped.valid) continue;
+                current_rtv = rtv_.Get();
+                for (auto it = active_layers.rbegin(); it != active_layers.rend(); ++it) {
+                    if (it->valid) {
+                        current_rtv = layer_pool_[it->pool_index].rtv.Get();
+                        break;
+                    }
+                }
                 bind_ui_state(current_rtv);
                 if (popped.opacity > 0.0f &&
                     popped.parent_clip.scissor.right > popped.parent_clip.scissor.left &&
@@ -1186,7 +1216,14 @@ void D3D11Backend::render(const Scene& scene, Color clear_color, float dpi_scale
     while (!active_layers.empty()) {
         ActiveLayer popped = active_layers.back();
         active_layers.pop_back();
-        current_rtv = active_layers.empty() ? rtv_.Get() : layer_pool_[active_layers.back().pool_index].rtv.Get();
+        if (!popped.valid) continue;
+        current_rtv = rtv_.Get();
+        for (auto it = active_layers.rbegin(); it != active_layers.rend(); ++it) {
+            if (it->valid) {
+                current_rtv = layer_pool_[it->pool_index].rtv.Get();
+                break;
+            }
+        }
         bind_ui_state(current_rtv);
         if (popped.opacity > 0.0f &&
             popped.parent_clip.scissor.right > popped.parent_clip.scissor.left &&
@@ -1205,16 +1242,23 @@ void D3D11Backend::render(const Scene& scene, Color clear_color, float dpi_scale
 }
 
 Status D3D11Backend::present(bool vsync) {
+    if (device_lost_) {
+        return Status::error(StatusCode::DeviceLost, "D3D11 device removed or reset during resize");
+    }
     if (!swap_chain_) return Status::Ok();
     HRESULT hr = swap_chain_->Present(vsync ? 1 : 0, 0);
     if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
+        device_lost_ = true;
         return Status::error(StatusCode::DeviceLost, "D3D11 device removed or reset during present");
     }
     if (FAILED(hr)) {
         return Status::error(StatusCode::GraphicsError, "D3D11 SwapChain::Present failed");
     }
-    if (hr == S_OK && vsync && frame_latency_waitable_) {
-        WaitForSingleObjectEx(frame_latency_waitable_, 50, TRUE);
+    if (hr == DXGI_STATUS_OCCLUDED) {
+        occluded_ = true;
+        Sleep(16);
+    } else {
+        occluded_ = false;
     }
     return Status::Ok();
 }
