@@ -1255,19 +1255,19 @@ HCURSOR create_zoom_cursor(bool zoom_in) {
 
                     float r = 0.0f, g = 0.0f, b = 0.0f, a = 0.0f;
 
-                    // 1. Subtle white outer halo around ring & handle (keeps dark rim readable on dark canvases)
+                    // 1. Subtle pure-white outer halo (keeps dark rim readable on dark canvases)
                     if (d_center <= r_halo_outer || d_handle <= h_halo) {
-                        over(r, g, b, a, 1.0f, 1.0f, 1.0f, 0.88f);
+                        over(r, g, b, a, 1.0f, 1.0f, 1.0f, 0.90f);
                     }
-                    // 2. Translucent white glass fill inside the lens
+                    // 2. Clean white glass fill inside the lens
                     if (d_center <= r_inner) {
-                        over(r, g, b, a, 1.0f, 1.0f, 1.0f, 0.82f);
+                        over(r, g, b, a, 1.0f, 1.0f, 1.0f, 0.85f);
                     }
                     // 3. Smooth circular rim + rounded handle in deep charcoal
                     const bool in_ring = (d_center >= r_inner && d_center <= r_ring_outer);
                     const bool in_handle = (d_handle <= h_rad && d_center >= r_inner);
                     if (in_ring || in_handle) {
-                        over(r, g, b, a, 0.14f, 0.14f, 0.15f, 1.0f);
+                        over(r, g, b, a, 0.12f, 0.12f, 0.13f, 1.0f);
                     }
                     // 4. Crisp '-' (and vertical bar for '+') centered inside lens
                     const float adx = std::fabs(px_s - cx);
@@ -1275,7 +1275,7 @@ HCURSOR create_zoom_cursor(bool zoom_in) {
                     const bool in_minus = (adx <= sym_half_len && ady <= sym_half_w);
                     const bool in_plus  = zoom_in && (ady <= sym_half_len && adx <= sym_half_w);
                     if (in_minus || in_plus) {
-                        over(r, g, b, a, 0.12f, 0.12f, 0.13f, 1.0f);
+                        over(r, g, b, a, 0.10f, 0.10f, 0.11f, 1.0f);
                     }
 
                     acc_r += r;
@@ -1285,16 +1285,24 @@ HCURSOR create_zoom_cursor(bool zoom_in) {
                 }
             }
 
-            // Write premultiplied BGRA8 (standard Win32 alpha cursor format).
+            // Win32 CreateIconIndirect expects STRAIGHT (unpremultiplied) BGRA8 in the color DIB;
+            // writing premultiplied RGB causes Windows to premultiply a second time (dark halos).
             const size_t idx = (static_cast<size_t>(y) * static_cast<size_t>(kSize) + static_cast<size_t>(x)) * 4u;
-            px[idx + 0] = static_cast<uint8_t>(std::clamp(std::lround(acc_b * kInvSamples * 255.0f), 0l, 255l));
-            px[idx + 1] = static_cast<uint8_t>(std::clamp(std::lround(acc_g * kInvSamples * 255.0f), 0l, 255l));
-            px[idx + 2] = static_cast<uint8_t>(std::clamp(std::lround(acc_r * kInvSamples * 255.0f), 0l, 255l));
-            px[idx + 3] = static_cast<uint8_t>(std::clamp(std::lround(acc_a * kInvSamples * 255.0f), 0l, 255l));
+            const float out_a = acc_a * kInvSamples;
+            if (out_a > 1e-4f) {
+                const float inv_a = 1.0f / acc_a;
+                px[idx + 0] = static_cast<uint8_t>(std::clamp(std::lround(acc_b * inv_a * 255.0f), 0l, 255l));
+                px[idx + 1] = static_cast<uint8_t>(std::clamp(std::lround(acc_g * inv_a * 255.0f), 0l, 255l));
+                px[idx + 2] = static_cast<uint8_t>(std::clamp(std::lround(acc_r * inv_a * 255.0f), 0l, 255l));
+                px[idx + 3] = static_cast<uint8_t>(std::clamp(std::lround(out_a * 255.0f), 0l, 255l));
+            }
         }
     }
 
-    HBITMAP mask_bmp = CreateBitmap(kSize, kSize, 1, 1, nullptr);
+    // Zero-initialized 1-bit AND mask (passing nullptr to CreateBitmap leaves uninitialized garbage bits!).
+    const size_t mask_row_bytes = (static_cast<size_t>(kSize) + 15u) / 16u * 2u; // WORD-aligned per GDI spec
+    std::vector<uint8_t> mask_bits(mask_row_bytes * static_cast<size_t>(kSize), 0u);
+    HBITMAP mask_bmp = CreateBitmap(kSize, kSize, 1, 1, mask_bits.data());
     ICONINFO ii{};
     ii.fIcon = FALSE; // Cursor
     ii.xHotspot = static_cast<DWORD>(std::lround(cx));
