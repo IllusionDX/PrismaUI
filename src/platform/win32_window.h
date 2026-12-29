@@ -79,6 +79,7 @@ private:
     bool handle_wm_pointer(HWND hwnd, UINT msg, WPARAM wParam);
     bool drain_wintab_packets(HWND hwnd);
     bool is_wintab_context_active() const noexcept;
+    bool should_suppress_win32_mouse(HWND hwnd);
     void apply_cursor();
     void apply_ime_rect();
 
@@ -96,6 +97,7 @@ private:
     bool timer_active_ = false;
     bool wintab_enabled_ = false;
     bool wintab_in_proximity_ = false;
+    uint64_t last_wintab_packet_us_ = 0;
     TabletPacketCoalescer wintab_coalescer_{};
     std::unique_ptr<WinTabState> wintab_;
     CursorKind cursor_ = CursorKind::Default;

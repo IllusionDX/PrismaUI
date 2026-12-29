@@ -436,6 +436,8 @@ struct Win32Window::WinTabState {
     PFN_WTEnable WTEnable = nullptr;
     PFN_WTOverlap WTOverlap = nullptr;
     UINT msg_base = kWT_DEFBASE;
+    WTPKT active_pkt_data = 0;
+    size_t packet_stride_bytes = 0;
     LONG min_pressure = 0;
     LONG max_pressure = 1024;
     bool has_pressure_axis = false;
@@ -493,8 +495,34 @@ struct Win32Window::WinTabState {
 
         lc.lcMsgBase = kWT_DEFBASE;
         lc.lcOptions |= kCXO_SYSTEM | kCXO_MESSAGES;
-        lc.lcPktData = kPK_STATUS | kPK_TIME | kPK_BUTTONS | kPK_X | kPK_Y |
-                       kPK_NORMAL_PRESSURE | kPK_TANGENT_PRESSURE | kPK_ORIENTATION;
+        // Request only axes actually advertised by the driver so packet stride never mismatches.
+        WTPKT wanted = kPK_STATUS | kPK_TIME | kPK_BUTTONS | kPK_X | kPK_Y | kPK_NORMAL_PRESSURE;
+        WtAxis pressure_axis{};
+        if (WTInfoW(kWTI_DEVICES, kDVC_NPRESSURE, &pressure_axis) && pressure_axis.axMax > pressure_axis.axMin) {
+            min_pressure = pressure_axis.axMin;
+            max_pressure = pressure_axis.axMax;
+            has_pressure_axis = true;
+        }
+        WtAxis tangent_axis{};
+        if (WTInfoW(kWTI_DEVICES, kDVC_TPRESSURE, &tangent_axis) && tangent_axis.axMax > tangent_axis.axMin) {
+            min_tangent_pressure = tangent_axis.axMin;
+            max_tangent_pressure = tangent_axis.axMax;
+            has_tangent_pressure = true;
+            wanted |= kPK_TANGENT_PRESSURE;
+        }
+        WtAxis orient_axes[3]{};
+        if (WTInfoW(kWTI_DEVICES, kDVC_ORIENTATION, orient_axes) &&
+            orient_axes[0].axMax > 0 && orient_axes[1].axMax > 0) {
+            has_orientation = true;
+            azimuth_scale_deg = 360.0f / static_cast<float>(orient_axes[0].axMax);
+            altitude_scale_deg = 90.0f / static_cast<float>(orient_axes[1].axMax);
+            if (orient_axes[2].axMax > 0) {
+                twist_scale_deg = 360.0f / static_cast<float>(orient_axes[2].axMax);
+            }
+            wanted |= kPK_ORIENTATION;
+        }
+
+        lc.lcPktData = wanted;
         lc.lcPktMode = 0;
         lc.lcMoveMask = lc.lcPktData;
         lc.lcBtnUpMask = lc.lcBtnDnMask;
@@ -506,33 +534,23 @@ struct Win32Window::WinTabState {
         lc.lcOutExtX = lc.lcInExtX;
         lc.lcOutExtY = lc.lcInExtY;
 
-        WtAxis pressure_axis{};
-        if (WTInfoW(kWTI_DEVICES, kDVC_NPRESSURE, &pressure_axis) && pressure_axis.axMax > pressure_axis.axMin) {
-            min_pressure = pressure_axis.axMin;
-            max_pressure = pressure_axis.axMax;
-            has_pressure_axis = true;
-        }
-
-        WtAxis tangent_axis{};
-        if (WTInfoW(kWTI_DEVICES, kDVC_TPRESSURE, &tangent_axis) && tangent_axis.axMax > tangent_axis.axMin) {
-            min_tangent_pressure = tangent_axis.axMin;
-            max_tangent_pressure = tangent_axis.axMax;
-            has_tangent_pressure = true;
-        }
-
-        WtAxis orient_axes[3]{};
-        if (WTInfoW(kWTI_DEVICES, kDVC_ORIENTATION, orient_axes) &&
-            orient_axes[0].axMax > 0 && orient_axes[1].axMax > 0) {
-            has_orientation = true;
-            azimuth_scale_deg = 360.0f / static_cast<float>(orient_axes[0].axMax);
-            altitude_scale_deg = 90.0f / static_cast<float>(orient_axes[1].axMax);
-            if (orient_axes[2].axMax > 0) {
-                twist_scale_deg = 360.0f / static_cast<float>(orient_axes[2].axMax);
-            }
-        }
-
         ctx = WTOpenW(hwnd, &lc, TRUE);
         if (!ctx) return false;
+        active_pkt_data = lc.lcPktData;
+        packet_stride_bytes = 0;
+        if (active_pkt_data & kPK_STATUS)           packet_stride_bytes += sizeof(UINT);
+        if (active_pkt_data & kPK_TIME)             packet_stride_bytes += sizeof(DWORD);
+        if (active_pkt_data & kPK_BUTTONS)          packet_stride_bytes += sizeof(DWORD);
+        if (active_pkt_data & kPK_X)                packet_stride_bytes += sizeof(LONG);
+        if (active_pkt_data & kPK_Y)                packet_stride_bytes += sizeof(LONG);
+        if (active_pkt_data & kPK_NORMAL_PRESSURE)  packet_stride_bytes += sizeof(UINT);
+        if (active_pkt_data & kPK_TANGENT_PRESSURE) packet_stride_bytes += sizeof(UINT);
+        if (active_pkt_data & kPK_ORIENTATION)      packet_stride_bytes += sizeof(WtOrientation);
+        if (packet_stride_bytes == 0) {
+            WTClose(ctx);
+            ctx = nullptr;
+            return false;
+        }
         msg_base = (lc.lcMsgBase != 0) ? lc.lcMsgBase : kWT_DEFBASE;
         if (WTQueueSizeSet) {
             for (int q = 128; q >= 16; q /= 2) {
@@ -1510,25 +1528,75 @@ bool Win32Window::handle_wm_pointer(HWND hwnd, UINT msg, WPARAM wParam) {
     return true;
 }
 
+bool Win32Window::should_suppress_win32_mouse(HWND hwnd) {
+    if (cbs_.on_pointer && is_synthetic_pen_or_touch_mouse()) {
+        return true;
+    }
+    if (!is_wintab_context_active()) return false;
+
+    drain_wintab_packets(hwnd);
+    const uint64_t now_us = monotonic_now_us();
+    const bool recent_wintab = (last_wintab_packet_us_ != 0 && (now_us - last_wintab_packet_us_) < 120000ull);
+    if (recent_wintab && (wintab_in_proximity_ || wintab_coalescer_.is_tip_down())) {
+        return true;
+    }
+    // If a tablet driver failed to emit WT_PROXIMITY(0) after lifting the pen or on startup,
+    // recover cleanly when a real physical mouse message arrives so UI clicks are never frozen.
+    if (!recent_wintab && (wintab_in_proximity_ || wintab_coalescer_.is_tip_down())) {
+        wintab_in_proximity_ = false;
+        std::vector<PointerEvent> cancel_events;
+        wintab_coalescer_.set_proximity(false, read_modifiers(), cancel_events);
+        if (cbs_.on_pointer) {
+            for (auto& ev : cancel_events) cbs_.on_pointer(ev);
+        }
+    }
+    return false;
+}
+
 bool Win32Window::drain_wintab_packets(HWND hwnd) {
-    if (!wintab_ || !wintab_->ctx || !wintab_->WTPacketsGet || !cbs_.on_pointer) return false;
+    if (!wintab_ || !wintab_->ctx || !wintab_->WTPacketsGet || !cbs_.on_pointer || wintab_->packet_stride_bytes == 0) {
+        return false;
+    }
 
     std::vector<RawTabletPacket> raw_batch;
-    WtPacket pkts[64]{};
+    std::vector<uint8_t> raw_bytes(64u * wintab_->packet_stride_bytes, 0);
     POINT client_origin{0, 0};
     ClientToScreen(hwnd, &client_origin);
+    const WTPKT mask = wintab_->active_pkt_data;
 
     for (int iter = 0; iter < 16; ++iter) {
-        const int count = wintab_->WTPacketsGet(wintab_->ctx, 64, pkts);
+        const int count = wintab_->WTPacketsGet(wintab_->ctx, 64, raw_bytes.data());
         if (count <= 0) break;
         raw_batch.reserve(raw_batch.size() + static_cast<size_t>(count));
 
         for (int i = 0; i < count; ++i) {
-            const WtPacket& p = pkts[i];
+            const uint8_t* ptr = raw_bytes.data() + static_cast<size_t>(i) * wintab_->packet_stride_bytes;
+            auto read_field = [&ptr](auto& dst) {
+                std::memcpy(&dst, ptr, sizeof(dst));
+                ptr += sizeof(dst);
+            };
+
+            UINT pkStatus = 0;
+            DWORD pkTime = 0;
+            DWORD pkButtons = 0;
+            LONG pkX = 0, pkY = 0;
+            UINT pkNormalPressure = 0;
+            UINT pkTangentPressure = 0;
+            WtOrientation pkOrientation{};
+
+            if (mask & kPK_STATUS)           read_field(pkStatus);
+            if (mask & kPK_TIME)             read_field(pkTime);
+            if (mask & kPK_BUTTONS)          read_field(pkButtons);
+            if (mask & kPK_X)                read_field(pkX);
+            if (mask & kPK_Y)                read_field(pkY);
+            if (mask & kPK_NORMAL_PRESSURE)  read_field(pkNormalPressure);
+            if (mask & kPK_TANGENT_PRESSURE) read_field(pkTangentPressure);
+            if (mask & kPK_ORIENTATION)      read_field(pkOrientation);
+
             RawTabletPacket rp{};
             rp.pointer_id = 1;
             rp.position_dip = map_tablet_axis_to_client_dip(
-                p.pkX, p.pkY,
+                pkX, pkY,
                 wintab_->in_org_x, wintab_->in_org_y,
                 wintab_->in_ext_x, wintab_->in_ext_y,
                 static_cast<double>(wintab_->sys_org_x),
@@ -1540,35 +1608,35 @@ bool Win32Window::drain_wintab_packets(HWND hwnd) {
                 dpi_scale_,
                 true);
 
-            if (wintab_->has_pressure_axis) {
-                rp.pressure = normalize_tablet_pressure(p.pkNormalPressure,
+            if (wintab_->has_pressure_axis && (mask & kPK_NORMAL_PRESSURE)) {
+                rp.pressure = normalize_tablet_pressure(static_cast<int64_t>(pkNormalPressure),
                                                         wintab_->min_pressure,
                                                         wintab_->max_pressure);
-                rp.tip_down = (p.pkNormalPressure > wintab_->min_pressure) && (rp.pressure > 0.0f);
+                rp.tip_down = (static_cast<LONG>(pkNormalPressure) > wintab_->min_pressure) && (rp.pressure > 0.0f);
             } else {
-                rp.tip_down = (p.pkButtons & 1u) != 0;
+                rp.tip_down = (pkButtons & 1u) != 0;
                 rp.pressure = rp.tip_down ? 1.0f : 0.0f;
             }
 
-            if (wintab_->has_tangent_pressure) {
-                rp.tangential_pressure = normalize_tablet_pressure(p.pkTangentPressure,
+            if (wintab_->has_tangent_pressure && (mask & kPK_TANGENT_PRESSURE)) {
+                rp.tangential_pressure = normalize_tablet_pressure(static_cast<int64_t>(pkTangentPressure),
                                                                    wintab_->min_tangent_pressure,
                                                                    wintab_->max_tangent_pressure);
             }
 
             const PlanarTilt tilt = spherical_orientation_to_tilt_deg(
-                static_cast<float>(p.pkOrientation.orAzimuth) * wintab_->azimuth_scale_deg,
-                static_cast<float>(p.pkOrientation.orAltitude) * wintab_->altitude_scale_deg,
-                wintab_->has_orientation);
+                static_cast<float>(pkOrientation.orAzimuth) * wintab_->azimuth_scale_deg,
+                static_cast<float>(pkOrientation.orAltitude) * wintab_->altitude_scale_deg,
+                wintab_->has_orientation && ((mask & kPK_ORIENTATION) != 0));
             rp.tilt_x = tilt.tilt_x;
             rp.tilt_y = tilt.tilt_y;
-            rp.twist = wintab_->has_orientation
-                           ? std::clamp(static_cast<float>(p.pkOrientation.orTwist) * wintab_->twist_scale_deg, 0.0f, 360.0f)
+            rp.twist = (wintab_->has_orientation && ((mask & kPK_ORIENTATION) != 0))
+                           ? std::clamp(static_cast<float>(pkOrientation.orTwist) * wintab_->twist_scale_deg, 0.0f, 360.0f)
                            : 0.0f;
-            rp.timestamp_us = static_cast<uint64_t>(p.pkTime) * 1000ull;
-            rp.barrel_down = (p.pkButtons & 2u) != 0;
-            rp.secondary_barrel_down = (p.pkButtons & 4u) != 0;
-            rp.is_eraser = (p.pkStatus & kTPS_INVERT) != 0;
+            rp.timestamp_us = static_cast<uint64_t>(pkTime) * 1000ull;
+            rp.barrel_down = (pkButtons & 2u) != 0;
+            rp.secondary_barrel_down = (pkButtons & 4u) != 0;
+            rp.is_eraser = (pkStatus & kTPS_INVERT) != 0;
 
             raw_batch.push_back(rp);
         }
@@ -1578,6 +1646,7 @@ bool Win32Window::drain_wintab_packets(HWND hwnd) {
     if (raw_batch.empty()) return false;
 
     wintab_in_proximity_ = true;
+    last_wintab_packet_us_ = monotonic_now_us();
     std::vector<PointerEvent> events;
     wintab_coalescer_.process_packets(raw_batch, read_modifiers(), events);
     for (auto& ev : events) {
@@ -1724,13 +1793,7 @@ LRESULT Win32Window::handle_msg(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         case WM_RBUTTONDBLCLK:
         case WM_MBUTTONDOWN:
         case WM_MBUTTONDBLCLK: {
-            if (is_wintab_context_active()) {
-                drain_wintab_packets(hwnd);
-                if (wintab_in_proximity_ || wintab_coalescer_.is_tip_down()) {
-                    return 0;
-                }
-            }
-            if (cbs_.on_pointer && is_synthetic_pen_or_touch_mouse()) {
+            if (should_suppress_win32_mouse(hwnd)) {
                 return 0;
             }
             Vec2 pos{GET_X_LPARAM(lParam) / dpi_scale_, GET_Y_LPARAM(lParam) / dpi_scale_};
@@ -1746,13 +1809,7 @@ LRESULT Win32Window::handle_msg(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         }
 
         case WM_MOUSEMOVE: {
-            if (is_wintab_context_active()) {
-                drain_wintab_packets(hwnd);
-                if (wintab_in_proximity_ || wintab_coalescer_.is_tip_down()) {
-                    return 0;
-                }
-            }
-            if (cbs_.on_pointer && is_synthetic_pen_or_touch_mouse()) {
+            if (should_suppress_win32_mouse(hwnd)) {
                 return 0;
             }
             Vec2 pos{GET_X_LPARAM(lParam) / dpi_scale_, GET_Y_LPARAM(lParam) / dpi_scale_};
@@ -1789,13 +1846,7 @@ LRESULT Win32Window::handle_msg(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         case WM_LBUTTONUP:
         case WM_RBUTTONUP:
         case WM_MBUTTONUP: {
-            if (is_wintab_context_active()) {
-                drain_wintab_packets(hwnd);
-                if (wintab_in_proximity_ || wintab_coalescer_.is_tip_down()) {
-                    return 0;
-                }
-            }
-            if (cbs_.on_pointer && is_synthetic_pen_or_touch_mouse()) {
+            if (should_suppress_win32_mouse(hwnd)) {
                 return 0;
             }
             Vec2 pos{GET_X_LPARAM(lParam) / dpi_scale_, GET_Y_LPARAM(lParam) / dpi_scale_};
