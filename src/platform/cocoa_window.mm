@@ -5,10 +5,23 @@
 #import <Cocoa/Cocoa.h>
 #import <QuartzCore/CAMetalLayer.h>
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <cstring>
 #include "prismaui/input/actions.h"
 
 namespace {
+
+constexpr short kPrismaWakeSubtype = 0x5055;
+constexpr NSInteger kPrismaWakeMagic = 0x50554957;
+
+NSString* ns_string_from_utf8(std::string_view sv) {
+    if (sv.empty()) return @"";
+    NSString* s = [[NSString alloc] initWithBytes:sv.data()
+                                           length:sv.size()
+                                         encoding:NSUTF8StringEncoding];
+    return s ? s : @"";
+}
 
 prismaui::Modifiers cocoa_mods(NSEventModifierFlags flags) {
     prismaui::Modifiers m{};
@@ -21,6 +34,17 @@ prismaui::Modifiers cocoa_mods(NSEventModifierFlags flags) {
 
 uint32_t cocoa_key_to_keycode(unsigned short keyCode, NSString* chars) {
     switch (keyCode) {
+        // ANSI hardware keycodes for letters and digits (layout- & Shift-independent for Cmd+Shift shortcuts)
+        case 0:  return 'A'; case 11: return 'B'; case 8:  return 'C'; case 2:  return 'D';
+        case 14: return 'E'; case 3:  return 'F'; case 5:  return 'G'; case 4:  return 'H';
+        case 34: return 'I'; case 38: return 'J'; case 40: return 'K'; case 37: return 'L';
+        case 46: return 'M'; case 45: return 'N'; case 31: return 'O'; case 35: return 'P';
+        case 12: return 'Q'; case 15: return 'R'; case 1:  return 'S'; case 17: return 'T';
+        case 32: return 'U'; case 9:  return 'V'; case 13: return 'W'; case 7:  return 'X';
+        case 16: return 'Y'; case 6:  return 'Z';
+        case 29: return '0'; case 18: return '1'; case 19: return '2'; case 20: return '3';
+        case 21: return '4'; case 23: return '5'; case 22: return '6'; case 26: return '7';
+        case 28: return '8'; case 25: return '9';
         case 53:  return prismaui::key::Escape;
         case 36:
         case 76:  return prismaui::key::Enter;
@@ -97,6 +121,14 @@ uint32_t cocoa_pressed_buttons_mask() {
 }
 @end
 
+@interface PrismaNSWindow : NSWindow
+@end
+
+@implementation PrismaNSWindow
+- (BOOL)canBecomeKeyWindow { return YES; }
+- (BOOL)canBecomeMainWindow { return YES; }
+@end
+
 @interface PrismaWindowDelegate : NSObject <NSWindowDelegate>
 @property (nonatomic, assign) prismaui::CocoaWindow* owner;
 @end
@@ -112,18 +144,33 @@ uint32_t cocoa_pressed_buttons_mask() {
     if (self.owner) self.owner->notify_window_focus(true);
 }
 - (void)windowDidResignKey:(NSNotification*)notification {
-    (void)notification;
-    if (self.owner) self.owner->notify_window_focus(false);
+    NSWindow* win = notification.object;
+    if (win && [win.contentView respondsToSelector:@selector(resetTransientInputState)]) {
+        [win.contentView performSelector:@selector(resetTransientInputState)];
+    }
+    if (self.owner) {
+        self.owner->set_cursor(prismaui::CursorKind::Default);
+        self.owner->notify_window_focus(false);
+    }
 }
 - (void)windowWillClose:(NSNotification*)notification {
-    (void)notification;
-    if (self.owner) self.owner->notify_close();
+    NSWindow* win = notification.object;
+    if (win) win.delegate = nil;
+    prismaui::CocoaWindow* own = self.owner;
+    self.owner = nullptr;
+    if (own) own->notify_close();
 }
 - (void)windowDidChangeBackingProperties:(NSNotification*)notification {
     NSWindow* win = notification.object;
     if (!self.owner || !win || !win.contentView) return;
     NSRect b = win.contentView.bounds;
     CGFloat scale = win.backingScaleFactor > 0.0 ? win.backingScaleFactor : 1.0;
+    if ([win.contentView.layer isKindOfClass:[CAMetalLayer class]]) {
+        CAMetalLayer* ml = static_cast<CAMetalLayer*>(win.contentView.layer);
+        ml.contentsScale = scale;
+        ml.drawableSize = CGSizeMake(std::max(1.0, std::round(b.size.width * scale)),
+                                     std::max(1.0, std::round(b.size.height * scale)));
+    }
     self.owner->notify_resize(static_cast<int>(std::lround(b.size.width)),
                               static_cast<int>(std::lround(b.size.height)),
                               static_cast<float>(scale));
@@ -139,9 +186,13 @@ uint32_t cocoa_pressed_buttons_mask() {
 @property (nonatomic, assign) BOOL tabletInProximity;
 @property (nonatomic, assign) uint32_t tabletDeviceID;
 @property (nonatomic, assign) prismaui::PointerType tabletPointerType;
+@property (nonatomic, assign) NSEventModifierFlags lastModFlags;
+- (void)resetTransientInputState;
 @end
 
-@implementation PrismaNSView
+@implementation PrismaNSView {
+    std::vector<uint32_t> _cmdHeldKeys;
+}
 
 - (instancetype)initWithFrame:(NSRect)frameRect owner:(prismaui::CocoaWindow*)owner {
     self = [super initWithFrame:frameRect];
@@ -149,28 +200,87 @@ uint32_t cocoa_pressed_buttons_mask() {
         _owner = owner;
         _tabletDeviceID = 1;
         _tabletPointerType = prismaui::PointerType::Pen;
-        self.wantsLayer = YES;
         _metalLayer = [CAMetalLayer layer];
         _metalLayer.contentsScale = [NSScreen mainScreen] ? [NSScreen mainScreen].backingScaleFactor : 1.0;
+        // Assign layer BEFORE `wantsLayer = YES` for proper AppKit layer-hosting semantics.
         self.layer = _metalLayer;
+        self.wantsLayer = YES;
         [self registerForDraggedTypes:@[NSPasteboardTypeFileURL]];
     }
     return self;
 }
 
+- (CALayer*)makeBackingLayer {
+    if (!_metalLayer) _metalLayer = [CAMetalLayer layer];
+    return _metalLayer;
+}
+- (BOOL)wantsUpdateLayer { return YES; }
+- (void)updateLayer {
+    if (self.owner) self.owner->notify_paint();
+}
 - (BOOL)isFlipped { return YES; }
 - (BOOL)acceptsFirstResponder { return YES; }
 - (BOOL)acceptsFirstMouse:(NSEvent*)event { (void)event; return YES; }
+
+- (void)syncBackingScaleAndSize {
+    if (!self.owner) return;
+    CGFloat scale = (self.window && self.window.backingScaleFactor > 0.0)
+                        ? self.window.backingScaleFactor
+                        : ([NSScreen mainScreen] ? [NSScreen mainScreen].backingScaleFactor : 1.0);
+    NSSize sz = self.bounds.size;
+    self.metalLayer.contentsScale = scale;
+    self.metalLayer.drawableSize = CGSizeMake(std::max(1.0, std::round(sz.width * scale)),
+                                              std::max(1.0, std::round(sz.height * scale)));
+    self.owner->notify_resize(static_cast<int>(std::lround(sz.width)),
+                              static_cast<int>(std::lround(sz.height)),
+                              static_cast<float>(scale));
+}
+
+- (void)viewDidChangeBackingProperties {
+    [super viewDidChangeBackingProperties];
+    [self syncBackingScaleAndSize];
+}
+
+- (void)viewDidMoveToWindow {
+    [super viewDidMoveToWindow];
+    if (self.window) [self syncBackingScaleAndSize];
+}
+
+- (void)resetTransientInputState {
+    _tabletInProximity = NO;
+    if (self.owner && !_cmdHeldKeys.empty()) {
+        auto keys = std::move(_cmdHeldKeys);
+        _cmdHeldKeys.clear();
+        for (uint32_t kc : keys) {
+            self.owner->dispatch_key_only(kc, false, prismaui::Modifiers{});
+        }
+    }
+}
 
 - (void)updateTrackingAreas {
     [super updateTrackingAreas];
     if (self.trackingArea) {
         [self removeTrackingArea:self.trackingArea];
     }
-    NSTrackingAreaOptions opts = NSTrackingMouseMoved | NSTrackingActiveInKeyWindow |
-                                 NSTrackingInVisibleRect | NSTrackingMouseEnteredAndExited;
+    NSTrackingAreaOptions opts = NSTrackingMouseMoved | NSTrackingActiveInActiveApp |
+                                 NSTrackingInVisibleRect | NSTrackingMouseEnteredAndExited |
+                                 NSTrackingCursorUpdate;
     self.trackingArea = [[NSTrackingArea alloc] initWithRect:self.bounds options:opts owner:self userInfo:nil];
     [self addTrackingArea:self.trackingArea];
+}
+
+- (void)cursorUpdate:(NSEvent*)ev {
+    (void)ev;
+    if (self.owner) {
+        // Re-apply current PrismaUI cursor after AppKit resets it on window edges/dialogs.
+        self.owner->reapply_cursor();
+    }
+}
+
+- (void)mouseExited:(NSEvent*)ev {
+    _tabletInProximity = NO;
+    if (!self.owner) return;
+    self.owner->dispatch_mouse_move({-10000.0f, -10000.0f}, 0u, cocoa_mods(ev.modifierFlags));
 }
 
 - (void)setFrameSize:(NSSize)newSize {
@@ -232,11 +342,20 @@ uint32_t cocoa_pressed_buttons_mask() {
 }
 
 - (BOOL)tryEmitTabletEvent:(NSEvent*)ev action:(prismaui::PointerAction)action button:(prismaui::MouseButton)btn {
-    if (ev.subtype == NSEventSubtypeTabletProximity) {
-        [self updateTabletProximityFromEvent:ev];
+    // AppKit throws NSInternalInconsistencyException if `.subtype` is accessed on standalone
+    // NSEventTypeTabletPoint or NSEventTypeTabletProximity events.
+    const BOOL isStandaloneTablet = (ev.type == NSEventTypeTabletPoint || ev.type == NSEventTypeTabletProximity);
+    NSEventSubtype sub = NSEventSubtypeMouseEvent;
+    if (!isStandaloneTablet) {
+        sub = ev.subtype;
+        if (sub == NSEventSubtypeTabletProximity) {
+            [self updateTabletProximityFromEvent:ev];
+        } else if (sub == NSEventSubtypeMouseEvent) {
+            _tabletInProximity = NO;
+        }
     }
     const BOOL isTabletPoint = (ev.type == NSEventTypeTabletPoint) ||
-                               (ev.subtype == NSEventSubtypeTabletPoint);
+                               (!isStandaloneTablet && sub == NSEventSubtypeTabletPoint);
     if (!isTabletPoint && !_tabletInProximity) return NO;
 
     const BOOL isUpOrCancel = (action == prismaui::PointerAction::Up ||
@@ -248,8 +367,10 @@ uint32_t cocoa_pressed_buttons_mask() {
     pe.is_primary = true;
     pe.button = btn;
     pe.buttons_mask = cocoa_pressed_buttons_mask();
-    if (isUpOrCancel && btn == prismaui::MouseButton::Left) {
-        pe.buttons_mask &= ~prismaui::pointer_buttons::Left;
+    if (isUpOrCancel) {
+        if (btn == prismaui::MouseButton::Left)        pe.buttons_mask &= ~prismaui::pointer_buttons::Left;
+        else if (btn == prismaui::MouseButton::Right)  pe.buttons_mask &= ~prismaui::pointer_buttons::Right;
+        else if (btn == prismaui::MouseButton::Middle) pe.buttons_mask &= ~prismaui::pointer_buttons::Middle;
     }
     if (isTabletPoint) {
         const NSEventButtonMask bmask = ev.buttonMask;
@@ -289,7 +410,7 @@ uint32_t cocoa_pressed_buttons_mask() {
     }
 }
 - (void)otherMouseDown:(NSEvent*)ev {
-    if (!self.owner) return;
+    if (!self.owner || ev.buttonNumber != 2) return;
     if (![self tryEmitTabletEvent:ev action:prismaui::PointerAction::Down button:prismaui::MouseButton::Middle]) {
         self.owner->dispatch_mouse_down([self localPos:ev], prismaui::MouseButton::Middle, cocoa_mods(ev.modifierFlags));
     }
@@ -308,7 +429,7 @@ uint32_t cocoa_pressed_buttons_mask() {
     }
 }
 - (void)otherMouseDragged:(NSEvent*)ev {
-    if (!self.owner) return;
+    if (!self.owner || ev.buttonNumber != 2) return;
     if (![self tryEmitTabletEvent:ev action:prismaui::PointerAction::Move button:prismaui::MouseButton::Middle]) {
         self.owner->dispatch_mouse_move([self localPos:ev], cocoa_pressed_buttons_mask(), cocoa_mods(ev.modifierFlags));
     }
@@ -333,7 +454,7 @@ uint32_t cocoa_pressed_buttons_mask() {
     }
 }
 - (void)otherMouseUp:(NSEvent*)ev {
-    if (!self.owner) return;
+    if (!self.owner || ev.buttonNumber != 2) return;
     if (![self tryEmitTabletEvent:ev action:prismaui::PointerAction::Up button:prismaui::MouseButton::Middle]) {
         self.owner->dispatch_mouse_up([self localPos:ev], prismaui::MouseButton::Middle, cocoa_mods(ev.modifierFlags));
     }
@@ -352,10 +473,46 @@ uint32_t cocoa_pressed_buttons_mask() {
     if (!self.owner) return;
     const prismaui::Modifiers mods = cocoa_mods(ev.modifierFlags);
     const uint32_t kc = cocoa_key_to_keycode(ev.keyCode, ev.charactersIgnoringModifiers);
+    if ([self hasMarkedText] && !mods.ctrl && !mods.super) {
+        [self interpretKeyEvents:@[ev]];
+        return;
+    }
+    if (mods.super && kc != 0) {
+        // AppKit omits keyUp while Command is held; track so flagsChanged synthesizes keyUp on Cmd release.
+        if (std::find(_cmdHeldKeys.begin(), _cmdHeldKeys.end(), kc) == _cmdHeldKeys.end()) {
+            _cmdHeldKeys.push_back(kc);
+        }
+    }
     const bool key_consumed = self.owner->dispatch_key_only(kc, true, mods);
     if (!key_consumed && !mods.ctrl && !mods.super) {
         [self interpretKeyEvents:@[ev]];
     }
+}
+
+- (void)flagsChanged:(NSEvent*)ev {
+    if (!self.owner) return;
+    const NSEventModifierFlags cur = ev.modifierFlags;
+    const NSEventModifierFlags prev = self.lastModFlags;
+    self.lastModFlags = cur;
+    const prismaui::Modifiers mods = cocoa_mods(cur);
+
+    if ((prev & NSEventModifierFlagCommand) != 0 && (cur & NSEventModifierFlagCommand) == 0 && !_cmdHeldKeys.empty()) {
+        auto keys = std::move(_cmdHeldKeys);
+        _cmdHeldKeys.clear();
+        for (uint32_t kc : keys) {
+            self.owner->dispatch_key_only(kc, false, mods);
+        }
+    }
+
+    auto emit_mod = [&](NSEventModifierFlags bit, uint32_t kc) {
+        const bool was = (prev & bit) != 0;
+        const bool now = (cur & bit) != 0;
+        if (was != now) self.owner->dispatch_key_only(kc, now, mods);
+    };
+    emit_mod(NSEventModifierFlagShift,   prismaui::key::Shift);
+    emit_mod(NSEventModifierFlagControl, prismaui::key::Control);
+    emit_mod(NSEventModifierFlagOption,  prismaui::key::Alt);
+    emit_mod(NSEventModifierFlagCommand, prismaui::key::Super);
 }
 
 - (BOOL)hasMarkedText {
@@ -614,8 +771,9 @@ void CocoaWindow::configure_window_style(WindowDecorations decorations, WindowKi
     always_on_top_ = always_on_top;
 }
 
-void CocoaWindow::configure_window_placement(std::optional<Vec2> initial_pos_px, void* /*owner_native_handle*/) {
+void CocoaWindow::configure_window_placement(std::optional<Vec2> initial_pos_px, void* owner_native_handle) {
     initial_pos_px_ = initial_pos_px;
+    owner_native_handle_ = owner_native_handle;
 }
 
 void* CocoaWindow::native_handle() const {
@@ -636,6 +794,10 @@ bool CocoaWindow::create_toplevel(const std::string& title, int dip_w, int dip_h
         if (app.activationPolicy == NSApplicationActivationPolicyProhibited) {
             [app setActivationPolicy:NSApplicationActivationPolicyRegular];
         }
+        static std::atomic<bool> s_app_finished_launching{false};
+        if (!s_app_finished_launching.exchange(true)) {
+            [app finishLaunching];
+        }
 
         NSRect frame = NSMakeRect(0, 0, std::max(1, dip_w), std::max(1, dip_h));
         NSWindowStyleMask style = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
@@ -645,13 +807,15 @@ bool CocoaWindow::create_toplevel(const std::string& title, int dip_w, int dip_h
         } else if (decorations_ == WindowDecorations::ClientSide) {
             style |= NSWindowStyleMaskFullSizeContentView;
         }
-        objc_->window = [[NSWindow alloc] initWithContentRect:frame
-                                                    styleMask:style
-                                                      backing:NSBackingStoreBuffered
-                                                        defer:NO];
+        objc_->window = [[PrismaNSWindow alloc] initWithContentRect:frame
+                                                          styleMask:style
+                                                            backing:NSBackingStoreBuffered
+                                                              defer:NO];
         if (!objc_->window) return false;
+        // Under ARC, default `releasedWhenClosed = YES` causes a double-release crash on close.
+        objc_->window.releasedWhenClosed = NO;
 
-        objc_->window.title = [NSString stringWithUTF8String:title.c_str()];
+        objc_->window.title = ns_string_from_utf8(title);
         if (decorations_ == WindowDecorations::ClientSide && kind_ != WindowKind::PopUp) {
             objc_->window.titlebarAppearsTransparent = YES;
             objc_->window.titleVisibility = NSWindowTitleHidden;
@@ -660,9 +824,20 @@ bool CocoaWindow::create_toplevel(const std::string& title, int dip_w, int dip_h
             objc_->window.level = NSFloatingWindowLevel;
         }
         if (initial_pos_px_.has_value()) {
-            [objc_->window setFrameTopLeftPoint:NSMakePoint(initial_pos_px_->x, initial_pos_px_->y)];
+            NSScreen* primary = [NSScreen screens].firstObject ? [NSScreen screens].firstObject : [NSScreen mainScreen];
+            CGFloat pscale = (primary && primary.backingScaleFactor > 0.0) ? primary.backingScaleFactor : 1.0;
+            CGFloat primary_h = primary ? primary.frame.size.height : 1080.0;
+            CGFloat pt_x = static_cast<CGFloat>(initial_pos_px_->x) / pscale;
+            CGFloat pt_y = primary_h - (static_cast<CGFloat>(initial_pos_px_->y) / pscale);
+            [objc_->window setFrameTopLeftPoint:NSMakePoint(pt_x, pt_y)];
         } else {
             [objc_->window center];
+        }
+        if (owner_native_handle_) {
+            NSWindow* owner_win = (__bridge NSWindow*)owner_native_handle_;
+            if ([owner_win isKindOfClass:[NSWindow class]]) {
+                [owner_win addChildWindow:objc_->window ordered:NSWindowAbove];
+            }
         }
 
         objc_->delegate = [[PrismaWindowDelegate alloc] init];
@@ -796,7 +971,7 @@ bool CocoaWindow::is_maximized() const {
 }
 
 void CocoaWindow::set_window_icon_rgba8(int width, int height, const uint8_t* rgba8) {
-    if (!rgba8 || width <= 0 || height <= 0) return;
+    if (is_child_ || !rgba8 || width <= 0 || height <= 0) return;
     @autoreleasepool {
         NSBitmapImageRep* rep = [[NSBitmapImageRep alloc]
             initWithBitmapDataPlanes:nullptr
@@ -807,10 +982,11 @@ void CocoaWindow::set_window_icon_rgba8(int width, int height, const uint8_t* rg
                             hasAlpha:YES
                             isPlanar:NO
                       colorSpaceName:NSDeviceRGBColorSpace
-                         bytesPerRow:width * 4
+                        bitmapFormat:NSBitmapFormatAlphaNonpremultiplied
+                         bytesPerRow:static_cast<NSInteger>(width) * 4
                         bitsPerPixel:32];
         if (rep && rep.bitmapData) {
-            std::memcpy(rep.bitmapData, rgba8, static_cast<size_t>(width) * height * 4u);
+            std::memcpy(rep.bitmapData, rgba8, static_cast<size_t>(width) * static_cast<size_t>(height) * 4u);
             NSImage* img = [[NSImage alloc] initWithSize:NSMakeSize(width, height)];
             [img addRepresentation:rep];
             [NSApp setApplicationIconImage:img];
@@ -878,12 +1054,14 @@ void CocoaWindow::set_animation_timer(bool active) {
     anim_timer_ = active;
     @autoreleasepool {
         if (active && !objc_->anim_timer && is_child_) {
-            PrismaNSView* view = objc_->view;
-            objc_->anim_timer = [NSTimer scheduledTimerWithTimeInterval:(1.0 / 120.0)
-                                                                repeats:YES
-                                                                  block:^(NSTimer*) {
-                if (view) [view setNeedsDisplay:YES];
+            __weak PrismaNSView* weak_view = objc_->view;
+            objc_->anim_timer = [NSTimer timerWithTimeInterval:(1.0 / 120.0)
+                                                       repeats:YES
+                                                         block:^(NSTimer*) {
+                PrismaNSView* v = weak_view;
+                if (v) [v setNeedsDisplay:YES];
             }];
+            [[NSRunLoop currentRunLoop] addTimer:objc_->anim_timer forMode:NSRunLoopCommonModes];
         } else if (!active && objc_->anim_timer) {
             [objc_->anim_timer invalidate];
             objc_->anim_timer = nil;
@@ -894,9 +1072,14 @@ void CocoaWindow::set_animation_timer(bool active) {
 void CocoaWindow::present_cgimage_bgra8(const uint32_t* pixels, int w, int h) {
     if (!objc_->view || !pixels || w <= 0 || h <= 0) return;
     @autoreleasepool {
+        const size_t byte_count = static_cast<size_t>(w) * static_cast<size_t>(h) * 4u;
+        CFDataRef copied = CFDataCreate(kCFAllocatorDefault,
+                                        reinterpret_cast<const UInt8*>(pixels),
+                                        static_cast<CFIndex>(byte_count));
+        if (!copied) return;
         CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
-        CGDataProviderRef prov = CGDataProviderCreateWithData(
-            nullptr, pixels, static_cast<size_t>(w) * h * 4, nullptr);
+        CGDataProviderRef prov = CGDataProviderCreateWithCFData(copied);
+        CFRelease(copied);
         CGBitmapInfo info = static_cast<CGBitmapInfo>(kCGBitmapByteOrder32Little) | static_cast<CGBitmapInfo>(kCGImageAlphaNoneSkipFirst);
         CGImageRef img = CGImageCreate(
             static_cast<size_t>(w), static_cast<size_t>(h), 8, 32,
@@ -996,7 +1179,8 @@ bool CocoaWindow::set_clipboard_image_rgba8(int width, int height, const uint8_t
                             hasAlpha:YES
                             isPlanar:NO
                       colorSpaceName:NSDeviceRGBColorSpace
-                         bytesPerRow:width * 4
+                        bitmapFormat:NSBitmapFormatAlphaNonpremultiplied
+                         bytesPerRow:static_cast<NSInteger>(width) * 4
                         bitsPerPixel:32];
         if (!rep || !rep.bitmapData) return false;
         std::memcpy(rep.bitmapData, rgba8, static_cast<size_t>(width) * static_cast<size_t>(height) * 4u);
@@ -1014,7 +1198,7 @@ std::optional<std::string> CocoaWindow::open_file_dialog(const FileDialogOptions
         panel.canChooseFiles = YES;
         panel.canChooseDirectories = NO;
         panel.allowsMultipleSelection = NO;
-        if (!opts.title.empty()) panel.title = [NSString stringWithUTF8String:opts.title.c_str()];
+        if (!opts.title.empty()) panel.title = ns_string_from_utf8(opts.title);
         if ([panel runModal] == NSModalResponseOK && panel.URL && panel.URL.path.UTF8String) {
             return std::string(panel.URL.path.UTF8String);
         }
@@ -1029,7 +1213,7 @@ std::vector<std::string> CocoaWindow::open_files_dialog(const FileDialogOptions&
         panel.canChooseFiles = YES;
         panel.canChooseDirectories = NO;
         panel.allowsMultipleSelection = YES;
-        if (!opts.title.empty()) panel.title = [NSString stringWithUTF8String:opts.title.c_str()];
+        if (!opts.title.empty()) panel.title = ns_string_from_utf8(opts.title);
         if ([panel runModal] == NSModalResponseOK) {
             for (NSURL* url in panel.URLs) {
                 if (url.path && url.path.UTF8String) results.emplace_back(url.path.UTF8String);
@@ -1045,7 +1229,7 @@ std::optional<std::string> CocoaWindow::open_folder_dialog(const FileDialogOptio
         panel.canChooseFiles = NO;
         panel.canChooseDirectories = YES;
         panel.allowsMultipleSelection = NO;
-        if (!opts.title.empty()) panel.title = [NSString stringWithUTF8String:opts.title.c_str()];
+        if (!opts.title.empty()) panel.title = ns_string_from_utf8(opts.title);
         if ([panel runModal] == NSModalResponseOK && panel.URL && panel.URL.path.UTF8String) {
             return std::string(panel.URL.path.UTF8String);
         }
@@ -1056,9 +1240,9 @@ std::optional<std::string> CocoaWindow::open_folder_dialog(const FileDialogOptio
 std::optional<std::string> CocoaWindow::save_file_dialog(const FileDialogOptions& opts) const {
     @autoreleasepool {
         NSSavePanel* panel = [NSSavePanel savePanel];
-        if (!opts.title.empty()) panel.title = [NSString stringWithUTF8String:opts.title.c_str()];
+        if (!opts.title.empty()) panel.title = ns_string_from_utf8(opts.title);
         if (!opts.default_name.empty()) {
-            panel.nameFieldStringValue = [NSString stringWithUTF8String:opts.default_name.c_str()];
+            panel.nameFieldStringValue = ns_string_from_utf8(opts.default_name);
         }
         if ([panel runModal] == NSModalResponseOK && panel.URL && panel.URL.path.UTF8String) {
             return std::string(panel.URL.path.UTF8String);
@@ -1068,7 +1252,8 @@ std::optional<std::string> CocoaWindow::save_file_dialog(const FileDialogOptions
 }
 
 ExternalDragResult CocoaWindow::start_external_file_drag(const FileDragOptions& drag) {
-    if (!objc_->view || !objc_->window || !drag.valid()) return ExternalDragResult::Cancelled;
+    NSWindow* host_win = objc_->window ? objc_->window : (objc_->view ? objc_->view.window : nil);
+    if (!objc_->view || !host_win || !drag.valid()) return ExternalDragResult::Cancelled;
     @autoreleasepool {
         NSMutableArray<NSDraggingItem*>* items = [NSMutableArray array];
         const CGFloat ix = has_last_mouse_ ? static_cast<CGFloat>(last_mouse_.x) : 16.0;
@@ -1100,7 +1285,7 @@ ExternalDragResult CocoaWindow::start_external_file_drag(const FileDragOptions& 
              cur.type == NSEventTypeLeftMouseDragged ||
              cur.type == NSEventTypeRightMouseDown ||
              cur.type == NSEventTypeRightMouseDragged);
-        if (!valid_mouse_ev || !objc_->window.isVisible) {
+        if (!valid_mouse_ev || !host_win.isVisible) {
             return ExternalDragResult::Cancelled;
         }
 
@@ -1111,6 +1296,16 @@ ExternalDragResult CocoaWindow::start_external_file_drag(const FileDragOptions& 
 }
 
 void CocoaWindow::wake_event_loop() const {
+    if (is_child_) {
+        __weak PrismaNSView* weak_view = objc_->view;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            PrismaNSView* v = weak_view;
+            if (v && v.owner) {
+                v.owner->notify_wake();
+            }
+        });
+        return;
+    }
     @autoreleasepool {
         NSEvent* ev = [NSEvent otherEventWithType:NSEventTypeApplicationDefined
                                          location:NSZeroPoint
@@ -1118,8 +1313,8 @@ void CocoaWindow::wake_event_loop() const {
                                         timestamp:0
                                      windowNumber:0
                                           context:nil
-                                          subtype:0
-                                            data1:0
+                                          subtype:kPrismaWakeSubtype
+                                            data1:kPrismaWakeMagic
                                             data2:0];
         [NSApp postEvent:ev atStart:NO];
     }
@@ -1133,12 +1328,15 @@ void CocoaWindow::pump_events() {
                                                 inMode:NSDefaultRunLoopMode
                                                dequeue:YES];
             if (!ev) break;
-            if (ev.type == NSEventTypeApplicationDefined) {
+            if (ev.type == NSEventTypeApplicationDefined &&
+                ev.subtype == kPrismaWakeSubtype &&
+                ev.data1 == kPrismaWakeMagic) {
                 if (cbs_.on_wake) cbs_.on_wake();
             } else {
                 [NSApp sendEvent:ev];
             }
         }
+        [NSApp updateWindows];
     }
 }
 
@@ -1231,12 +1429,15 @@ void CocoaWindow::wait_events_timeout(int timeout_ms) {
                                             inMode:NSDefaultRunLoopMode
                                            dequeue:YES];
         if (ev) {
-            if (ev.type == NSEventTypeApplicationDefined) {
+            if (ev.type == NSEventTypeApplicationDefined &&
+                ev.subtype == kPrismaWakeSubtype &&
+                ev.data1 == kPrismaWakeMagic) {
                 if (cbs_.on_wake) cbs_.on_wake();
             } else {
                 [NSApp sendEvent:ev];
             }
         }
+        [NSApp updateWindows];
     }
 }
 
@@ -1249,6 +1450,16 @@ void CocoaWindow::notify_resize(int dip_w, int dip_h, float scale) {
 
 void CocoaWindow::notify_paint() {
     if (cbs_.on_paint) cbs_.on_paint();
+}
+
+void CocoaWindow::notify_wake() {
+    if (cbs_.on_wake) cbs_.on_wake();
+}
+
+void CocoaWindow::reapply_cursor() {
+    const CursorKind cur = cursor_;
+    cursor_ = (cur == CursorKind::Default) ? CursorKind::Hand : CursorKind::Default;
+    set_cursor(cur);
 }
 
 bool CocoaWindow::notify_close_requested() {

@@ -78,9 +78,11 @@ public:
     // Internal hooks invoked by Objective-C++ `PrismaNSView` / window delegate
     void notify_resize(int dip_w, int dip_h, float scale);
     void notify_paint();
+    void notify_wake();
     bool notify_close_requested();
     void notify_window_focus(bool active);
     void notify_close();
+    void reapply_cursor();
     void dispatch_mouse_down(Vec2 pos, MouseButton btn, Modifiers mods);
     void dispatch_mouse_move(Vec2 pos, uint32_t buttons, Modifiers mods);
     void dispatch_mouse_up(Vec2 pos, MouseButton btn, Modifiers mods);
@@ -107,6 +109,7 @@ private:
     WindowKind kind_ = WindowKind::Normal;
     bool always_on_top_ = false;
     std::optional<Vec2> initial_pos_px_{};
+    void* owner_native_handle_ = nullptr;
     CursorKind cursor_ = CursorKind::Default;
     Vec2 last_mouse_{};
     bool has_last_mouse_ = false;

@@ -47,6 +47,11 @@ bool CoreTextFontRasterizer::register_font_bytes(const uint8_t* data, size_t siz
         CFRelease(fam_name);
     }
     CFRelease(desc);
+    // Evict cached CTFontRefs so subsequent lookups pick up the newly registered in-memory font.
+    for (auto& kv : font_cache_) {
+        if (kv.second) CFRelease(kv.second);
+    }
+    font_cache_.clear();
     return true;
 }
 
@@ -132,6 +137,11 @@ RasterizedGlyph CoreTextFontRasterizer::rasterize_ct_glyph(CTFontRef active_font
 
     const CGFloat phase_dx = static_cast<CGFloat>(subpixel_phase & 3u) * 0.25;
     CGRect bbox = CTFontGetBoundingRectsForGlyphs(active_font, kCTFontOrientationHorizontal, &glyph, nullptr, 1);
+    if (CGRectIsNull(bbox) || CGRectIsEmpty(bbox) ||
+        !std::isfinite(bbox.origin.x) || !std::isfinite(bbox.origin.y) ||
+        !std::isfinite(bbox.size.width) || !std::isfinite(bbox.size.height)) {
+        return out;
+    }
     int x0 = static_cast<int>(std::floor(bbox.origin.x + phase_dx)) - 1;
     int y0 = static_cast<int>(std::floor(bbox.origin.y)) - 1;
     int x1 = static_cast<int>(std::ceil(bbox.origin.x + phase_dx + bbox.size.width)) + 1;
@@ -144,6 +154,36 @@ RasterizedGlyph CoreTextFontRasterizer::rasterize_ct_glyph(CTFontRef active_font
         out.metrics.height_px = h;
         out.metrics.bearing_x_px = static_cast<float>(x0);
         out.metrics.bearing_y_px = static_cast<float>(y1);
+
+        const bool is_color_font = (CTFontGetSymbolicTraits(active_font) & kCTFontTraitColorGlyphs) != 0;
+        if (is_color_font) {
+            out.is_color = true;
+            out.rgba8.assign(static_cast<size_t>(w) * static_cast<size_t>(h) * 4u, 0);
+            CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+            CGContextRef ctx = CGBitmapContextCreate(
+                out.rgba8.data(), static_cast<size_t>(w), static_cast<size_t>(h),
+                8, static_cast<size_t>(w) * 4u, cs,
+                static_cast<CGBitmapInfo>(kCGImageAlphaPremultipliedLast) | static_cast<CGBitmapInfo>(kCGBitmapByteOrder32Big));
+            CGColorSpaceRelease(cs);
+            if (ctx) {
+                CGContextSetAllowsAntialiasing(ctx, true);
+                CGContextSetShouldAntialias(ctx, true);
+                CGPoint pos = CGPointMake(-static_cast<CGFloat>(x0) + phase_dx, -static_cast<CGFloat>(y0));
+                CTFontDrawGlyphs(active_font, &glyph, &pos, 1, ctx);
+                CGContextRelease(ctx);
+                // Unpremultiply RGBA8 to match GlyphCache's straight color-glyph contract.
+                for (size_t i = 0; i < out.rgba8.size(); i += 4) {
+                    const uint8_t a = out.rgba8[i + 3];
+                    if (a > 0 && a < 255) {
+                        out.rgba8[i + 0] = static_cast<uint8_t>(std::min(255u, (static_cast<uint32_t>(out.rgba8[i + 0]) * 255u + a / 2u) / a));
+                        out.rgba8[i + 1] = static_cast<uint8_t>(std::min(255u, (static_cast<uint32_t>(out.rgba8[i + 1]) * 255u + a / 2u) / a));
+                        out.rgba8[i + 2] = static_cast<uint8_t>(std::min(255u, (static_cast<uint32_t>(out.rgba8[i + 2]) * 255u + a / 2u) / a));
+                    }
+                }
+            }
+            return out;
+        }
+
         out.alpha8.assign(static_cast<size_t>(w) * h, 0);
 
         CGContextRef ctx = CGBitmapContextCreate(
@@ -234,19 +274,29 @@ bool CoreTextFontRasterizer::shape_text_run(std::string_view utf8, const FontKey
     while (bi < utf8.size()) {
         uint32_t sb = static_cast<uint32_t>(bi);
         uint8_t c0 = static_cast<uint8_t>(utf8[bi++]);
-        uint32_t cp = c0;
-        if (c0 >= 0x80u) {
-            if ((c0 & 0xE0u) == 0xC0u && bi < utf8.size()) {
-                cp = ((c0 & 0x1Fu) << 6) | (static_cast<uint8_t>(utf8[bi++]) & 0x3Fu);
-            } else if ((c0 & 0xF0u) == 0xE0u && bi + 1 < utf8.size()) {
-                uint8_t c1 = static_cast<uint8_t>(utf8[bi++]);
-                uint8_t c2 = static_cast<uint8_t>(utf8[bi++]);
-                cp = ((c0 & 0x0Fu) << 12) | ((c1 & 0x3Fu) << 6) | (c2 & 0x3Fu);
-            } else if ((c0 & 0xF8u) == 0xF0u && bi + 2 < utf8.size()) {
-                uint8_t c1 = static_cast<uint8_t>(utf8[bi++]);
-                uint8_t c2 = static_cast<uint8_t>(utf8[bi++]);
-                uint8_t c3 = static_cast<uint8_t>(utf8[bi++]);
-                cp = ((c0 & 0x07u) << 18) | ((c1 & 0x3Fu) << 12) | ((c2 & 0x3Fu) << 6) | (c3 & 0x3Fu);
+        uint32_t cp = 0xFFFDu;
+        if (c0 < 0x80u) {
+            cp = c0;
+        } else if ((c0 & 0xE0u) == 0xC0u && bi < utf8.size()) {
+            uint8_t c1 = static_cast<uint8_t>(utf8[bi]);
+            if ((c1 & 0xC0u) == 0x80u) {
+                uint32_t cand = ((c0 & 0x1Fu) << 6) | (c1 & 0x3Fu);
+                if (cand >= 0x80u) { cp = cand; ++bi; }
+            }
+        } else if ((c0 & 0xF0u) == 0xE0u && bi + 1 < utf8.size()) {
+            uint8_t c1 = static_cast<uint8_t>(utf8[bi]);
+            uint8_t c2 = static_cast<uint8_t>(utf8[bi + 1]);
+            if ((c1 & 0xC0u) == 0x80u && (c2 & 0xC0u) == 0x80u) {
+                uint32_t cand = ((c0 & 0x0Fu) << 12) | ((c1 & 0x3Fu) << 6) | (c2 & 0x3Fu);
+                if (cand >= 0x800u && (cand < 0xD800u || cand > 0xDFFFu)) { cp = cand; bi += 2; }
+            }
+        } else if ((c0 & 0xF8u) == 0xF0u && bi + 2 < utf8.size()) {
+            uint8_t c1 = static_cast<uint8_t>(utf8[bi]);
+            uint8_t c2 = static_cast<uint8_t>(utf8[bi + 1]);
+            uint8_t c3 = static_cast<uint8_t>(utf8[bi + 2]);
+            if ((c1 & 0xC0u) == 0x80u && (c2 & 0xC0u) == 0x80u && (c3 & 0xC0u) == 0x80u) {
+                uint32_t cand = ((c0 & 0x07u) << 18) | ((c1 & 0x3Fu) << 12) | ((c2 & 0x3Fu) << 6) | (c3 & 0x3Fu);
+                if (cand >= 0x10000u && cand <= 0x10FFFFu) { cp = cand; bi += 3; }
             }
         }
         if (cp <= 0xFFFFu) {
@@ -271,6 +321,10 @@ bool CoreTextFontRasterizer::shape_text_run(std::string_view utf8, const FontKey
     const void* vals[] = {ct_font};
     CFDictionaryRef attrs = CFDictionaryCreate(kCFAllocatorDefault, keys, vals, 1,
                                                &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    if (!attrs) {
+        CFRelease(cf_str);
+        return false;
+    }
     CFAttributedStringRef attr_str = CFAttributedStringCreate(kCFAllocatorDefault, cf_str, attrs);
     CFRelease(attrs);
     CFRelease(cf_str);
@@ -286,6 +340,12 @@ bool CoreTextFontRasterizer::shape_text_run(std::string_view utf8, const FontKey
         CTRunRef run = static_cast<CTRunRef>(CFArrayGetValueAtIndex(runs, ri));
         const CFIndex gcount = CTRunGetGlyphCount(run);
         if (gcount <= 0) continue;
+        CFDictionaryRef run_attrs = CTRunGetAttributes(run);
+        CTFontRef run_font = run_attrs
+            ? static_cast<CTFontRef>(CFDictionaryGetValue(run_attrs, kCTFontAttributeName))
+            : nullptr;
+        const bool matches_primary = (run_font != nullptr && CFEqual(run_font, ct_font));
+
         std::vector<CGGlyph> glyphs(static_cast<size_t>(gcount));
         std::vector<CFIndex> indices(static_cast<size_t>(gcount));
         std::vector<CGSize> advances(static_cast<size_t>(gcount));
@@ -296,10 +356,17 @@ bool CoreTextFontRasterizer::shape_text_run(std::string_view utf8, const FontKey
             size_t ui = static_cast<size_t>(std::clamp<CFIndex>(indices[static_cast<size_t>(gi)], 0,
                                                                 static_cast<CFIndex>(u16_to_byte.size() - 1)));
             ShapedGlyph sg{};
-            sg.glyph_id = glyphs[static_cast<size_t>(gi)];
             sg.codepoint = u16_to_cp[ui];
             sg.cluster_byte = u16_to_byte[ui];
-            sg.is_glyph_index = true;
+            if (matches_primary) {
+                sg.glyph_id = glyphs[static_cast<size_t>(gi)];
+                sg.is_glyph_index = true;
+            } else {
+                // Fallback CTFont glyphs cannot be rasterized against `ct_font` by glyph ID;
+                // route by codepoint so `rasterize_glyph()` resolves the cascaded font cleanly.
+                sg.glyph_id = sg.codepoint;
+                sg.is_glyph_index = false;
+            }
             sg.x_advance = static_cast<float>(advances[static_cast<size_t>(gi)].width) / scale;
             out_glyphs.push_back(sg);
         }
