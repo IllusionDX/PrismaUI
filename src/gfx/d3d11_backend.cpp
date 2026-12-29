@@ -1,8 +1,8 @@
 #ifdef _WIN32
 
 #include "d3d11_backend.h"
+#include "d3d11_shaders_dxbc.h"
 
-#include <d3dcompiler.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -27,6 +27,7 @@ struct alignas(16) DrawParamsCB {
     float outer_clip_radii[4];
 };
 
+#if 0 // Reference HLSL source precompiled into d3d11_shaders_dxbc.h via `fxc /O3`
 static const char* kShaderSource = R"HLSL(
 cbuffer DrawParams : register(b0) {
     float4 uViewport;
@@ -337,6 +338,7 @@ float4 PSLine(VSOut inp) : SV_Target {
     return float4(uBgColor.rgb * cov, cov);
 }
 )HLSL";
+#endif
 
 inline bool rect_equal(const D3D11_RECT& a, const D3D11_RECT& b) {
     return a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom;
@@ -493,38 +495,18 @@ bool D3D11Backend::ensure_layer_target(size_t idx) {
 }
 
 bool D3D11Backend::create_pipelines() {
-    auto compile = [](const char* entry, const char* target, ComPtr<ID3DBlob>& blob) -> bool {
-        ComPtr<ID3DBlob> err;
-        HRESULT hr = D3DCompile(kShaderSource, std::strlen(kShaderSource), "prismaui.hlsl",
-                                nullptr, nullptr, entry, target,
-                                D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &blob, &err);
-        return SUCCEEDED(hr);
-    };
+    using namespace d3d11_dxbc;
 
-    ComPtr<ID3DBlob> vs_uber, ps_uber, vs_tex_inst, ps_tex_inst, ps_msdf_inst, vs_mesh, ps_mesh, vs_quad, ps_tex, ps_line;
-    if (!compile("VSUber", "vs_4_0", vs_uber) ||
-        !compile("PSUber", "ps_4_0", ps_uber) ||
-        !compile("VSTexInst", "vs_4_0", vs_tex_inst) ||
-        !compile("PSTexInst", "ps_4_0", ps_tex_inst) ||
-        !compile("PSMsdfInst", "ps_4_0", ps_msdf_inst) ||
-        !compile("VSMesh", "vs_4_0", vs_mesh) ||
-        !compile("PSMesh", "ps_4_0", ps_mesh) ||
-        !compile("VSMain", "vs_4_0", vs_quad) ||
-        !compile("PSTexture", "ps_4_0", ps_tex) ||
-        !compile("PSLine", "ps_4_0", ps_line)) {
-        return false;
-    }
-
-    if (FAILED(device_->CreateVertexShader(vs_uber->GetBufferPointer(), vs_uber->GetBufferSize(), nullptr, &uber_vs_)) ||
-        FAILED(device_->CreatePixelShader(ps_uber->GetBufferPointer(), ps_uber->GetBufferSize(), nullptr, &uber_ps_)) ||
-        FAILED(device_->CreateVertexShader(vs_tex_inst->GetBufferPointer(), vs_tex_inst->GetBufferSize(), nullptr, &tex_inst_vs_)) ||
-        FAILED(device_->CreatePixelShader(ps_tex_inst->GetBufferPointer(), ps_tex_inst->GetBufferSize(), nullptr, &tex_inst_ps_)) ||
-        FAILED(device_->CreatePixelShader(ps_msdf_inst->GetBufferPointer(), ps_msdf_inst->GetBufferSize(), nullptr, &msdf_inst_ps_)) ||
-        FAILED(device_->CreateVertexShader(vs_mesh->GetBufferPointer(), vs_mesh->GetBufferSize(), nullptr, &mesh_vs_)) ||
-        FAILED(device_->CreatePixelShader(ps_mesh->GetBufferPointer(), ps_mesh->GetBufferSize(), nullptr, &mesh_ps_)) ||
-        FAILED(device_->CreateVertexShader(vs_quad->GetBufferPointer(), vs_quad->GetBufferSize(), nullptr, &quad_vs_)) ||
-        FAILED(device_->CreatePixelShader(ps_tex->GetBufferPointer(), ps_tex->GetBufferSize(), nullptr, &tex_ps_)) ||
-        FAILED(device_->CreatePixelShader(ps_line->GetBufferPointer(), ps_line->GetBufferSize(), nullptr, &line_ps_))) {
+    if (FAILED(device_->CreateVertexShader(kVSUber, kVSUberSize, nullptr, &uber_vs_)) ||
+        FAILED(device_->CreatePixelShader(kPSUber, kPSUberSize, nullptr, &uber_ps_)) ||
+        FAILED(device_->CreateVertexShader(kVSTexInst, kVSTexInstSize, nullptr, &tex_inst_vs_)) ||
+        FAILED(device_->CreatePixelShader(kPSTexInst, kPSTexInstSize, nullptr, &tex_inst_ps_)) ||
+        FAILED(device_->CreatePixelShader(kPSMsdfInst, kPSMsdfInstSize, nullptr, &msdf_inst_ps_)) ||
+        FAILED(device_->CreateVertexShader(kVSMesh, kVSMeshSize, nullptr, &mesh_vs_)) ||
+        FAILED(device_->CreatePixelShader(kPSMesh, kPSMeshSize, nullptr, &mesh_ps_)) ||
+        FAILED(device_->CreateVertexShader(kVSMain, kVSMainSize, nullptr, &quad_vs_)) ||
+        FAILED(device_->CreatePixelShader(kPSTexture, kPSTextureSize, nullptr, &tex_ps_)) ||
+        FAILED(device_->CreatePixelShader(kPSLine, kPSLineSize, nullptr, &line_ps_))) {
         return false;
     }
 
@@ -538,7 +520,7 @@ bool D3D11Backend::create_pipelines() {
         {"INST_PARAMS", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, offsetof(QuadInstance, params),       D3D11_INPUT_PER_INSTANCE_DATA, 1},
     };
     if (FAILED(device_->CreateInputLayout(layout_desc, static_cast<UINT>(std::size(layout_desc)),
-                                          vs_uber->GetBufferPointer(), vs_uber->GetBufferSize(),
+                                          kVSUber, kVSUberSize,
                                           &uber_layout_))) {
         return false;
     }
@@ -550,7 +532,7 @@ bool D3D11Backend::create_pipelines() {
         {"TEX_PARAMS", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, offsetof(TexInstance, params),  D3D11_INPUT_PER_INSTANCE_DATA, 1},
     };
     if (FAILED(device_->CreateInputLayout(tex_layout_desc, static_cast<UINT>(std::size(tex_layout_desc)),
-                                          vs_tex_inst->GetBufferPointer(), vs_tex_inst->GetBufferSize(),
+                                          kVSTexInst, kVSTexInstSize,
                                           &tex_inst_layout_))) {
         return false;
     }
@@ -560,7 +542,7 @@ bool D3D11Backend::create_pipelines() {
         {"MESH_COLOR", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, offsetof(MeshVertex, color), D3D11_INPUT_PER_VERTEX_DATA, 0},
     };
     if (FAILED(device_->CreateInputLayout(mesh_layout_desc, static_cast<UINT>(std::size(mesh_layout_desc)),
-                                          vs_mesh->GetBufferPointer(), vs_mesh->GetBufferSize(),
+                                          kVSMesh, kVSMeshSize,
                                           &mesh_layout_))) {
         return false;
     }
