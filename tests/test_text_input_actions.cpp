@@ -883,6 +883,7 @@ TEST_CASE("Multi-chord keymap, compiled ContextPredicate, tab_index ordering and
         WindowOptions wopts{};
         wopts.width = 160;
         wopts.height = 120;
+        wopts.visible = false;
         wopts.backend = PreferredBackend::Software;
         UiSurface surf;
         if (surf.create_standalone(wopts, [](Window&) -> ElementPtr {
@@ -900,6 +901,7 @@ TEST_CASE("UiSurface dispatches key-release (pressed=false) to on_key_capture an
     WindowOptions wopts{};
     wopts.width = 240;
     wopts.height = 160;
+    wopts.visible = false;
     wopts.backend = PreferredBackend::Software;
 
     bool space_held = false;
@@ -974,6 +976,7 @@ TEST_CASE("UiSurface::quit short-circuits redraws and closes cleanly without ext
     WindowOptions wopts{};
     wopts.width = 240;
     wopts.height = 160;
+    wopts.visible = false;
     wopts.backend = PreferredBackend::Software;
 
     int render_calls = 0;
@@ -1008,6 +1011,7 @@ TEST_CASE("Win32 Alt key release and SC_KEYMENU never stall in system modal menu
     WindowOptions wopts{};
     wopts.width = 240;
     wopts.height = 160;
+    wopts.visible = false;
     wopts.backend = PreferredBackend::Software;
 
     UiSurface surf;

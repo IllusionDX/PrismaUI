@@ -1418,7 +1418,9 @@ bool UiSurface::create_standalone(const WindowOptions& options, RenderRootFn ren
         impl_->plat->set_tablet_backend(effective_tablet);
     }
     if (!impl_->init_backends()) return false;
-    impl_->plat->show();
+    if (options.visible) {
+        impl_->plat->show();
+    }
     impl_->render_frame();
     return true;
 }
@@ -1458,6 +1460,10 @@ bool UiSurface::attach_to_parent(void* native_parent, const WindowOptions& optio
     if (!impl_->init_backends()) return false;
     impl_->render_frame();
     return true;
+}
+
+void UiSurface::show() {
+    if (impl_ && impl_->plat) impl_->plat->show();
 }
 
 void UiSurface::resize_embedded(int dip_w, int dip_h) {

@@ -550,6 +550,7 @@ TEST_CASE("Desktop primitives: timers, close veto, clipboard image and popup men
     opts.min_size = Size{200.0f, 150.0f};
     opts.max_size = Size{1600.0f, 1200.0f};
     opts.backend = PreferredBackend::Software;
+    opts.visible = false;
     opts.decorations = WindowDecorations::ClientSide;
 
     UiSurface surf;
@@ -576,6 +577,7 @@ TEST_CASE("Desktop primitives: timers, close veto, clipboard image and popup men
     });
     HWND hwnd = static_cast<HWND>(w->native_window_handle());
     CHECK(hwnd != nullptr);
+    CHECK(!IsWindowVisible(hwnd));
     SendMessageW(hwnd, WM_CLOSE, 0, 0);
     CHECK(close_attempts == 1);
     CHECK(surf.is_open());

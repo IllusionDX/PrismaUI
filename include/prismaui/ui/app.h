@@ -55,6 +55,7 @@ struct WindowOptions {
     WindowDecorations decorations = WindowDecorations::ServerSide;
     WindowKind kind = WindowKind::Normal;
     bool always_on_top = false;
+    bool visible = true;
     bool vsync = true;
     bool enable_wintab = false;
     TabletBackendMode tablet_backend = TabletBackendMode::WindowsInk;
@@ -563,6 +564,7 @@ public:
         return ok;
     }
 
+    void show();
     void resize_embedded(int dip_w, int dip_h);
     void drain_tasks();
     void render_frame();
