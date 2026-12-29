@@ -969,4 +969,37 @@ TEST_CASE("UiSurface dispatches key-release (pressed=false) to on_key_capture an
     CHECK(action_fires == 1);
 }
 
+TEST_CASE("UiSurface::quit short-circuits redraws and closes cleanly without extra frames",
+          "[ui][quit][regression]") {
+    WindowOptions wopts{};
+    wopts.width = 240;
+    wopts.height = 160;
+    wopts.backend = PreferredBackend::Software;
+
+    int render_calls = 0;
+    UiSurface surf;
+    if (!surf.create_standalone(wopts, [&](Window&) -> ElementPtr {
+            ++render_calls;
+            return div().size_full().into_any();
+        })) {
+        SUCCEED("Headless platform window unavailable on this host");
+        return;
+    }
+
+    const int calls_before_quit = render_calls;
+    REQUIRE(calls_before_quit >= 1);
+
+    // Calling quit() must immediately suppress further redraws / render_frame() work
+    surf.window()->quit();
+    surf.window()->notify();
+    CHECK(!surf.needs_redraw());
+    CHECK(!surf.has_active_animations());
+    surf.render_frame();
+    CHECK(render_calls == calls_before_quit);
+
+    // Draining pending WM_CLOSE closes the surface cleanly
+    surf.pump_events();
+    CHECK(!surf.is_open());
+}
+
 
