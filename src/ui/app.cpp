@@ -1048,8 +1048,7 @@ struct UiSurface::Impl final : public Window {
             }
         };
         cbs.on_key = [this](KeyEvent& ev) {
-            if (!ev.pressed) return;
-            if (ev.key_code == key::Escape) {
+            if (ev.pressed && ev.key_code == key::Escape) {
                 if (drag_controller_.is_dragging()) {
                     drag_controller_.cancel();
                     needs_redraw = true;
@@ -1094,6 +1093,7 @@ struct UiSurface::Impl final : public Window {
                     }
                 }
             }
+            if (!ev.pressed) return;
             if (actions.handle_key_chain(ev, *this, resolve_active_key_context_chain())) {
                 needs_redraw = true;
                 if (plat->is_embedded()) plat->invalidate();
