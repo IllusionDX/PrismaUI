@@ -207,127 +207,144 @@ void InteractiveText::prepaint(Rect bounds, Window& window, PrepaintContext& cx)
     hb.tab_stop = tab_stop_ && (tab_index_ >= 0);
     hb.focusable = focusable_ || tab_stop_;
     hb.role = input_handler_ ? Role::TextInput : Role::None;
-    hb.key_context_chain = cx.context_stack;
-    hb.text_input_handler = input_handler_;
 
-    if (state->on_range_click || !state->links.empty()) {
-        hb.on_click = [state](ClickEvent& ev, Window& w) {
-            const Vec2 local_pt{ev.position.x - state->text_bounds.x, ev.position.y - state->text_bounds.y};
-            auto hit_idx = state->layout.glyph_index_at_point(local_pt);
-            if (!hit_idx.has_value()) return;
-            for (const auto& lk : state->links) {
-                if (lk.range.contains(*hit_idx) && lk.on_click) {
-                    lk.on_click(ev, w);
-                    return;
-                }
-            }
-            if (state->on_range_click) {
-                for (size_t i = 0; i < state->click_ranges.size(); ++i) {
-                    if (state->click_ranges[i].contains(*hit_idx)) {
-                        state->on_range_click(i, state->click_ranges[i], ev, w);
+    const bool has_interactive_cbs =
+        !cx.context_stack.empty() ||
+        (input_handler_ != nullptr) ||
+        static_cast<bool>(state->on_range_click) ||
+        !state->links.empty() ||
+        static_cast<bool>(state->on_text_down) ||
+        static_cast<bool>(state->on_char_hover) ||
+        static_cast<bool>(state->on_text_move) ||
+        static_cast<bool>(state->on_text_up) ||
+        (state->enable_editor && state->editor_buffer != nullptr);
+
+    if (has_interactive_cbs) {
+        HitboxCallbacks& cb = hb.ensure_callbacks();
+        if (!cx.context_stack.empty()) {
+            cb.key_context_chain = cx.context_stack.to_vector();
+        }
+        cb.text_input_handler = input_handler_;
+
+        if (state->on_range_click || !state->links.empty()) {
+            cb.on_click = [state](ClickEvent& ev, Window& w) {
+                const Vec2 local_pt{ev.position.x - state->text_bounds.x, ev.position.y - state->text_bounds.y};
+                auto hit_idx = state->layout.glyph_index_at_point(local_pt);
+                if (!hit_idx.has_value()) return;
+                for (const auto& lk : state->links) {
+                    if (lk.range.contains(*hit_idx) && lk.on_click) {
+                        lk.on_click(ev, w);
                         return;
                     }
                 }
-            }
-        };
-    }
-
-    if (state->on_text_down || (state->enable_editor && state->editor_buffer)) {
-        hb.on_mouse_down = [state](MouseDownEvent& ev) {
-            if (!state->win_ptr) return;
-            const Vec2 local_pt{ev.position.x - state->text_bounds.x, ev.position.y - state->text_bounds.y};
-            const size_t idx = state->layout.character_index_for_point(local_pt);
-            if (state->enable_editor && state->editor_buffer && ev.button == MouseButton::Left) {
-                if (ev.click_count >= 3) {
-                    state->editor_buffer->select_all(*state->win_ptr);
-                } else if (ev.mods.shift) {
-                    const size_t anchor = state->editor_buffer->selection().anchor();
-                    state->editor_buffer->set_selected_text_range(
-                        TextSelection::from_anchor_head(anchor, idx), *state->win_ptr);
-                } else {
-                    state->editor_buffer->set_selected_text_range(
-                        TextSelection::collapsed(idx), *state->win_ptr);
-                }
-                state->win_ptr->capture_mouse(state->hitbox_id);
-                ev.stop_propagation();
-            }
-            if (state->on_text_down) {
-                state->on_text_down(idx, ev, *state->win_ptr);
-            }
-        };
-    }
-
-    if (state->on_char_hover || state->on_text_move || (state->enable_editor && state->editor_buffer)) {
-        hb.on_mouse_move = [state](MouseMoveEvent& ev) {
-            const Vec2 local_pt{ev.position.x - state->text_bounds.x, ev.position.y - state->text_bounds.y};
-            if (state->on_char_hover) {
-                auto strict_idx = state->layout.glyph_index_at_point(local_pt);
-                if (strict_idx != state->last_hovered_char) {
-                    state->last_hovered_char = strict_idx;
-                    state->on_char_hover(strict_idx, ev);
-                }
-            }
-            const size_t caret_idx = state->layout.character_index_for_point(local_pt);
-            if (state->enable_editor && state->editor_buffer && state->win_ptr &&
-                ev.left_down && state->win_ptr->captured_hitbox() == state->hitbox_id) {
-                const size_t anchor = state->editor_buffer->selection().anchor();
-                state->editor_buffer->set_selected_text_range(
-                    TextSelection::from_anchor_head(anchor, caret_idx), *state->win_ptr);
-                ev.stop_propagation();
-            }
-            if (state->on_text_move && state->win_ptr) {
-                state->on_text_move(caret_idx, ev, *state->win_ptr);
-            }
-        };
-
-        if (state->on_char_hover) {
-            hb.on_mouse_leave = [state]() {
-                if (state->last_hovered_char.has_value()) {
-                    state->last_hovered_char.reset();
-                    MouseMoveEvent leave_ev{};
-                    leave_ev.position = {-10000.0f, -10000.0f};
-                    state->on_char_hover(std::nullopt, leave_ev);
+                if (state->on_range_click) {
+                    for (size_t i = 0; i < state->click_ranges.size(); ++i) {
+                        if (state->click_ranges[i].contains(*hit_idx)) {
+                            state->on_range_click(i, state->click_ranges[i], ev, w);
+                            return;
+                        }
+                    }
                 }
             };
         }
-    }
 
-    if (state->on_text_up) {
-        hb.on_mouse_up = [state](MouseUpEvent& ev) {
-            if (!state->win_ptr) return;
-            const Vec2 local_pt{ev.position.x - state->text_bounds.x, ev.position.y - state->text_bounds.y};
-            const size_t idx = state->layout.character_index_for_point(local_pt);
-            state->on_text_up(idx, ev, *state->win_ptr);
-        };
-    }
+        if (state->on_text_down || (state->enable_editor && state->editor_buffer)) {
+            cb.on_mouse_down = [state](MouseDownEvent& ev) {
+                if (!state->win_ptr) return;
+                const Vec2 local_pt{ev.position.x - state->text_bounds.x, ev.position.y - state->text_bounds.y};
+                const size_t idx = state->layout.character_index_for_point(local_pt);
+                if (state->enable_editor && state->editor_buffer && ev.button == MouseButton::Left) {
+                    if (ev.click_count >= 3) {
+                        state->editor_buffer->select_all(*state->win_ptr);
+                    } else if (ev.mods.shift) {
+                        const size_t anchor = state->editor_buffer->selection().anchor();
+                        state->editor_buffer->set_selected_text_range(
+                            TextSelection::from_anchor_head(anchor, idx), *state->win_ptr);
+                    } else {
+                        state->editor_buffer->set_selected_text_range(
+                            TextSelection::collapsed(idx), *state->win_ptr);
+                    }
+                    state->win_ptr->capture_mouse(state->hitbox_id);
+                    ev.stop_propagation();
+                }
+                if (state->on_text_down) {
+                    state->on_text_down(idx, ev, *state->win_ptr);
+                }
+            };
+        }
 
-    if (state->enable_editor && state->editor_buffer) {
-        hb.on_key = [state](KeyEvent& ev, Window& w) {
-            if (!ev.pressed || !state->editor_buffer) return;
-            const bool primary_mod = ev.mods.ctrl || ev.mods.super;
-            if (primary_mod && (ev.key_code == 'A' || ev.key_code == 'a')) {
-                state->editor_buffer->select_all(w);
-                ev.stop_propagation();
-            } else if (ev.key_code == key::Backspace) {
-                state->editor_buffer->delete_backward(w);
-                ev.stop_propagation();
-            } else if (ev.key_code == key::Delete) {
-                state->editor_buffer->delete_forward(w);
-                ev.stop_propagation();
-            } else if (ev.key_code == key::Left) {
-                state->editor_buffer->move_cursor(-1, ev.mods.shift, w);
-                ev.stop_propagation();
-            } else if (ev.key_code == key::Right) {
-                state->editor_buffer->move_cursor(1, ev.mods.shift, w);
-                ev.stop_propagation();
-            } else if (ev.key_code == key::Home) {
-                state->editor_buffer->move_to_start(ev.mods.shift, w);
-                ev.stop_propagation();
-            } else if (ev.key_code == key::End) {
-                state->editor_buffer->move_to_end(ev.mods.shift, w);
-                ev.stop_propagation();
+        if (state->on_char_hover || state->on_text_move || (state->enable_editor && state->editor_buffer)) {
+            cb.on_mouse_move = [state](MouseMoveEvent& ev) {
+                const Vec2 local_pt{ev.position.x - state->text_bounds.x, ev.position.y - state->text_bounds.y};
+                if (state->on_char_hover) {
+                    auto strict_idx = state->layout.glyph_index_at_point(local_pt);
+                    if (strict_idx != state->last_hovered_char) {
+                        state->last_hovered_char = strict_idx;
+                        state->on_char_hover(strict_idx, ev);
+                    }
+                }
+                const size_t caret_idx = state->layout.character_index_for_point(local_pt);
+                if (state->enable_editor && state->editor_buffer && state->win_ptr &&
+                    ev.left_down && state->win_ptr->captured_hitbox() == state->hitbox_id) {
+                    const size_t anchor = state->editor_buffer->selection().anchor();
+                    state->editor_buffer->set_selected_text_range(
+                        TextSelection::from_anchor_head(anchor, caret_idx), *state->win_ptr);
+                    ev.stop_propagation();
+                }
+                if (state->on_text_move && state->win_ptr) {
+                    state->on_text_move(caret_idx, ev, *state->win_ptr);
+                }
+            };
+
+            if (state->on_char_hover) {
+                cb.on_mouse_leave = [state]() {
+                    if (state->last_hovered_char.has_value()) {
+                        state->last_hovered_char.reset();
+                        MouseMoveEvent leave_ev{};
+                        leave_ev.position = {-10000.0f, -10000.0f};
+                        state->on_char_hover(std::nullopt, leave_ev);
+                    }
+                };
             }
-        };
+        }
+
+        if (state->on_text_up) {
+            cb.on_mouse_up = [state](MouseUpEvent& ev) {
+                if (!state->win_ptr) return;
+                const Vec2 local_pt{ev.position.x - state->text_bounds.x, ev.position.y - state->text_bounds.y};
+                const size_t idx = state->layout.character_index_for_point(local_pt);
+                state->on_text_up(idx, ev, *state->win_ptr);
+            };
+        }
+
+        if (state->enable_editor && state->editor_buffer) {
+            cb.on_key = [state](KeyEvent& ev, Window& w) {
+                if (!ev.pressed || !state->editor_buffer) return;
+                const bool primary_mod = ev.mods.ctrl || ev.mods.super;
+                if (primary_mod && (ev.key_code == 'A' || ev.key_code == 'a')) {
+                    state->editor_buffer->select_all(w);
+                    ev.stop_propagation();
+                } else if (ev.key_code == key::Backspace) {
+                    state->editor_buffer->delete_backward(w);
+                    ev.stop_propagation();
+                } else if (ev.key_code == key::Delete) {
+                    state->editor_buffer->delete_forward(w);
+                    ev.stop_propagation();
+                } else if (ev.key_code == key::Left) {
+                    state->editor_buffer->move_cursor(-1, ev.mods.shift, w);
+                    ev.stop_propagation();
+                } else if (ev.key_code == key::Right) {
+                    state->editor_buffer->move_cursor(1, ev.mods.shift, w);
+                    ev.stop_propagation();
+                } else if (ev.key_code == key::Home) {
+                    state->editor_buffer->move_to_start(ev.mods.shift, w);
+                    ev.stop_propagation();
+                } else if (ev.key_code == key::End) {
+                    state->editor_buffer->move_to_end(ev.mods.shift, w);
+                    ev.stop_propagation();
+                }
+            };
+        }
     }
 
     cx.hitboxes.insert(std::move(hb));

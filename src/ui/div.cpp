@@ -62,19 +62,15 @@ void Div::prepaint(Rect bounds, Window& window, PrepaintContext& cx) {
     Rect visible = cx.clip_rect.empty() ? bounds : bounds.intersect(cx.clip_rect);
     is_hovered_ = !visible.empty() && visible.contains(cx.mouse_pos);
 
-    const bool has_handlers = (cd != nullptr) && (
-        (cd->group_name_id != 0) ||
-        (cd->cursor != CursorKind::Default) ||
-        cd->tab_stop || cd->focusable || (cd->role != Role::None) || (cd->window_control != WindowControlArea::None) ||
-        !cd->aria_label.empty() || !cd->key_context.empty() ||
-        cd->hover_style.any() ||
-        cd->drag_over_style.any() ||
+    const bool cd_has_hitbox_payload = (cd != nullptr) && (
+        !cd->aria_label.empty() ||
+        !cd->key_context.empty() ||
+        (cd->text_input_handler != nullptr) ||
         static_cast<bool>(cd->on_click) ||
         static_cast<bool>(cd->on_key_capture) ||
         static_cast<bool>(cd->on_key) ||
         static_cast<bool>(cd->on_text_input) ||
         static_cast<bool>(cd->on_ime_composition) ||
-        (cd->text_input_handler != nullptr) ||
         static_cast<bool>(cd->on_focus) ||
         static_cast<bool>(cd->on_blur) ||
         static_cast<bool>(cd->on_dismiss) ||
@@ -89,7 +85,17 @@ void Div::prepaint(Rect bounds, Window& window, PrepaintContext& cx) {
         static_cast<bool>(cd->on_mouse_leave) ||
         static_cast<bool>(cd->on_drag) ||
         static_cast<bool>(cd->on_drag_over) ||
-        static_cast<bool>(cd->on_drop) ||
+        static_cast<bool>(cd->on_drop));
+
+    const bool has_handlers = (cd != nullptr) && (
+        cd_has_hitbox_payload ||
+        (cd->group_name_id != 0) ||
+        (cd->cursor != CursorKind::Default) ||
+        cd->tab_stop || cd->focusable ||
+        (cd->role != Role::None) ||
+        (cd->window_control != WindowControlArea::None) ||
+        cd->hover_style.any() ||
+        cd->drag_over_style.any() ||
         cd->explicit_behavior);
 
     const bool should_emit_hitbox = (id_ != 0) || has_handlers;
@@ -103,15 +109,35 @@ void Div::prepaint(Rect bounds, Window& window, PrepaintContext& cx) {
 
     is_focused_ = (effective_id_ != 0 && effective_id_ == cx.focused_id && cx.focus_visible);
 
-    PrepaintContext child_cx = cx;
+    const uint64_t saved_parent_hb = cx.parent_hitbox_id;
+    const Rect saved_clip_rect = cx.clip_rect;
+    const Vec2 saved_offset = cx.offset;
+    const size_t saved_ctx_depth = cx.context_stack.size();
+    const size_t saved_group_depth = cx.group_stack.size();
+    struct PrepaintScopeGuard {
+        PrepaintContext& cx;
+        uint64_t parent_hb;
+        Rect clip;
+        Vec2 offset;
+        size_t ctx_depth;
+        size_t group_depth;
+        ~PrepaintScopeGuard() noexcept {
+            cx.parent_hitbox_id = parent_hb;
+            cx.clip_rect = clip;
+            cx.offset = offset;
+            cx.context_stack.truncate(ctx_depth);
+            cx.group_stack.truncate(group_depth);
+        }
+    } restore_guard{cx, saved_parent_hb, saved_clip_rect, saved_offset, saved_ctx_depth, saved_group_depth};
+
     if (cd && !cd->key_context.empty()) {
-        child_cx.context_stack.push_back(cd->key_context);
+        cx.context_stack.push_back(cd->key_context);
     }
 
     if (should_emit_hitbox && !visible.empty()) {
         Hitbox hb{};
         hb.id = effective_id_;
-        hb.parent_id = cx.parent_hitbox_id;
+        hb.parent_id = saved_parent_hb;
         hb.bounds = visible;
         if (cd) {
             hb.cursor = cd->cursor;
@@ -124,58 +150,68 @@ void Div::prepaint(Rect bounds, Window& window, PrepaintContext& cx) {
             }
             hb.role = cd->role;
             hb.window_control = cd->window_control;
-            hb.aria_label = cd->aria_label;
-            hb.key_context = cd->key_context;
             hb.tab_index = cd->tab_index;
             hb.tab_stop = cd->tab_stop && (cd->tab_index >= 0);
             hb.focusable = cd->focusable || cd->tab_stop;
-            hb.on_mouse_down_capture = cd->on_mouse_down_capture;
-            hb.on_mouse_down = cd->on_mouse_down;
-            hb.on_mouse_move = cd->on_mouse_move;
-            hb.on_mouse_up = cd->on_mouse_up;
-            hb.on_mouse_wheel_capture = cd->on_mouse_wheel_capture;
-            hb.on_mouse_wheel = cd->on_mouse_wheel;
-            hb.on_pointer = cd->on_pointer;
-            hb.on_click = cd->on_click;
-            hb.on_key_capture = cd->on_key_capture;
-            hb.on_key = cd->on_key;
-            hb.on_text_input = cd->on_text_input;
-            hb.on_ime_composition = cd->on_ime_composition;
-            hb.text_input_handler = cd->text_input_handler;
             if (cd->text_input_handler != nullptr && effective_id_ != 0) {
                 window.register_text_input_handler(effective_id_, cd->text_input_handler);
             }
-            hb.on_focus = cd->on_focus;
-            hb.on_blur = cd->on_blur;
-            hb.on_dismiss = cd->on_dismiss;
-            hb.on_mouse_enter = cd->on_mouse_enter;
-            hb.on_mouse_leave = cd->on_mouse_leave;
-            hb.on_drag = cd->on_drag;
-            hb.on_drag_over = cd->on_drag_over;
-            hb.on_drop = cd->on_drop;
         } else {
             hb.behavior = HitboxBehavior::Normal;
         }
-        hb.key_context_chain = child_cx.context_stack;
+
+        if (cd_has_hitbox_payload || !cx.context_stack.empty()) {
+            HitboxCallbacks& cb = hb.ensure_callbacks();
+            if (cd_has_hitbox_payload) {
+                cb.aria_label = cd->aria_label;
+                cb.key_context = cd->key_context;
+                cb.text_input_handler = cd->text_input_handler;
+                cb.on_mouse_down_capture = cd->on_mouse_down_capture;
+                cb.on_mouse_down = cd->on_mouse_down;
+                cb.on_mouse_move = cd->on_mouse_move;
+                cb.on_mouse_up = cd->on_mouse_up;
+                cb.on_mouse_wheel_capture = cd->on_mouse_wheel_capture;
+                cb.on_mouse_wheel = cd->on_mouse_wheel;
+                cb.on_pointer = cd->on_pointer;
+                cb.on_click = cd->on_click;
+                cb.on_key_capture = cd->on_key_capture;
+                cb.on_key = cd->on_key;
+                cb.on_text_input = cd->on_text_input;
+                cb.on_ime_composition = cd->on_ime_composition;
+                cb.on_focus = cd->on_focus;
+                cb.on_blur = cd->on_blur;
+                cb.on_dismiss = cd->on_dismiss;
+                cb.on_mouse_enter = cd->on_mouse_enter;
+                cb.on_mouse_leave = cd->on_mouse_leave;
+                cb.on_drag = cd->on_drag;
+                cb.on_drag_over = cd->on_drag_over;
+                cb.on_drop = cd->on_drop;
+            }
+            if (!cx.context_stack.empty()) {
+                cb.key_context_chain = cx.context_stack.to_vector();
+            }
+        }
+
         cx.hitboxes.insert(std::move(hb));
-        child_cx.parent_hitbox_id = effective_id_;
+        cx.parent_hitbox_id = effective_id_;
     }
 
     if (cd && cd->group_name_id != 0 && effective_id_ != 0) {
-        child_cx.group_stack.push_back({cd->group_name_id, effective_id_});
+        cx.group_stack.push_back({cd->group_name_id, effective_id_});
     }
 
     if (clip_children_) {
-        child_cx.clip_rect = visible;
+        cx.clip_rect = visible;
     }
-    child_cx.offset = cx.offset - scroll_offset_;
+    cx.offset = saved_offset - scroll_offset_;
 
     if (!clip_children_ || !visible.empty()) {
+        const Vec2 child_off = cx.offset;
         for (size_t i = 0; i < children_.size(); ++i) {
             Rect cb = cx.tree.bounds(child_layout_ids_[i]);
-            cb.x += child_cx.offset.x;
-            cb.y += child_cx.offset.y;
-            children_[i]->prepaint(cb, window, child_cx);
+            cb.x += child_off.x;
+            cb.y += child_off.y;
+            children_[i]->prepaint(cb, window, cx);
         }
     }
 }
@@ -394,31 +430,46 @@ void Div::paint(Rect bounds, Scene& scene, PaintContext& cx) {
         }
     }
 
-    if (clip_children_) {
-        scene.push_clip(bounds, eff_corners);
-    }
-
-    PaintContext child_cx = cx;
-    child_cx.offset = cx.offset - scroll_offset_;
-    if (cd && cd->group_name_id != 0 && effective_id_ != 0) {
-        child_cx.group_stack.push_back({cd->group_name_id, effective_id_});
-    }
-
-    for (size_t i = 0; i < children_.size(); ++i) {
-        Rect cb = cx.tree.bounds(child_layout_ids_[i]);
-        cb.x += child_cx.offset.x;
-        cb.y += child_cx.offset.y;
-        if (clip_children_ && !pushed_xf &&
-            (cb.bottom() < bounds.y || cb.y > bounds.bottom() ||
-             cb.right() < bounds.x || cb.x > bounds.right())) {
-            continue;
+    if (!children_.empty()) {
+        if (clip_children_) {
+            scene.push_clip(bounds, eff_corners);
         }
-        children_[i]->paint(cb, scene, child_cx);
+
+        const Vec2 saved_offset = cx.offset;
+        const size_t saved_group_depth = cx.group_stack.size();
+        struct PaintScopeGuard {
+            PaintContext& cx;
+            Vec2 offset;
+            size_t group_depth;
+            ~PaintScopeGuard() noexcept {
+                cx.offset = offset;
+                cx.group_stack.truncate(group_depth);
+            }
+        } restore_guard{cx, saved_offset, saved_group_depth};
+
+        cx.offset = saved_offset - scroll_offset_;
+        if (cd && cd->group_name_id != 0 && effective_id_ != 0) {
+            cx.group_stack.push_back({cd->group_name_id, effective_id_});
+        }
+
+        const Vec2 child_off = cx.offset;
+        for (size_t i = 0; i < children_.size(); ++i) {
+            Rect cb = cx.tree.bounds(child_layout_ids_[i]);
+            cb.x += child_off.x;
+            cb.y += child_off.y;
+            if (clip_children_ && !pushed_xf &&
+                (cb.bottom() < bounds.y || cb.y > bounds.bottom() ||
+                 cb.right() < bounds.x || cb.x > bounds.right())) {
+                continue;
+            }
+            children_[i]->paint(cb, scene, cx);
+        }
+
+        if (clip_children_) {
+            scene.pop_clip();
+        }
     }
 
-    if (clip_children_) {
-        scene.pop_clip();
-    }
     if (pushed_layer) {
         scene.pop_layer();
     }

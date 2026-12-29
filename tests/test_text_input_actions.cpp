@@ -172,7 +172,7 @@ TEST_CASE("PointerEvent tablet fields and coalesced samples", "[input][tablet]")
 
     const Hitbox* hit = hb.top_hit({50, 50});
     CHECK(hit != nullptr);
-    CHECK(static_cast<bool>(hit->on_pointer));
+    CHECK(static_cast<bool>(hit->callbacks().on_pointer));
 
     PointerEvent pe{};
     pe.pointer_id = 7;
@@ -184,7 +184,7 @@ TEST_CASE("PointerEvent tablet fields and coalesced samples", "[input][tablet]")
     pe.coalesced.push_back({{45, 50}, 0.60f, 12.0f, -4.0f, 0.0f, 5000});
     pe.coalesced.push_back({{50, 50}, 0.85f, 14.0f, -3.0f, 0.0f, 9000});
     pe.sample = pe.coalesced.back();
-    hit->on_pointer(pe);
+    hit->callbacks().on_pointer(pe);
 
     CHECK(pe.handled);
     CHECK(received_type == PointerType::Pen);
@@ -376,13 +376,13 @@ TEST_CASE("Text shaping, memory fonts, LRU glyph eviction, subpixel LCD, color g
 
         const Hitbox* focused_hb = hb.find_by_id(editor_fh.id);
         REQUIRE(focused_hb != nullptr);
-        CHECK(static_cast<bool>(focused_hb->on_ime_composition));
+        CHECK(static_cast<bool>(focused_hb->callbacks().on_ime_composition));
 
         ImeCompositionEvent pre_ev{};
         pre_ev.preedit_text = "\xE3\x81\xAB\xE3\x81\xBB\xE3\x82\x93"; // "にほん"
         pre_ev.selection_start = 6;
         pre_ev.selection_end = 6;
-        focused_hb->on_ime_composition(pre_ev, win);
+        focused_hb->callbacks().on_ime_composition(pre_ev, win);
         REQUIRE(pre_ev.handled);
         REQUIRE(active_preedit == "\xE3\x81\xAB\xE3\x81\xBB\xE3\x82\x93");
         CHECK(preedit_caret == 6);
@@ -390,7 +390,7 @@ TEST_CASE("Text shaping, memory fonts, LRU glyph eviction, subpixel LCD, color g
         ImeCompositionEvent com_ev{};
         com_ev.committed_text = "\xE6\x97\xA5\xE6\x9C\xAC"; // "日本"
         com_ev.committed = true;
-        focused_hb->on_ime_composition(com_ev, win);
+        focused_hb->callbacks().on_ime_composition(com_ev, win);
         REQUIRE(com_ev.handled);
         REQUIRE(active_preedit.empty());
         CHECK(final_commit == "\xE6\x97\xA5\xE6\x9C\xAC");
@@ -557,17 +557,17 @@ TEST_CASE("Grapheme and ligature TextLayout hit-testing, StyledText, Interactive
             CHECK(thb->cursor == CursorKind::Hand);
             MouseMoveEvent mme{};
             mme.position = link_center;
-            if (thb->on_mouse_move) thb->on_mouse_move(mme);
+            if (thb->callbacks().on_mouse_move) thb->callbacks().on_mouse_move(mme);
             REQUIRE(hovered_byte.has_value());
             REQUIRE(*hovered_byte >= 5);
             CHECK(*hovered_byte < 11);
 
             ClickEvent ce_prefix{{ibounds.x + 2.0f, ibounds.y + 4.0f}, {}, false, 1};
-            if (thb->on_click) thb->on_click(ce_prefix, win);
+            if (thb->callbacks().on_click) thb->callbacks().on_click(ce_prefix, win);
             CHECK(link_clicks == 0); // Clicking "Open " does not trigger "Canvas" link!
 
             ClickEvent ce_link{link_center, {}, false, 1};
-            if (thb->on_click) thb->on_click(ce_link, win);
+            if (thb->callbacks().on_click) thb->callbacks().on_click(ce_link, win);
             CHECK(link_clicks == 1);
         }
     }
@@ -608,7 +608,7 @@ TEST_CASE("Grapheme and ligature TextLayout hit-testing, StyledText, Interactive
         HitboxRegistry hbs1 = pump_frame();
         const Hitbox* fhb1 = hbs1.find_by_id(view->focus.id);
         REQUIRE(fhb1 != nullptr);
-        CHECK(fhb1->text_input_handler == &view->handler);
+        CHECK(fhb1->text_input_handler() == &view->handler);
         CHECK(view->render_count() == 1);
 
         // Frame 2: clean RetainedView skips `render()` & `prepaint()`, replaying cached Hitbox with `text_input_handler` intact!
@@ -616,7 +616,7 @@ TEST_CASE("Grapheme and ligature TextLayout hit-testing, StyledText, Interactive
         const Hitbox* fhb2 = hbs2.find_by_id(view->focus.id);
         CHECK(view->render_count() == 1);
         REQUIRE(fhb2 != nullptr);
-        CHECK(fhb2->text_input_handler == &view->handler);
+        CHECK(fhb2->text_input_handler() == &view->handler);
 
         // Start IME preedit ("nihon" -> "にほん") at end of "Layer "
         view->handler.replace_and_mark_text_in_range(
@@ -1128,7 +1128,7 @@ TEST_CASE("Audit regressions: unnormalized TextRange clamp, DragController cance
         Hitbox src{};
         src.id = element_id("drag-src");
         src.bounds = {0, 0, 100, 100};
-        src.on_drag = [](const DragStartEvent&, Window&) -> std::optional<DragPayload> {
+        src.ensure_callbacks().on_drag = [](const DragStartEvent&, Window&) -> std::optional<DragPayload> {
             return DragPayload::make<int>("item", 7, "Item");
         };
         hb.insert(std::move(src));
@@ -1191,15 +1191,15 @@ TEST_CASE("Audit regressions: unnormalized TextRange clamp, DragController cance
     {
         HitboxRegistry hb;
         Hitbox dlg{};
-        dlg.id = 1; dlg.parent_id = 0; dlg.bounds = {0, 0, 200, 200}; dlg.role = Role::Dialog; dlg.aria_label = "Modal";
+        dlg.id = 1; dlg.parent_id = 0; dlg.bounds = {0, 0, 200, 200}; dlg.role = Role::Dialog; dlg.ensure_callbacks().aria_label = "Modal";
         Hitbox wrap1{};
         wrap1.id = 2; wrap1.parent_id = 1; wrap1.bounds = {0, 0, 200, 200}; wrap1.role = Role::None;
         Hitbox grp{};
-        grp.id = 3; grp.parent_id = 2; grp.bounds = {10, 10, 180, 180}; grp.role = Role::Checkbox; grp.aria_label = "Footer";
+        grp.id = 3; grp.parent_id = 2; grp.bounds = {10, 10, 180, 180}; grp.role = Role::Checkbox; grp.ensure_callbacks().aria_label = "Footer";
         Hitbox wrap2{};
         wrap2.id = 4; wrap2.parent_id = 3; wrap2.bounds = {10, 10, 180, 180}; wrap2.role = Role::None;
         Hitbox btn{};
-        btn.id = 5; btn.parent_id = 4; btn.bounds = {20, 20, 80, 30}; btn.role = Role::Button; btn.aria_label = "OK";
+        btn.id = 5; btn.parent_id = 4; btn.bounds = {20, 20, 80, 30}; btn.role = Role::Button; btn.ensure_callbacks().aria_label = "OK";
         hb.insert(std::move(dlg));
         hb.insert(std::move(wrap1));
         hb.insert(std::move(grp));
@@ -1249,4 +1249,87 @@ TEST_CASE("Modifier keycode constants including key::Super preserve pending chor
     CHECK(reg.match_key(KeyEvent{'S', true, ctrl_mod}, win).status == KeyMatchStatus::Dispatched);
     CHECK(triggered == 1);
     CHECK(!reg.has_pending_chords());
+}
+
+TEST_CASE("Re-entrant UiSurface callbacks rebuilding hitboxes mid-dispatch remain memory-safe",
+          "[input][hitbox][reentrancy][regression]") {
+    WindowOptions wopts{};
+    wopts.width = 200;
+    wopts.height = 120;
+    wopts.visible = false;
+    wopts.backend = PreferredBackend::Software;
+
+    bool mount_child = true;
+    int key_capture_after_rebuild = 0;
+    int pointer_after_rebuild = 0;
+    int unmounted_child_bubble_calls = 0;
+    FocusHandle outer_fh{};
+    FocusHandle child_fh{};
+
+    UiSurface surf;
+    if (!surf.create_standalone(wopts, [&](Window& w) -> ElementPtr {
+            if (!outer_fh.valid()) {
+                outer_fh = w.create_focus_handle();
+                child_fh = w.create_focus_handle();
+                child_fh.focus(w);
+            }
+            auto capture_guard = std::make_shared<int>(777);
+            Div root = div()
+                .id("reentrant-outer")
+                .size_full()
+                .track_focus(outer_fh)
+                .on_key_capture([&, capture_guard](KeyEvent&, Window&) {
+                    mount_child = false;
+                    // Synchronously rebuilds the frame, clearing HitboxRegistry and dropping child Hitbox!
+                    surf.render_frame();
+                    if (*capture_guard == 777) {
+                        ++key_capture_after_rebuild;
+                    }
+                });
+            if (mount_child) {
+                auto ptr_guard = std::make_shared<int>(888);
+                root.child(
+                    div()
+                        .id("reentrant-child")
+                        .w(120.0f)
+                        .h(80.0f)
+                        .track_focus(child_fh)
+                        .on_key([&](KeyEvent&, Window&) {
+                            ++unmounted_child_bubble_calls;
+                        })
+                        .on_pointer([&, ptr_guard](PointerEvent& pe) {
+                            if (pe.action == PointerAction::Down) {
+                                mount_child = false;
+                                surf.render_frame();
+                                if (*ptr_guard == 888) {
+                                    ++pointer_after_rebuild;
+                                }
+                            }
+                        })
+                );
+            }
+            return std::move(root).into_any();
+        })) {
+        SUCCEED("Headless platform window unavailable on this host");
+        return;
+    }
+
+    surf.render_frame();
+    surf.dispatch_key_event(KeyEvent{'K', true, {}, false});
+    CHECK(key_capture_after_rebuild == 1);
+    CHECK(unmounted_child_bubble_calls == 0);
+
+    mount_child = true;
+    surf.render_frame();
+    PointerEvent pe{};
+    pe.pointer_id = 1;
+    pe.pointer_type = PointerType::Mouse;
+    pe.action = PointerAction::Down;
+    pe.is_primary = true;
+    pe.button = MouseButton::Left;
+    pe.buttons_mask = pointer_buttons::Left;
+    pe.sample.position = {20.0f, 20.0f};
+    pe.coalesced.push_back(pe.sample);
+    surf.dispatch_pointer_event(pe);
+    CHECK(pointer_after_rebuild == 1);
 }

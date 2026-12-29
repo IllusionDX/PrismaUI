@@ -4,9 +4,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 #include "prismaui/core/types.h"
 #include "prismaui/input/actions.h"
@@ -228,22 +231,14 @@ using TextInputCallback = std::function<void(TextInputEvent&, Window&)>;
 using ImeCompositionHandler = std::function<void(ImeCompositionEvent&, Window&)>;
 using FocusHandler = std::function<void(Window&)>;
 
-struct Hitbox {
-    uint64_t id = 0;
-    uint64_t parent_id = 0;
-    Rect bounds{};
-    CursorKind cursor = CursorKind::Default;
-    HitboxBehavior behavior = HitboxBehavior::Normal;
-    bool opaque = true;
-
-    Role role = Role::None;
-    WindowControlArea window_control = WindowControlArea::None;
+// Cold interaction callbacks, accessibility label, and key-context chain separated from the 64-byte
+// `Hitbox` geometry record. Shared via copy-on-write `std::shared_ptr` so `RetainedView` hitbox
+// replay translates cached hitboxes across frames without cloning `std::function` objects.
+struct HitboxCallbacks {
     std::string aria_label;
     KeyContext key_context;
     std::vector<KeyContext> key_context_chain; // Outermost -> innermost inherited key contexts
-    int32_t tab_index = 0;
-    bool tab_stop = false;
-    bool focusable = false;
+    TextInputHandler* text_input_handler = nullptr;
 
     MouseDownHandler on_mouse_down_capture;
     MouseDownHandler on_mouse_down;
@@ -257,7 +252,6 @@ struct Hitbox {
     KeyHandler on_key;
     TextInputCallback on_text_input;
     ImeCompositionHandler on_ime_composition;
-    TextInputHandler* text_input_handler = nullptr;
     FocusHandler on_focus;
     FocusHandler on_blur;
     std::function<void()> on_dismiss;
@@ -267,23 +261,78 @@ struct Hitbox {
     DragStartHandler on_drag;
     DragOverHandler on_drag_over;
     DropHandler on_drop;
+};
+
+struct Hitbox {
+    uint64_t id = 0;
+    uint64_t parent_id = 0;
+    Rect bounds{};
+    int32_t tab_index = 0;
+    CursorKind cursor = CursorKind::Default;
+    HitboxBehavior behavior = HitboxBehavior::Normal;
+    Role role = Role::None;
+    WindowControlArea window_control = WindowControlArea::None;
+    bool opaque = true;
+    bool tab_stop = false;
+    bool focusable = false;
+
+    std::shared_ptr<HitboxCallbacks> payload;
+
+    HitboxCallbacks& ensure_callbacks() {
+        if (!payload) {
+            payload = std::make_shared<HitboxCallbacks>();
+        } else if (payload.use_count() > 1) {
+            payload = std::make_shared<HitboxCallbacks>(*payload);
+        }
+        return *payload;
+    }
+
+    const HitboxCallbacks& callbacks() const noexcept {
+        static const HitboxCallbacks kEmpty{};
+        return payload ? *payload : kEmpty;
+    }
+
+    std::shared_ptr<const HitboxCallbacks> shared_callbacks() const noexcept {
+        return payload;
+    }
+
+    bool has_callbacks() const noexcept { return payload != nullptr; }
+
+    const std::string& aria_label() const noexcept { return callbacks().aria_label; }
+    const KeyContext& key_context() const noexcept { return callbacks().key_context; }
+    const std::vector<KeyContext>& key_context_chain() const noexcept { return callbacks().key_context_chain; }
+    TextInputHandler* text_input_handler() const noexcept { return callbacks().text_input_handler; }
 
     bool is_click_focusable() const noexcept { return focusable || tab_stop; }
     bool is_sequential_tab_stop() const noexcept { return tab_stop && tab_index >= 0 && id != 0; }
 
-    bool has_pointer_handlers() const {
-        return static_cast<bool>(on_click) ||
-               static_cast<bool>(on_mouse_down_capture) ||
-               static_cast<bool>(on_mouse_down) ||
-               static_cast<bool>(on_mouse_move) ||
-               static_cast<bool>(on_mouse_up) ||
-               static_cast<bool>(on_pointer) ||
-               static_cast<bool>(on_drag) ||
-               static_cast<bool>(on_drag_over) ||
-               static_cast<bool>(on_drop) ||
-               cursor != CursorKind::Default;
+    bool has_pointer_handlers() const noexcept {
+        if (cursor != CursorKind::Default) return true;
+        if (!payload) return false;
+        const HitboxCallbacks& c = *payload;
+        return static_cast<bool>(c.on_click) ||
+               static_cast<bool>(c.on_mouse_down_capture) ||
+               static_cast<bool>(c.on_mouse_down) ||
+               static_cast<bool>(c.on_mouse_move) ||
+               static_cast<bool>(c.on_mouse_up) ||
+               static_cast<bool>(c.on_pointer) ||
+               static_cast<bool>(c.on_drag) ||
+               static_cast<bool>(c.on_drag_over) ||
+               static_cast<bool>(c.on_drop);
+    }
+
+    bool has_wheel_handlers() const noexcept {
+        return payload != nullptr &&
+               (static_cast<bool>(payload->on_mouse_wheel) ||
+                static_cast<bool>(payload->on_mouse_wheel_capture));
+    }
+
+    bool has_dismiss_handler() const noexcept {
+        return payload != nullptr && static_cast<bool>(payload->on_dismiss);
     }
 };
+
+static_assert(sizeof(Hitbox) <= 64, "Hitbox must fit within a single 64-byte CPU cache line");
 
 /// Per-frame Z-ordered hitbox list populated during `prepaint()`.
 /// Resolves Z-ordered hover occlusion, pointer passthrough, parent-child Capture/Bubble chains, and focus traversal.
@@ -291,6 +340,7 @@ class HitboxRegistry {
 public:
     void clear() {
         hitboxes_.clear();
+        index_by_id_.clear();
         hovered_ids_.clear();
         hovered_ancestor_ids_.clear();
         next_auto_id_ = 1;
@@ -308,13 +358,16 @@ public:
             if (hb.tab_stop) {
                 hb.focusable = true;
             }
+            if (hb.id != 0) {
+                index_by_id_.try_emplace(hb.id, hitboxes_.size());
+            }
             hitboxes_.push_back(std::move(hb));
         }
     }
 
     WindowControlArea hit_test_window_control(Vec2 pos) const {
         for (int i = static_cast<int>(hitboxes_.size()) - 1; i >= 0; --i) {
-            const auto& hb = hitboxes_[i];
+            const auto& hb = hitboxes_[static_cast<size_t>(i)];
             if (!hb.bounds.contains(pos)) continue;
             if (hb.window_control != WindowControlArea::None) return hb.window_control;
             if (hb.behavior == HitboxBehavior::BlockMouse || hb.has_pointer_handlers()) {
@@ -326,7 +379,7 @@ public:
 
     const Hitbox* top_hit(Vec2 pos) const {
         for (int i = static_cast<int>(hitboxes_.size()) - 1; i >= 0; --i) {
-            const auto& hb = hitboxes_[i];
+            const auto& hb = hitboxes_[static_cast<size_t>(i)];
             if (hb.behavior == HitboxBehavior::Passthrough) continue;
             if (hb.bounds.contains(pos)) return &hb;
         }
@@ -337,7 +390,7 @@ public:
     void hits_at(Vec2 pos, std::vector<const Hitbox*>& out) const {
         out.clear();
         for (int i = static_cast<int>(hitboxes_.size()) - 1; i >= 0; --i) {
-            const auto& hb = hitboxes_[i];
+            const auto& hb = hitboxes_[static_cast<size_t>(i)];
             if (hb.behavior == HitboxBehavior::Passthrough) continue;
             if (!hb.bounds.contains(pos)) continue;
             out.push_back(&hb);
@@ -347,10 +400,10 @@ public:
 
     const Hitbox* top_wheel_hit(Vec2 pos) const {
         for (int i = static_cast<int>(hitboxes_.size()) - 1; i >= 0; --i) {
-            const auto& hb = hitboxes_[i];
+            const auto& hb = hitboxes_[static_cast<size_t>(i)];
             if (hb.behavior == HitboxBehavior::Passthrough) continue;
             if (!hb.bounds.contains(pos)) continue;
-            if (hb.on_mouse_wheel || hb.on_mouse_wheel_capture) return &hb;
+            if (hb.has_wheel_handlers()) return &hb;
             if (hb.behavior == HitboxBehavior::BlockMouse) break;
         }
         return nullptr;
@@ -358,17 +411,18 @@ public:
 
     const Hitbox* top_dismiss_hit() const {
         for (int i = static_cast<int>(hitboxes_.size()) - 1; i >= 0; --i) {
-            if (hitboxes_[i].on_dismiss) return &hitboxes_[i];
+            if (hitboxes_[static_cast<size_t>(i)].has_dismiss_handler()) {
+                return &hitboxes_[static_cast<size_t>(i)];
+            }
         }
         return nullptr;
     }
 
-    const Hitbox* find_by_id(uint64_t id) const {
+    const Hitbox* find_by_id(uint64_t id) const noexcept {
         if (id == 0) return nullptr;
-        for (const auto& hb : hitboxes_) {
-            if (hb.id == id) return &hb;
-        }
-        return nullptr;
+        auto it = index_by_id_.find(id);
+        if (it == index_by_id_.end() || it->second >= hitboxes_.size()) return nullptr;
+        return &hitboxes_[it->second];
     }
 
     /// Builds the structural ancestor chain from outermost root `[0]` down to `target_id` `[N-1]`.
@@ -399,7 +453,7 @@ public:
             return;
         }
         for (int i = static_cast<int>(hitboxes_.size()) - 1; i >= 0; --i) {
-            const auto& hb = hitboxes_[i];
+            const auto& hb = hitboxes_[static_cast<size_t>(i)];
             if (hb.behavior == HitboxBehavior::Passthrough) continue;
             if (!hb.bounds.contains(mouse_pos)) continue;
             if (hb.id != 0) mark_hovered_with_ancestors(hb.id);
@@ -488,6 +542,7 @@ private:
     }
 
     std::vector<Hitbox> hitboxes_;
+    std::unordered_map<uint64_t, size_t> index_by_id_;
     std::unordered_set<uint64_t> hovered_ids_;
     std::unordered_set<uint64_t> hovered_ancestor_ids_;
     uint64_t next_auto_id_ = 1;

@@ -2,9 +2,11 @@
 
 #include <algorithm>
 #include <concepts>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <span>
 #include <string>
 #include <type_traits>
 #include <utility>
@@ -24,6 +26,117 @@ class TransitionStore;
 class GlyphCache;
 class VectorCache;
 class ImageCache;
+
+// Dual-mode stack view for DFS traversal (`PrepaintContext`, `PaintContext`):
+// - Default-constructed `{}` or constructed from `std::vector<T>`: owns internal storage (zero
+//   allocations when empty).
+// - `ContextStack<T>::borrow(backing)` / `.borrow()`: borrows an ancestor-owned `std::vector<T>`
+//   so nested containers, `VirtualList` rows, and `RetainedView` passes share one reusable buffer
+//   with zero per-node vector copies.
+// - Copy construction and copy assignment snapshot `span()` into owned storage (`external_ = nullptr`)
+//   so explicit value copies of `PrepaintContext` or `PaintContext` remain isolated.
+template <typename T>
+class ContextStack {
+public:
+    ContextStack() noexcept = default;
+
+    ContextStack(const std::vector<T>& vec) : owned_(vec) {}
+    ContextStack(std::vector<T>&& vec) noexcept : owned_(std::move(vec)) {}
+
+    ContextStack(const ContextStack& other)
+        : external_(nullptr), owned_(other.begin(), other.end()) {}
+
+    ContextStack(ContextStack&& other) noexcept
+        : external_(other.external_), owned_(std::move(other.owned_)) {
+        other.external_ = nullptr;
+    }
+
+    ContextStack& operator=(const ContextStack& other) {
+        if (this != &other) {
+            external_ = nullptr;
+            owned_.assign(other.begin(), other.end());
+        }
+        return *this;
+    }
+
+    ContextStack& operator=(ContextStack&& other) noexcept {
+        if (this != &other) {
+            external_ = other.external_;
+            owned_ = std::move(other.owned_);
+            other.external_ = nullptr;
+        }
+        return *this;
+    }
+
+    static ContextStack borrow(std::vector<T>& backing) noexcept {
+        return ContextStack(&backing);
+    }
+
+    ContextStack borrow() noexcept {
+        return ContextStack(&active());
+    }
+
+    bool is_borrowed() const noexcept { return external_ != nullptr; }
+    bool empty() const noexcept { return active().empty(); }
+    size_t size() const noexcept { return active().size(); }
+
+    const T* data() const noexcept { return active().data(); }
+    const T* begin() const noexcept { return active().data(); }
+    const T* end() const noexcept { return active().data() + active().size(); }
+
+    std::span<const T> span() const noexcept {
+        const auto& v = active();
+        return {v.data(), v.size()};
+    }
+
+    const T& operator[](size_t i) const noexcept { return active()[i]; }
+    const T& back() const noexcept { return active().back(); }
+
+    void push_back(const T& value) { active().push_back(value); }
+    void push_back(T&& value) { active().push_back(std::move(value)); }
+
+    void pop_back() noexcept {
+        auto& v = active();
+        if (!v.empty()) v.pop_back();
+    }
+
+    void truncate(size_t target_size) noexcept {
+        auto& v = active();
+        if (v.size() > target_size) {
+            v.resize(target_size);
+        }
+    }
+
+    std::vector<T> to_vector() const {
+        return std::vector<T>(begin(), end());
+    }
+
+    operator std::vector<T>() const {
+        return to_vector();
+    }
+
+    bool equals(std::span<const T> other) const noexcept {
+        const auto s = span();
+        return s.size() == other.size() && std::equal(s.begin(), s.end(), other.begin());
+    }
+
+    bool operator==(const ContextStack& other) const noexcept {
+        return equals(other.span());
+    }
+
+    bool operator==(const std::vector<T>& other) const noexcept {
+        return equals(std::span<const T>(other.data(), other.size()));
+    }
+
+private:
+    explicit ContextStack(std::vector<T>* ext) noexcept : external_(ext) {}
+
+    std::vector<T>& active() noexcept { return external_ ? *external_ : owned_; }
+    const std::vector<T>& active() const noexcept { return external_ ? *external_ : owned_; }
+
+    std::vector<T>* external_ = nullptr;
+    std::vector<T> owned_{};
+};
 
 struct DeferredOverlayEntry {
     int priority = 1;
@@ -115,10 +228,10 @@ struct PrepaintContext {
     GlyphCache* glyphs = nullptr;
     float dpi_scale = 1.0f;
     uint64_t parent_hitbox_id = 0;
-    std::vector<KeyContext> context_stack{};
+    ContextStack<KeyContext> context_stack{};
     DeferredOverlayQueue* deferred_queue = nullptr;
     Rect viewport_rect{};
-    std::vector<GroupScopeEntry> group_stack{};
+    ContextStack<GroupScopeEntry> group_stack{};
 
     void flush_deferred(Window& window) {
         if (deferred_queue) deferred_queue->flush_prepaint(window, *this);
@@ -139,7 +252,7 @@ struct PaintContext {
     uint64_t active_drop_target_id = 0;
     VectorCache* vectors = nullptr;
     ImageCache* images = nullptr;
-    std::vector<GroupScopeEntry> group_stack{};
+    ContextStack<GroupScopeEntry> group_stack{};
 
     bool is_group_hovered(uint64_t group_name_id) const {
         if (!hitboxes || group_name_id == 0) return false;

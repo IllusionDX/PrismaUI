@@ -229,10 +229,10 @@ TEST_CASE("FrameArena destructors, StateStore, EntityStore, FocusHandle and capt
 
         const Hitbox* target = hb.find_by_id(fh_b.id);
         CHECK(target != nullptr);
-        CHECK(target->key_context_chain.size() == 3);
-        CHECK(target->key_context_chain[0] == "Workspace");
-        CHECK(target->key_context_chain[1] == "Editor");
-        CHECK(target->key_context_chain[2] == "Input");
+        CHECK(target->key_context_chain().size() == 3);
+        CHECK(target->key_context_chain()[0] == "Workspace");
+        CHECK(target->key_context_chain()[1] == "Editor");
+        CHECK(target->key_context_chain()[2] == "Input");
 
         // Verify hierarchical ActionRegistry resolution: Input overrides Editor, Workspace still reachable!
         ActionRegistry reg;
@@ -245,9 +245,9 @@ TEST_CASE("FrameArena destructors, StateStore, EntityStore, FocusHandle and capt
         reg.bind_key({"ctrl-z", "in.undo", "Input"});
 
         Modifiers ctrl_m{}; ctrl_m.ctrl = true;
-        CHECK(reg.handle_key_chain(KeyEvent{'Z', true, ctrl_m, false}, win, target->key_context_chain));
+        CHECK(reg.handle_key_chain(KeyEvent{'Z', true, ctrl_m, false}, win, target->key_context_chain()));
         CHECK(action_hit == "in.undo");
-        CHECK(reg.handle_key_chain(KeyEvent{'S', true, ctrl_m, false}, win, target->key_context_chain));
+        CHECK(reg.handle_key_chain(KeyEvent{'S', true, ctrl_m, false}, win, target->key_context_chain()));
         CHECK(action_hit == "ws.save");
 
         // Verify Capture -> Bubble ancestor dispatch order
@@ -256,11 +256,13 @@ TEST_CASE("FrameArena destructors, StateStore, EntityStore, FocusHandle and capt
         CHECK(chain.size() == 3);
         KeyEvent kev{'X', true, {}, false, EventPhase::Capture};
         for (const Hitbox* h : chain) {
-            if (h->on_key_capture) h->on_key_capture(kev, win);
+            if (h->callbacks().on_key_capture) h->callbacks().on_key_capture(kev, win);
         }
         kev.phase = EventPhase::Bubble;
         for (int i = static_cast<int>(chain.size()) - 1; i >= 0; --i) {
-            if (chain[static_cast<size_t>(i)]->on_key) chain[static_cast<size_t>(i)]->on_key(kev, win);
+            if (chain[static_cast<size_t>(i)]->callbacks().on_key) {
+                chain[static_cast<size_t>(i)]->callbacks().on_key(kev, win);
+            }
         }
         CHECK(phases.size() == 6);
         REQUIRE(phases[0] == "workspace:capture");
@@ -707,9 +709,9 @@ TEST_CASE("Div hot/cold split footprint, default FrameArena routing and Retained
     CHECK(backend.pixel_bgra(60, 10) == 0xFF60A5FAu);
     const Hitbox* top = hb3.top_hit({60.0f, 10.0f});
     REQUIRE(top != nullptr);
-    REQUIRE(static_cast<bool>(top->on_click));
+    REQUIRE(static_cast<bool>(top->callbacks().on_click));
     ClickEvent ce{{60.0f, 10.0f}, {}, false, 1};
-    top->on_click(ce, win);
+    top->callbacks().on_click(ce, win);
     CHECK(click_count == 1);
 
     // Frame 4: invalidate_subtree() cleanly resets subtree_arena and rebuilds at a new scroll offset.
@@ -717,4 +719,230 @@ TEST_CASE("Div hot/cold split footprint, default FrameArena routing and Retained
     panel->invalidate_subtree();
     (void)run_simulated_frame({5.0f, 5.0f});
     CHECK(panel->render_count() == 2);
+}
+
+TEST_CASE("64-byte Hitbox copy-on-write callbacks, O(1) HitboxRegistry index and zero-copy ContextStack borrowing",
+          "[core][hitbox][context_stack][memory]") {
+    if constexpr (sizeof(void*) == 8) {
+        CHECK(sizeof(Hitbox) == 64);
+    }
+    CHECK(sizeof(Hitbox) <= 64);
+
+    SoftwareBackend backend;
+    backend.resize(240, 180);
+    HeadlessWindow win(backend.gpu());
+
+    // 1) Pure ID/cursor/group/focusable Div hitboxes outside a key_context allocate zero HitboxCallbacks payload
+    {
+        auto tree_el = div()
+            .id("plain-group")
+            .group("card")
+            .w(120.0f)
+            .h(60.0f)
+            .cursor_pointer()
+            .child(div().id("plain-child").w(40.0f).h(20.0f).window_control(WindowControlArea::Drag));
+
+        LayoutTree lt;
+        LayoutContext lcx{lt};
+        LayoutNodeId rid = tree_el.request_layout(kInvalidLayoutNode, lcx);
+        lt.compute(rid, {240.0f, 180.0f});
+
+        HitboxRegistry hbs;
+        std::vector<KeyContext> backing_ctx;
+        std::vector<GroupScopeEntry> backing_grp;
+        PrepaintContext pcx{
+            lt, hbs, {10.0f, 10.0f}, 0, 0, false, {0, 0, 240, 180}, {}, nullptr, 1.0f, 0,
+            ContextStack<KeyContext>::borrow(backing_ctx), nullptr, {0, 0, 240, 180},
+            ContextStack<GroupScopeEntry>::borrow(backing_grp)
+        };
+        CHECK(pcx.context_stack.is_borrowed());
+        CHECK(pcx.group_stack.is_borrowed());
+
+        tree_el.prepaint(lt.bounds(rid), win, pcx);
+        // Borrowed stacks unwind cleanly back to depth 0 after DFS traversal
+        CHECK(backing_ctx.empty());
+        CHECK(backing_grp.empty());
+
+        const Hitbox* h_grp = hbs.find_by_id(element_id("plain-group"));
+        const Hitbox* h_ch = hbs.find_by_id(element_id("plain-child"));
+        REQUIRE(h_grp != nullptr);
+        REQUIRE(h_ch != nullptr);
+        CHECK(!h_grp->has_callbacks());
+        CHECK(!h_ch->has_callbacks());
+        CHECK(h_grp->aria_label().empty());
+        CHECK(h_grp->key_context_chain().empty());
+        CHECK(h_grp->has_pointer_handlers()); // cursor != Default
+    }
+
+    // 2) Copy-on-write isolation on Hitbox::ensure_callbacks() + RetainedView zero-clone hitbox replay
+    {
+        Hitbox a{};
+        a.id = 101;
+        a.bounds = {0, 0, 50, 20};
+        a.ensure_callbacks().aria_label = "Original";
+        const HitboxCallbacks* orig_ptr = a.shared_callbacks().get();
+        REQUIRE(orig_ptr != nullptr);
+
+        Hitbox b = a;
+        CHECK(b.shared_callbacks().get() == orig_ptr);
+        b.ensure_callbacks().aria_label = "Detached";
+        CHECK(b.shared_callbacks().get() != orig_ptr);
+        CHECK(a.aria_label() == "Original");
+        CHECK(b.aria_label() == "Detached");
+
+        int clicks = 0;
+        auto vh = win.create_view<ArenaIsolatedRetainedPanel>(&clicks);
+        auto pump_retained = [&](Vec2 pos) {
+            ElementPtr root = win.retained_view(vh).w(200.0f).h(120.0f).into_any();
+            LayoutTree lt;
+            LayoutContext lcx{lt};
+            LayoutNodeId rid = root->request_layout(kInvalidLayoutNode, lcx);
+            lt.compute(rid, {200.0f, 120.0f});
+            HitboxRegistry hbs;
+            PrepaintContext pcx{lt, hbs, pos, 0, 0, false, {0, 0, 200, 120}};
+            root->prepaint(lt.bounds(rid), win, pcx);
+            return hbs;
+        };
+
+        // Mouse outside bounds on both frames -> clean RetainedView replays cached Hitbox without cloning callbacks
+        HitboxRegistry r1 = pump_retained({-20.0f, -20.0f});
+        HitboxRegistry r2 = pump_retained({-20.0f, -20.0f});
+        const Hitbox* b1 = r1.find_by_id(element_id("retained-action-btn"));
+        const Hitbox* b2 = r2.find_by_id(element_id("retained-action-btn"));
+        REQUIRE(b1 != nullptr);
+        REQUIRE(b2 != nullptr);
+        REQUIRE(b1->shared_callbacks() != nullptr);
+        CHECK(b1->shared_callbacks().get() == b2->shared_callbacks().get());
+    }
+
+    // 3) O(1) HitboxRegistry::find_by_id across 2,048 insertions (vector growth) + duplicate-ID first-wins rule
+    {
+        HitboxRegistry reg;
+        for (uint64_t i = 1; i <= 2048; ++i) {
+            Hitbox hb{};
+            hb.id = i * 17ull;
+            hb.bounds = {static_cast<float>(i), 0.0f, 10.0f, 10.0f};
+            reg.insert(std::move(hb));
+        }
+        // Duplicate ID preserves first inserted entry
+        Hitbox dup{};
+        dup.id = 17ull;
+        dup.bounds = {999.0f, 999.0f, 5.0f, 5.0f};
+        reg.insert(std::move(dup));
+
+        const Hitbox* first = reg.find_by_id(17ull);
+        REQUIRE(first != nullptr);
+        CHECK(first->bounds.x == 1.0f);
+        for (uint64_t i = 1; i <= 2048; ++i) {
+            const Hitbox* found = reg.find_by_id(i * 17ull);
+            REQUIRE(found != nullptr);
+            CHECK(found->bounds.x == static_cast<float>(i));
+        }
+        CHECK(reg.find_by_id(0) == nullptr);
+        CHECK(reg.find_by_id(99999999ull) == nullptr);
+        reg.clear();
+        CHECK(reg.find_by_id(17ull) == nullptr);
+    }
+
+    // 4) ContextStack value-copy isolation vs borrowed DFS + DeferredElement post-unwind stack snapshot preservation
+    {
+        std::vector<KeyContext> backing_ctx;
+        std::vector<GroupScopeEntry> backing_grp;
+        backing_ctx.reserve(16);
+        backing_grp.reserve(16);
+        const KeyContext* initial_ctx_data = backing_ctx.data();
+
+        auto root = div()
+            .id("outer-scope")
+            .key_context("Studio")
+            .group("toolbar")
+            .size(240.0f, 180.0f)
+            .child(
+                div()
+                    .id("inner-scope")
+                    .key_context("BrushTool")
+                    .w(60.0f)
+                    .h(40.0f)
+                    .child(
+                        deferred(
+                            div()
+                                .id("deferred-popup-item")
+                                .w(80.0f)
+                                .h(28.0f)
+                                .bg(rgb(0x222222))
+                                .group_hover_bg("toolbar", rgb(0x33CC77))
+                                .key_context("PopupMenu"),
+                            5
+                        ).offset({40.0f, 40.0f})
+                    )
+            )
+            .child(
+                virtual_list(50, 16.0f, 0.0f, [](size_t idx, Window&) -> ElementPtr {
+                    return div()
+                        .id(0x9000ull + idx)
+                        .key_context("LayerRow")
+                        .w_full()
+                        .h(16.0f)
+                        .into_any();
+                }).w(100.0f).h(48.0f)
+            );
+
+        LayoutTree lt;
+        LayoutContext lcx{lt};
+        LayoutNodeId rid = root.request_layout(kInvalidLayoutNode, lcx);
+        lt.compute(rid, {240.0f, 180.0f});
+
+        HitboxRegistry hbs;
+        DeferredOverlayQueue dq;
+        Rect vp{0.0f, 0.0f, 240.0f, 180.0f};
+        PrepaintContext pcx{
+            lt, hbs, {10.0f, 10.0f}, 0, 0, false, vp, {}, nullptr, 1.0f, 0,
+            ContextStack<KeyContext>::borrow(backing_ctx), &dq, vp,
+            ContextStack<GroupScopeEntry>::borrow(backing_grp)
+        };
+
+        // Explicit value copy of PrepaintContext detaches into isolated owned storage
+        pcx.context_stack.push_back(KeyContext("RootSeed"));
+        PrepaintContext detached_copy = pcx;
+        CHECK(!detached_copy.context_stack.is_borrowed());
+        detached_copy.context_stack.push_back(KeyContext("DetachedOnly"));
+        CHECK(pcx.context_stack.size() == 1);
+        pcx.context_stack.pop_back();
+
+        root.prepaint(lt.bounds(rid), win, pcx);
+        // Base DFS unwound completely before deferred overlays flush, reusing pre-reserved backing buffer
+        CHECK(backing_ctx.empty());
+        CHECK(backing_grp.empty());
+        CHECK(backing_ctx.data() == initial_ctx_data);
+
+        pcx.flush_deferred(win);
+        hbs.resolve_hover({10.0f, 10.0f}, 0); // Hovering inside outer-scope ("toolbar" group)
+
+        const Hitbox* popup_hb = hbs.find_by_id(element_id("deferred-popup-item"));
+        REQUIRE(popup_hb != nullptr);
+        REQUIRE(popup_hb->key_context_chain().size() == 3);
+        CHECK(popup_hb->key_context_chain()[0] == "Studio");
+        CHECK(popup_hb->key_context_chain()[1] == "BrushTool");
+        CHECK(popup_hb->key_context_chain()[2] == "PopupMenu");
+
+        const Hitbox* row_hb = hbs.find_by_id(0x9000ull);
+        REQUIRE(row_hb != nullptr);
+        REQUIRE(row_hb->key_context_chain().size() == 2);
+        CHECK(row_hb->key_context_chain()[0] == "Studio");
+        CHECK(row_hb->key_context_chain()[1] == "LayerRow");
+
+        Scene sc;
+        sc.clear(vp);
+        PaintContext paint_cx{
+            lt, backend.gpu(), 1.0f, {10.0f, 10.0f}, 0.016f, nullptr, nullptr, {}, &hbs, &dq, 0,
+            nullptr, nullptr, ContextStack<GroupScopeEntry>::borrow(backing_grp)
+        };
+        root.paint(lt.bounds(rid), sc, paint_cx);
+        CHECK(backing_grp.empty());
+        paint_cx.flush_deferred(sc);
+        backend.invalidate_all();
+        backend.render(sc, rgb(0x000000), 1.0f);
+        // Deferred popup inherited ancestor `group("toolbar")` snapshot even after base tree unwound!
+        CHECK(backend.pixel_bgra(50, 50) == 0xFF33CC77u);
+    }
 }

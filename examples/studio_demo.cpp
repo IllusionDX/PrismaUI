@@ -356,7 +356,8 @@ int run_studio_demo(PreferredBackend preferred) {
                                 hb.id = kIdCanvas;
                                 hb.bounds = bounds;
                                 hb.cursor = st.panning ? CursorKind::Hand : CursorKind::Crosshair;
-                                hb.on_mouse_down = [&, bounds](MouseDownEvent& e) {
+                                HitboxCallbacks& hcb = hb.ensure_callbacks();
+                                hcb.on_mouse_down = [&, bounds](MouseDownEvent& e) {
                                     if (e.button == MouseButton::Right) {
                                         menu_open = true;
                                         menu_anchor = e.position;
@@ -374,7 +375,7 @@ int run_studio_demo(PreferredBackend preferred) {
                                         st.dab(w.gpu(), dx, dy, dx, dy);
                                     }
                                 };
-                                hb.on_mouse_move = [&, bounds](MouseMoveEvent& e) {
+                                hcb.on_mouse_move = [&, bounds](MouseMoveEvent& e) {
                                     if (st.panning) {
                                         if (!e.middle_down) { st.panning = false; return; }
                                         st.pan = st.pan + e.delta;
@@ -386,11 +387,11 @@ int run_studio_demo(PreferredBackend preferred) {
                                         st.last_doc = {dx, dy};
                                     }
                                 };
-                                hb.on_mouse_up = [&](MouseUpEvent&) {
+                                hcb.on_mouse_up = [&](MouseUpEvent&) {
                                     st.painting = false;
                                     st.panning = false;
                                 };
-                                hb.on_mouse_wheel = [&, bounds](MouseWheelEvent& e) {
+                                hcb.on_mouse_wheel = [&, bounds](MouseWheelEvent& e) {
                                     float old_zoom = st.zoom;
                                     float factor = e.delta_y > 0.0f ? 1.15f : (1.0f / 1.15f);
                                     st.zoom = std::clamp(st.zoom * factor, 0.1f, 16.0f);

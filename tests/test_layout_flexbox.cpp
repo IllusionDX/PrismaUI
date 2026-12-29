@@ -105,7 +105,7 @@ TEST_CASE("Absolute clamping, dismiss overlays and keyboard primitives", "[layou
     const Hitbox* dh = hitboxes.top_dismiss_hit();
     REQUIRE(dh != nullptr);
     CHECK(dh->id == element_id("backdrop"));
-    dh->on_dismiss();
+    dh->callbacks().on_dismiss();
     CHECK(dismiss_count == 1);
 
     // 3) Low-level on_key and on_text_input primitives on Div work for userland editors
@@ -114,11 +114,11 @@ TEST_CASE("Absolute clamping, dismiss overlays and keyboard primitives", "[layou
     REQUIRE(ed->role == Role::TextBox);
     CHECK(ed->tab_stop);
     KeyEvent ke{key::Backspace, true, {}};
-    ed->on_key(ke, win);
+    ed->callbacks().on_key(ke, win);
     REQUIRE(ke.handled);
     CHECK(last_key == key::Backspace);
     TextInputEvent te{0x00F1u, false}; // 'ñ'
-    ed->on_text_input(te, win);
+    ed->callbacks().on_text_input(te, win);
     REQUIRE(te.handled);
     CHECK(last_cp == 0x00F1u);
 }
@@ -261,9 +261,9 @@ TEST_CASE("Flexbox wrap, VirtualList, Portal overlays and drag-and-drop", "[layo
         // Row 50001 is at y = [20..40); clicking at (50, 30) hits row 50001!
         const Hitbox* row_hit = hb.top_hit({50, 30});
         REQUIRE(row_hit != nullptr);
-        CHECK(static_cast<bool>(row_hit->on_click));
+        CHECK(static_cast<bool>(row_hit->callbacks().on_click));
         ClickEvent cev{{50, 30}, {}, false, 1};
-        row_hit->on_click(cev, win);
+        row_hit->callbacks().on_click(cev, win);
         CHECK(clicked_row == 50001);
 
         Scene sc;
@@ -341,7 +341,7 @@ TEST_CASE("Flexbox wrap, VirtualList, Portal overlays and drag-and-drop", "[layo
         REQUIRE(top != nullptr);
         CHECK(top->id == element_id("portal-menu"));
         ClickEvent cev{{120, 50}, {}, false, 1};
-        top->on_click(cev, win);
+        top->callbacks().on_click(cev, win);
         CHECK(menu_clicked);
 
         Scene sc;

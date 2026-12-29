@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <type_traits>
 #include <utility>
+#include <vector>
 #include "prismaui/ui/app.h"
 #include "prismaui/ui/element.h"
 
@@ -119,62 +120,114 @@ public:
         tree_shift_ = {placed_bounds_.x - raw.x, placed_bounds_.y - raw.y};
         const Rect full_vp_clip{0.0f, 0.0f, vp.width, vp.height};
         const uint64_t inherited_parent_hb = cx.parent_hitbox_id;
-        const std::vector<KeyContext> inherited_ctx_stack = cx.context_stack;
-        const std::vector<GroupScopeEntry> inherited_group_stack = cx.group_stack;
-
-        auto run_prepaint = [this, full_vp_clip, inherited_parent_hb, inherited_ctx_stack, inherited_group_stack](
-                                Window& w, PrepaintContext& root_cx) {
-            PrepaintContext ocx{
-                overlay_tree_,
-                root_cx.hitboxes,
-                root_cx.mouse_pos,
-                root_cx.captured_id,
-                root_cx.focused_id,
-                root_cx.focus_visible,
-                full_vp_clip,
-                tree_shift_,
-                root_cx.glyphs,
-                root_cx.dpi_scale,
-                inherited_parent_hb,
-                inherited_ctx_stack,
-                root_cx.deferred_queue,
-                full_vp_clip,
-                inherited_group_stack
-            };
-            child_->prepaint(placed_bounds_, w, ocx);
-        };
-
-        auto run_paint = [this, inherited_group_stack](Scene& scene, PaintContext& root_cx) {
-            PaintContext ocx{
-                overlay_tree_,
-                root_cx.gpu,
-                root_cx.dpi_scale,
-                root_cx.mouse_pos,
-                root_cx.dt,
-                root_cx.transitions,
-                root_cx.glyphs,
-                tree_shift_,
-                root_cx.hitboxes,
-                root_cx.deferred_queue,
-                root_cx.active_drop_target_id,
-                root_cx.vectors,
-                root_cx.images,
-                inherited_group_stack
-            };
-            child_->paint(placed_bounds_, scene, ocx);
-        };
 
         if (cx.deferred_queue) {
             executed_inline_ = false;
+            // Snapshot ancestor stacks by value because deferred overlays flush after the base UI
+            // tree has unwound its borrowed DFS stack buffers.
+            std::vector<KeyContext> inherited_ctx_stack = cx.context_stack.to_vector();
+            std::vector<GroupScopeEntry> inherited_group_stack = cx.group_stack.to_vector();
+
+            auto run_prepaint = [this,
+                                 full_vp_clip,
+                                 inherited_parent_hb,
+                                 ctx_buf = std::move(inherited_ctx_stack),
+                                 grp_buf = inherited_group_stack](
+                                    Window& w, PrepaintContext& root_cx) mutable {
+                const size_t base_ctx_depth = ctx_buf.size();
+                const size_t base_grp_depth = grp_buf.size();
+                PrepaintContext ocx{
+                    overlay_tree_,
+                    root_cx.hitboxes,
+                    root_cx.mouse_pos,
+                    root_cx.captured_id,
+                    root_cx.focused_id,
+                    root_cx.focus_visible,
+                    full_vp_clip,
+                    tree_shift_,
+                    root_cx.glyphs,
+                    root_cx.dpi_scale,
+                    inherited_parent_hb,
+                    ContextStack<KeyContext>::borrow(ctx_buf),
+                    root_cx.deferred_queue,
+                    full_vp_clip,
+                    ContextStack<GroupScopeEntry>::borrow(grp_buf)
+                };
+                child_->prepaint(placed_bounds_, w, ocx);
+                ctx_buf.resize(base_ctx_depth);
+                grp_buf.resize(base_grp_depth);
+            };
+
+            auto run_paint = [this, grp_buf = std::move(inherited_group_stack)](
+                                 Scene& scene, PaintContext& root_cx) mutable {
+                const size_t base_grp_depth = grp_buf.size();
+                PaintContext ocx{
+                    overlay_tree_,
+                    root_cx.gpu,
+                    root_cx.dpi_scale,
+                    root_cx.mouse_pos,
+                    root_cx.dt,
+                    root_cx.transitions,
+                    root_cx.glyphs,
+                    tree_shift_,
+                    root_cx.hitboxes,
+                    root_cx.deferred_queue,
+                    root_cx.active_drop_target_id,
+                    root_cx.vectors,
+                    root_cx.images,
+                    ContextStack<GroupScopeEntry>::borrow(grp_buf)
+                };
+                child_->paint(placed_bounds_, scene, ocx);
+                grp_buf.resize(base_grp_depth);
+            };
+
             cx.deferred_queue->enqueue(priority_, std::move(run_prepaint), std::move(run_paint));
         } else {
             executed_inline_ = true;
-            run_prepaint(window, cx);
+            const size_t saved_ctx_depth = cx.context_stack.size();
+            const size_t saved_grp_depth = cx.group_stack.size();
+            struct InlinePrepaintGuard {
+                PrepaintContext& cx;
+                size_t ctx_depth;
+                size_t grp_depth;
+                ~InlinePrepaintGuard() noexcept {
+                    cx.context_stack.truncate(ctx_depth);
+                    cx.group_stack.truncate(grp_depth);
+                }
+            } guard{cx, saved_ctx_depth, saved_grp_depth};
+
+            PrepaintContext ocx{
+                overlay_tree_,
+                cx.hitboxes,
+                cx.mouse_pos,
+                cx.captured_id,
+                cx.focused_id,
+                cx.focus_visible,
+                full_vp_clip,
+                tree_shift_,
+                cx.glyphs,
+                cx.dpi_scale,
+                inherited_parent_hb,
+                cx.context_stack.borrow(),
+                cx.deferred_queue,
+                full_vp_clip,
+                cx.group_stack.borrow()
+            };
+            child_->prepaint(placed_bounds_, window, ocx);
         }
     }
 
     void paint(Rect /*bounds*/, Scene& scene, PaintContext& cx) override {
         if (!child_ || !executed_inline_) return;
+        const size_t saved_grp_depth = cx.group_stack.size();
+        struct InlinePaintGuard {
+            PaintContext& cx;
+            size_t grp_depth;
+            ~InlinePaintGuard() noexcept {
+                cx.group_stack.truncate(grp_depth);
+            }
+        } guard{cx, saved_grp_depth};
+
         PaintContext ocx{
             overlay_tree_,
             cx.gpu,
@@ -189,7 +242,7 @@ public:
             cx.active_drop_target_id,
             cx.vectors,
             cx.images,
-            cx.group_stack
+            cx.group_stack.borrow()
         };
         child_->paint(placed_bounds_, scene, ocx);
     }

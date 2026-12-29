@@ -40,12 +40,12 @@ std::vector<AccessibilityNode> build_accessibility_tree(const HitboxRegistry& hi
     std::vector<AccessibilityNode> flat;
     flat.reserve(all.size());
     for (const auto& hb : all) {
-        if (hb.role == Role::None && hb.aria_label.empty() && !hb.is_click_focusable()) continue;
+        if (hb.role == Role::None && hb.aria_label().empty() && !hb.is_click_focusable()) continue;
         AccessibilityNode node{};
         node.id = hb.id;
         node.parent_id = hb.parent_id;
         node.role = hb.role;
-        node.label = hb.aria_label;
+        node.label = hb.aria_label();
         node.bounds = hb.bounds;
         node.focused = (hb.id != 0 && hb.id == focused_id);
         node.tab_stop = hb.is_sequential_tab_stop();
@@ -138,6 +138,8 @@ struct UiSurface::Impl final : public Window {
     Scene scene;
     TransitionStore transitions;
     ActionRegistry actions;
+    std::vector<KeyContext> frame_context_stack;
+    std::vector<GroupScopeEntry> frame_group_stack;
 
     Impl() {
         set_async_wake_callback([this]() {
@@ -312,7 +314,7 @@ struct UiSurface::Impl final : public Window {
             return it->second;
         }
         if (const Hitbox* hb = hitboxes.find_by_id(target_id)) {
-            return hb->text_input_handler;
+            return hb->text_input_handler();
         }
         return nullptr;
     }
@@ -351,12 +353,14 @@ struct UiSurface::Impl final : public Window {
                 }
             }
             if (const Hitbox* old_hb = hitboxes.find_by_id(old_id)) {
-                if (old_hb->on_blur) old_hb->on_blur(*this);
+                auto cbs = old_hb->shared_callbacks();
+                if (cbs && cbs->on_blur) cbs->on_blur(*this);
             }
         }
         if (new_id != 0) {
             if (const Hitbox* new_hb = hitboxes.find_by_id(new_id)) {
-                if (new_hb->on_focus) new_hb->on_focus(*this);
+                auto cbs = new_hb->shared_callbacks();
+                if (cbs && cbs->on_focus) cbs->on_focus(*this);
             }
         }
         needs_redraw = true;
@@ -560,18 +564,36 @@ struct UiSurface::Impl final : public Window {
         log(LogLevel::Info, std::string("Recovered with backend: ") + renderer->gpu().backend_name());
     }
 
+    struct HitDispatchRef {
+        uint64_t id = 0;
+        std::shared_ptr<const HitboxCallbacks> anonymous_cbs{};
+    };
+
+    static HitDispatchRef snapshot_target(const Hitbox& hb) noexcept {
+        if (hb.id != 0) return {hb.id, {}};
+        return {0, hb.shared_callbacks()};
+    }
+
+    std::shared_ptr<const HitboxCallbacks> resolve_target_callbacks(const HitDispatchRef& ref) const noexcept {
+        if (ref.id != 0) {
+            const Hitbox* hb = hitboxes.find_by_id(ref.id);
+            return hb ? hb->shared_callbacks() : nullptr;
+        }
+        return ref.anonymous_cbs;
+    }
+
     std::vector<KeyContext> resolve_active_key_context_chain() const {
         if (focused_id_val != 0) {
             if (const Hitbox* fhb = hitboxes.find_by_id(focused_id_val)) {
-                if (!fhb->key_context_chain.empty()) return fhb->key_context_chain;
-                if (!fhb->key_context.empty()) return {fhb->key_context};
+                if (!fhb->key_context_chain().empty()) return fhb->key_context_chain();
+                if (!fhb->key_context().empty()) return {fhb->key_context()};
             }
         }
         std::vector<const Hitbox*> stack;
         hitboxes.hits_at(mouse_pos, stack);
         for (const Hitbox* hb : stack) {
-            if (!hb->key_context_chain.empty()) return hb->key_context_chain;
-            if (!hb->key_context.empty()) return {hb->key_context};
+            if (!hb->key_context_chain().empty()) return hb->key_context_chain();
+            if (!hb->key_context().empty()) return {hb->key_context()};
         }
         return {};
     }
@@ -655,13 +677,14 @@ struct UiSurface::Impl final : public Window {
 
             std::vector<const Hitbox*> stack;
             hitboxes.hits_at(ev.position, stack);
-            std::vector<uint64_t> stack_ids;
-            stack_ids.reserve(stack.size());
+            std::vector<HitDispatchRef> targets;
+            targets.reserve(stack.size());
             uint64_t next_focus = 0;
             for (const Hitbox* hb : stack) {
-                stack_ids.push_back(hb->id);
+                targets.push_back(snapshot_target(*hb));
+                const HitboxCallbacks& c = hb->callbacks();
                 if (ev.button == MouseButton::Left && pressed_id == 0 &&
-                    (hb->on_click || hb->on_mouse_down || hb->on_pointer || hb->is_click_focusable())) {
+                    (c.on_click || c.on_mouse_down || c.on_pointer || hb->is_click_focusable())) {
                     pressed_id = hb->id;
                 }
                 if (ev.button == MouseButton::Left && next_focus == 0 && hb->is_click_focusable() && hb->id != 0) {
@@ -669,20 +692,20 @@ struct UiSurface::Impl final : public Window {
                 }
             }
 
-            if (!stack_ids.empty()) {
+            if (!targets.empty()) {
                 ev.phase = EventPhase::Capture;
-                for (int i = static_cast<int>(stack_ids.size()) - 1; i >= 0; --i) {
-                    const Hitbox* hb = hitboxes.find_by_id(stack_ids[static_cast<size_t>(i)]);
-                    if (hb && hb->on_mouse_down_capture) {
-                        auto cb = hb->on_mouse_down_capture;
-                        cb(ev);
+                for (int i = static_cast<int>(targets.size()) - 1; i >= 0; --i) {
+                    auto cbs = resolve_target_callbacks(targets[static_cast<size_t>(i)]);
+                    if (cbs && cbs->on_mouse_down_capture) {
+                        cbs->on_mouse_down_capture(ev);
                         if (ev.handled) break;
                     }
                 }
 
-                if (!ev.handled && ev.button == MouseButton::Left) {
-                    if (const Hitbox* top_hb = hitboxes.find_by_id(stack_ids.front())) {
-                        if (top_hb->window_control == WindowControlArea::Drag && !top_hb->on_click && !top_hb->on_mouse_down) {
+                if (!ev.handled && ev.button == MouseButton::Left && targets.front().id != 0) {
+                    if (const Hitbox* top_hb = hitboxes.find_by_id(targets.front().id)) {
+                        const HitboxCallbacks& tc = top_hb->callbacks();
+                        if (top_hb->window_control == WindowControlArea::Drag && !tc.on_click && !tc.on_mouse_down) {
                             if (ev.click_count == 2) {
                                 plat->toggle_maximize();
                             } else {
@@ -694,12 +717,11 @@ struct UiSurface::Impl final : public Window {
                 }
                 if (!ev.handled) {
                     ev.phase = EventPhase::Bubble;
-                    for (uint64_t id : stack_ids) {
-                        const Hitbox* hb = hitboxes.find_by_id(id);
-                        if (!hb) continue;
-                        const bool has_click = static_cast<bool>(hb->on_click);
-                        if (hb->on_pointer) {
-                            auto ptr_cb = hb->on_pointer;
+                    for (const HitDispatchRef& ref : targets) {
+                        if (ref.id != 0 && !hitboxes.find_by_id(ref.id)) continue;
+                        auto cbs = resolve_target_callbacks(ref);
+                        const bool has_click = cbs && static_cast<bool>(cbs->on_click);
+                        if (cbs && cbs->on_pointer) {
                             PointerEvent pe{};
                             pe.pointer_id = 0;
                             pe.pointer_type = PointerType::Mouse;
@@ -712,15 +734,13 @@ struct UiSurface::Impl final : public Window {
                             pe.sample.pressure = 1.0f;
                             pe.coalesced.push_back(pe.sample);
                             pe.mods = ev.mods;
-                            ptr_cb(pe);
+                            cbs->on_pointer(pe);
                             ev.handled = pe.handled;
                         }
                         if (!ev.handled) {
-                            if (const Hitbox* hb2 = hitboxes.find_by_id(id)) {
-                                if (hb2->on_mouse_down) {
-                                    auto down_cb = hb2->on_mouse_down;
-                                    down_cb(ev);
-                                }
+                            auto cbs2 = resolve_target_callbacks(ref);
+                            if (cbs2 && cbs2->on_mouse_down) {
+                                cbs2->on_mouse_down(ev);
                             }
                         }
                         if (ev.handled || has_click) break;
@@ -749,8 +769,10 @@ struct UiSurface::Impl final : public Window {
             }
 
             if (captured_id != 0) {
-                if (const Hitbox* target = hitboxes.find_by_id(captured_id)) {
-                    if (target->on_pointer) {
+                const uint64_t cap = captured_id;
+                if (const Hitbox* target = hitboxes.find_by_id(cap)) {
+                    auto cbs = target->shared_callbacks();
+                    if (cbs && cbs->on_pointer) {
                         PointerEvent pe{};
                         pe.pointer_id = 0;
                         pe.pointer_type = PointerType::Mouse;
@@ -763,20 +785,29 @@ struct UiSurface::Impl final : public Window {
                         pe.sample.pressure = ev.left_down ? 1.0f : 0.0f;
                         pe.coalesced.push_back(pe.sample);
                         pe.mods = ev.mods;
-                        target->on_pointer(pe);
+                        cbs->on_pointer(pe);
                         ev.handled = pe.handled;
                         handler_fired = true;
                     }
-                    if (!ev.handled && target->on_mouse_move) {
-                        target->on_mouse_move(ev);
-                        handler_fired = true;
+                }
+                if (!ev.handled) {
+                    if (const Hitbox* target2 = hitboxes.find_by_id(cap)) {
+                        auto cbs2 = target2->shared_callbacks();
+                        if (cbs2 && cbs2->on_mouse_move) {
+                            cbs2->on_mouse_move(ev);
+                            handler_fired = true;
+                        }
                     }
                 }
             } else {
                 std::vector<const Hitbox*> stack;
                 hitboxes.hits_at(ev.position, stack);
-                for (const Hitbox* target : stack) {
-                    if (target->on_pointer) {
+                std::vector<HitDispatchRef> targets;
+                targets.reserve(stack.size());
+                for (const Hitbox* hb : stack) targets.push_back(snapshot_target(*hb));
+                for (const HitDispatchRef& ref : targets) {
+                    auto cbs = resolve_target_callbacks(ref);
+                    if (cbs && cbs->on_pointer) {
                         PointerEvent pe{};
                         pe.pointer_id = 0;
                         pe.pointer_type = PointerType::Mouse;
@@ -789,13 +820,16 @@ struct UiSurface::Impl final : public Window {
                         pe.sample.pressure = ev.left_down ? 1.0f : 0.0f;
                         pe.coalesced.push_back(pe.sample);
                         pe.mods = ev.mods;
-                        target->on_pointer(pe);
+                        cbs->on_pointer(pe);
                         ev.handled = pe.handled;
                         handler_fired = true;
                     }
-                    if (!ev.handled && target->on_mouse_move) {
-                        target->on_mouse_move(ev);
-                        handler_fired = true;
+                    if (!ev.handled) {
+                        auto cbs2 = resolve_target_callbacks(ref);
+                        if (cbs2 && cbs2->on_mouse_move) {
+                            cbs2->on_mouse_move(ev);
+                            handler_fired = true;
+                        }
                     }
                     if (ev.handled) break;
                 }
@@ -817,12 +851,14 @@ struct UiSurface::Impl final : public Window {
                 prev_hovered_ids = curr_hovered;
                 for (uint64_t old_id : left_ids) {
                     if (const Hitbox* h = hitboxes.find_by_id(old_id)) {
-                        if (h->on_mouse_leave) { auto cb = h->on_mouse_leave; cb(); }
+                        auto cbs = h->shared_callbacks();
+                        if (cbs && cbs->on_mouse_leave) cbs->on_mouse_leave();
                     }
                 }
                 for (uint64_t new_id : entered_ids) {
                     if (const Hitbox* h = hitboxes.find_by_id(new_id)) {
-                        if (h->on_mouse_enter) { auto cb = h->on_mouse_enter; cb(); }
+                        auto cbs = h->shared_callbacks();
+                        if (cbs && cbs->on_mouse_enter) cbs->on_mouse_enter();
                     }
                 }
             }
@@ -851,7 +887,9 @@ struct UiSurface::Impl final : public Window {
 
             const Hitbox* target = captured_id ? hitboxes.find_by_id(captured_id) : hitboxes.top_hit(ev.position);
             if (target) {
-                if (target->on_pointer) {
+                const HitDispatchRef ref = snapshot_target(*target);
+                auto cbs = resolve_target_callbacks(ref);
+                if (cbs && cbs->on_pointer) {
                     PointerEvent pe{};
                     pe.pointer_id = 0;
                     pe.pointer_type = PointerType::Mouse;
@@ -862,21 +900,28 @@ struct UiSurface::Impl final : public Window {
                     pe.sample.pressure = 0.0f;
                     pe.coalesced.push_back(pe.sample);
                     pe.mods = ev.mods;
-                    target->on_pointer(pe);
+                    cbs->on_pointer(pe);
                     ev.handled = pe.handled;
                 }
-                if (!ev.handled && target->on_mouse_up) target->on_mouse_up(ev);
+                if (!ev.handled) {
+                    auto cbs2 = resolve_target_callbacks(ref);
+                    if (cbs2 && cbs2->on_mouse_up) cbs2->on_mouse_up(ev);
+                }
             }
 
             if (ev.button == MouseButton::Left && pressed_id != 0) {
                 std::vector<const Hitbox*> stack;
                 hitboxes.hits_at(ev.position, stack);
+                std::shared_ptr<const HitboxCallbacks> click_cbs;
                 for (const Hitbox* hb : stack) {
-                    if (hb->id == pressed_id && hb->on_click) {
-                        ClickEvent ce{ev.position, ev.mods, false, std::max(1u, click_streak)};
-                        hb->on_click(ce, *this);
+                    if (hb->id == pressed_id && hb->callbacks().on_click) {
+                        click_cbs = hb->shared_callbacks();
                         break;
                     }
+                }
+                if (click_cbs && click_cbs->on_click) {
+                    ClickEvent ce{ev.position, ev.mods, false, std::max(1u, click_streak)};
+                    click_cbs->on_click(ce, *this);
                 }
             }
             if (ev.button == MouseButton::Left) {
@@ -903,15 +948,14 @@ struct UiSurface::Impl final : public Window {
             } else {
                 hitboxes.hits_at(ev.sample.position, stack);
             }
-            std::vector<uint64_t> stack_ids;
-            stack_ids.reserve(stack.size());
-            for (const Hitbox* hb : stack) stack_ids.push_back(hb->id);
+            std::vector<HitDispatchRef> targets;
+            targets.reserve(stack.size());
+            for (const Hitbox* hb : stack) targets.push_back(snapshot_target(*hb));
 
-            for (uint64_t id : stack_ids) {
-                const Hitbox* hb = hitboxes.find_by_id(id);
-                if (hb && hb->on_pointer) {
-                    auto cb = hb->on_pointer;
-                    cb(ev);
+            for (const HitDispatchRef& ref : targets) {
+                auto cbs = resolve_target_callbacks(ref);
+                if (cbs && cbs->on_pointer) {
+                    cbs->on_pointer(ev);
                     if (ev.handled) break;
                 }
             }
@@ -921,11 +965,13 @@ struct UiSurface::Impl final : public Window {
                     const uint32_t streak = update_click_streak(ev.sample.position, ev.button);
                     uint64_t next_focus = 0;
                     uint64_t next_pressed = 0;
-                    for (uint64_t id : stack_ids) {
-                        const Hitbox* hb = hitboxes.find_by_id(id);
+                    for (const HitDispatchRef& ref : targets) {
+                        if (ref.id == 0) continue;
+                        const Hitbox* hb = hitboxes.find_by_id(ref.id);
                         if (!hb) continue;
+                        const HitboxCallbacks& c = hb->callbacks();
                         if (ev.button == MouseButton::Left && next_pressed == 0 &&
-                            (hb->on_click || hb->on_mouse_down || hb->on_pointer || hb->is_click_focusable())) {
+                            (c.on_click || c.on_mouse_down || c.on_pointer || hb->is_click_focusable())) {
                             next_pressed = hb->id;
                         }
                         if (ev.button == MouseButton::Left && next_focus == 0 &&
@@ -943,18 +989,18 @@ struct UiSurface::Impl final : public Window {
                             drag_controller_.handle_mouse_down(ev.sample.position, ev.mods, hitboxes);
                         }
                         MouseDownEvent me{ev.sample.position, ev.button, ev.mods, streak, false, EventPhase::Capture};
-                        for (int i = static_cast<int>(stack_ids.size()) - 1; i >= 0; --i) {
-                            const Hitbox* hb = hitboxes.find_by_id(stack_ids[static_cast<size_t>(i)]);
-                            if (hb && hb->on_mouse_down_capture) {
-                                auto cb = hb->on_mouse_down_capture;
-                                cb(me);
+                        for (int i = static_cast<int>(targets.size()) - 1; i >= 0; --i) {
+                            auto cbs = resolve_target_callbacks(targets[static_cast<size_t>(i)]);
+                            if (cbs && cbs->on_mouse_down_capture) {
+                                cbs->on_mouse_down_capture(me);
                                 if (me.handled) break;
                             }
                         }
-                        if (!me.handled && ev.button == MouseButton::Left && !stack_ids.empty()) {
-                            if (const Hitbox* top_hb = hitboxes.find_by_id(stack_ids.front())) {
+                        if (!me.handled && ev.button == MouseButton::Left && !targets.empty() && targets.front().id != 0) {
+                            if (const Hitbox* top_hb = hitboxes.find_by_id(targets.front().id)) {
+                                const HitboxCallbacks& tc = top_hb->callbacks();
                                 if (top_hb->window_control == WindowControlArea::Drag &&
-                                    !top_hb->on_click && !top_hb->on_mouse_down) {
+                                    !tc.on_click && !tc.on_mouse_down) {
                                     if (streak == 2) plat->toggle_maximize();
                                     else plat->start_system_move();
                                     me.handled = true;
@@ -963,13 +1009,12 @@ struct UiSurface::Impl final : public Window {
                         }
                         if (!me.handled) {
                             me.phase = EventPhase::Bubble;
-                            for (uint64_t id : stack_ids) {
-                                const Hitbox* hb = hitboxes.find_by_id(id);
-                                if (!hb) continue;
-                                const bool has_click = static_cast<bool>(hb->on_click);
-                                if (hb->on_mouse_down) {
-                                    auto cb = hb->on_mouse_down;
-                                    cb(me);
+                            for (const HitDispatchRef& ref : targets) {
+                                if (ref.id != 0 && !hitboxes.find_by_id(ref.id)) continue;
+                                auto cbs = resolve_target_callbacks(ref);
+                                const bool has_click = cbs && static_cast<bool>(cbs->on_click);
+                                if (cbs && cbs->on_mouse_down) {
+                                    cbs->on_mouse_down(me);
                                 }
                                 if (me.handled || has_click) break;
                             }
@@ -993,11 +1038,10 @@ struct UiSurface::Impl final : public Window {
                         me.right_down = (ev.buttons_mask & pointer_buttons::Right) != 0;
                         me.middle_down = (ev.buttons_mask & pointer_buttons::Middle) != 0;
                         me.mods = ev.mods;
-                        for (uint64_t id : stack_ids) {
-                            const Hitbox* hb = hitboxes.find_by_id(id);
-                            if (hb && hb->on_mouse_move) {
-                                auto cb = hb->on_mouse_move;
-                                cb(me);
+                        for (const HitDispatchRef& ref : targets) {
+                            auto cbs = resolve_target_callbacks(ref);
+                            if (cbs && cbs->on_mouse_move) {
+                                cbs->on_mouse_move(me);
                                 if (me.handled) break;
                             }
                         }
@@ -1016,24 +1060,26 @@ struct UiSurface::Impl final : public Window {
                     }
                     if (!ev.handled) {
                         MouseUpEvent me{ev.sample.position, ev.button, ev.mods, false};
-                        for (uint64_t id : stack_ids) {
-                            const Hitbox* hb = hitboxes.find_by_id(id);
-                            if (hb && hb->on_mouse_up) {
-                                auto cb = hb->on_mouse_up;
-                                cb(me);
+                        for (const HitDispatchRef& ref : targets) {
+                            auto cbs = resolve_target_callbacks(ref);
+                            if (cbs && cbs->on_mouse_up) {
+                                cbs->on_mouse_up(me);
                                 if (me.handled) break;
                             }
                         }
                         if (ev.action == PointerAction::Up && ev.button == MouseButton::Left && pressed_id != 0) {
                             std::vector<const Hitbox*> release_stack;
                             hitboxes.hits_at(ev.sample.position, release_stack);
+                            std::shared_ptr<const HitboxCallbacks> click_cbs;
                             for (const Hitbox* hb : release_stack) {
-                                if (hb->id == pressed_id && hb->on_click) {
-                                    auto cb = hb->on_click;
-                                    ClickEvent ce{ev.sample.position, ev.mods, false, std::max(1u, click_streak)};
-                                    cb(ce, *this);
+                                if (hb->id == pressed_id && hb->callbacks().on_click) {
+                                    click_cbs = hb->shared_callbacks();
                                     break;
                                 }
+                            }
+                            if (click_cbs && click_cbs->on_click) {
+                                ClickEvent ce{ev.sample.position, ev.mods, false, std::max(1u, click_streak)};
+                                click_cbs->on_click(ce, *this);
                             }
                         }
                     }
@@ -1058,12 +1104,14 @@ struct UiSurface::Impl final : public Window {
                     prev_hovered_ids = curr_hovered;
                     for (uint64_t old_id : left_ids) {
                         if (const Hitbox* h = hitboxes.find_by_id(old_id)) {
-                            if (h->on_mouse_leave) { auto cb = h->on_mouse_leave; cb(); }
+                            auto cbs = h->shared_callbacks();
+                            if (cbs && cbs->on_mouse_leave) cbs->on_mouse_leave();
                         }
                     }
                     for (uint64_t new_id : entered_ids) {
                         if (const Hitbox* h = hitboxes.find_by_id(new_id)) {
-                            if (h->on_mouse_enter) { auto cb = h->on_mouse_enter; cb(); }
+                            auto cbs = h->shared_callbacks();
+                            if (cbs && cbs->on_mouse_enter) cbs->on_mouse_enter();
                         }
                     }
                 }
@@ -1083,21 +1131,26 @@ struct UiSurface::Impl final : public Window {
             hitboxes.hits_at(ev.position, stack);
             if (stack.empty()) return;
 
+            std::vector<HitDispatchRef> targets;
+            targets.reserve(stack.size());
+            for (const Hitbox* hb : stack) targets.push_back(snapshot_target(*hb));
+
             bool fired = false;
             ev.phase = EventPhase::Capture;
-            for (int i = static_cast<int>(stack.size()) - 1; i >= 0; --i) {
-                const Hitbox* hb = stack[static_cast<size_t>(i)];
-                if (hb->on_mouse_wheel_capture) {
-                    hb->on_mouse_wheel_capture(ev);
+            for (int i = static_cast<int>(targets.size()) - 1; i >= 0; --i) {
+                auto cbs = resolve_target_callbacks(targets[static_cast<size_t>(i)]);
+                if (cbs && cbs->on_mouse_wheel_capture) {
+                    cbs->on_mouse_wheel_capture(ev);
                     fired = true;
                     if (ev.handled) break;
                 }
             }
             if (!ev.handled) {
                 ev.phase = EventPhase::Bubble;
-                for (const Hitbox* hb : stack) {
-                    if (hb->on_mouse_wheel) {
-                        hb->on_mouse_wheel(ev);
+                for (const HitDispatchRef& ref : targets) {
+                    auto cbs = resolve_target_callbacks(ref);
+                    if (cbs && cbs->on_mouse_wheel) {
+                        cbs->on_mouse_wheel(ev);
                         fired = true;
                         if (ev.handled) break;
                     }
@@ -1118,21 +1171,29 @@ struct UiSurface::Impl final : public Window {
                 }
                 if (!actions.has_pending_chords()) {
                     if (const Hitbox* dh = hitboxes.top_dismiss_hit()) {
-                        dh->on_dismiss();
-                        needs_redraw = true;
-                        if (plat->is_embedded()) plat->invalidate();
-                        return;
+                        auto cbs = dh->shared_callbacks();
+                        if (cbs && cbs->on_dismiss) {
+                            cbs->on_dismiss();
+                            needs_redraw = true;
+                            if (plat->is_embedded()) plat->invalidate();
+                            return;
+                        }
                     }
                 }
             }
             if (focused_id_val != 0) {
                 std::vector<const Hitbox*> chain;
                 hitboxes.ancestor_chain(focused_id_val, chain);
+                std::vector<uint64_t> chain_ids;
+                chain_ids.reserve(chain.size());
+                for (const Hitbox* hb : chain) chain_ids.push_back(hb->id);
 
                 ev.phase = EventPhase::Capture;
-                for (size_t i = 0; i < chain.size(); ++i) {
-                    if (chain[i]->on_key_capture) {
-                        chain[i]->on_key_capture(ev, *this);
+                for (uint64_t id : chain_ids) {
+                    const Hitbox* hb = hitboxes.find_by_id(id);
+                    auto cbs = hb ? hb->shared_callbacks() : nullptr;
+                    if (cbs && cbs->on_key_capture) {
+                        cbs->on_key_capture(ev, *this);
                         if (ev.handled) {
                             needs_redraw = true;
                             if (plat->is_embedded()) plat->invalidate();
@@ -1142,10 +1203,11 @@ struct UiSurface::Impl final : public Window {
                 }
 
                 ev.phase = EventPhase::Bubble;
-                for (int i = static_cast<int>(chain.size()) - 1; i >= 0; --i) {
-                    const Hitbox* hb = chain[static_cast<size_t>(i)];
-                    if (hb->on_key) {
-                        hb->on_key(ev, *this);
+                for (int i = static_cast<int>(chain_ids.size()) - 1; i >= 0; --i) {
+                    const Hitbox* hb = hitboxes.find_by_id(chain_ids[static_cast<size_t>(i)]);
+                    auto cbs = hb ? hb->shared_callbacks() : nullptr;
+                    if (cbs && cbs->on_key) {
+                        cbs->on_key(ev, *this);
                         if (ev.handled) {
                             needs_redraw = true;
                             if (plat->is_embedded()) plat->invalidate();
@@ -1168,9 +1230,10 @@ struct UiSurface::Impl final : public Window {
             }
             if ((ev.key_code == key::Enter || ev.key_code == key::Space) && focused_id_val != 0) {
                 if (const Hitbox* hb = hitboxes.find_by_id(focused_id_val)) {
-                    if (hb->on_click) {
+                    auto cbs = hb->shared_callbacks();
+                    if (cbs && cbs->on_click) {
                         ClickEvent ce{{hb->bounds.x, hb->bounds.y}, ev.mods, true, 1};
-                        hb->on_click(ce, *this);
+                        cbs->on_click(ce, *this);
                         needs_redraw = true;
                         if (plat->is_embedded()) plat->invalidate();
                     }
@@ -1180,8 +1243,9 @@ struct UiSurface::Impl final : public Window {
         cbs.on_text_input = [this](TextInputEvent& ev) {
             if (focused_id_val != 0) {
                 if (const Hitbox* hb = hitboxes.find_by_id(focused_id_val)) {
-                    if (hb->on_text_input) {
-                        hb->on_text_input(ev, *this);
+                    auto cbs = hb->shared_callbacks();
+                    if (cbs && cbs->on_text_input) {
+                        cbs->on_text_input(ev, *this);
                         if (ev.handled) {
                             needs_redraw = true;
                             if (plat->is_embedded()) plat->invalidate();
@@ -1205,8 +1269,9 @@ struct UiSurface::Impl final : public Window {
         cbs.on_ime_composition = [this](ImeCompositionEvent& ev) {
             if (focused_id_val != 0) {
                 if (const Hitbox* hb = hitboxes.find_by_id(focused_id_val)) {
-                    if (hb->on_ime_composition) {
-                        hb->on_ime_composition(ev, *this);
+                    auto cbs = hb->shared_callbacks();
+                    if (cbs && cbs->on_ime_composition) {
+                        cbs->on_ime_composition(ev, *this);
                         if (ev.handled) {
                             needs_redraw = true;
                             if (plat->is_embedded()) plat->invalidate();
@@ -1335,6 +1400,8 @@ struct UiSurface::Impl final : public Window {
             hitboxes.clear();
             frame_input_handlers.clear();
             deferred_queue.clear();
+            frame_context_stack.clear();
+            frame_group_stack.clear();
             Rect vp_rect{0.0f, 0.0f, vp.width, vp.height};
             PrepaintContext pcx{
                 layout,
@@ -1348,11 +1415,14 @@ struct UiSurface::Impl final : public Window {
                 glyph_cache.get(),
                 plat->dpi_scale(),
                 0,
-                {},
+                ContextStack<KeyContext>::borrow(frame_context_stack),
                 &deferred_queue,
-                vp_rect
+                vp_rect,
+                ContextStack<GroupScopeEntry>::borrow(frame_group_stack)
             };
             root->prepaint(layout.bounds(root_id), *this, pcx);
+            frame_context_stack.clear();
+            frame_group_stack.clear();
             pcx.flush_deferred(*this);
             if (captured_id != 0 && !hitboxes.find_by_id(captured_id)) {
                 release_mouse();
@@ -1375,6 +1445,7 @@ struct UiSurface::Impl final : public Window {
 
             transitions.begin_frame();
             scene.clear(vp_rect);
+            frame_group_stack.clear();
             PaintContext paint_cx{
                 layout,
                 renderer->gpu(),
@@ -1388,9 +1459,11 @@ struct UiSurface::Impl final : public Window {
                 &deferred_queue,
                 drag_controller_.hovered_drop_target_id(),
                 vector_cache.get(),
-                image_cache_ptr.get()
+                image_cache_ptr.get(),
+                ContextStack<GroupScopeEntry>::borrow(frame_group_stack)
             };
             root->paint(layout.bounds(root_id), scene, paint_cx);
+            frame_group_stack.clear();
             paint_cx.flush_deferred(scene);
             drag_controller_.paint_ghost(scene, glyph_cache.get(), plat->dpi_scale());
             transitions.end_frame();

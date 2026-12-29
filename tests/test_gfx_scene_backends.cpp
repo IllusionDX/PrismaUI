@@ -570,9 +570,9 @@ TEST_CASE("Nested clips, z-order hover, source_location auto-ID and texture subr
         const Hitbox* hit = hb.top_hit({20, 20});
         REQUIRE(hit != nullptr);
         REQUIRE(hit->id != 0);
-        CHECK(static_cast<bool>(hit->on_click));
+        CHECK(static_cast<bool>(hit->callbacks().on_click));
         ClickEvent cev{{20, 20}, {}, false, 2};
-        hit->on_click(cev, win);
+        hit->callbacks().on_click(cev, win);
         REQUIRE(clicks == 1);
         CHECK(seen_clicks == 2);
     }
@@ -1023,3 +1023,108 @@ TEST_CASE("ThorVG SVG and Lottie vector asset cache", "[gfx][vector][thorvg]") {
 }
 
 
+
+TEST_CASE("Compact SceneCommand tagged union and CustomGpuDrawHandle zero-clone slice replay",
+          "[gfx][scene][memory]") {
+    CHECK(sizeof(SceneCommand) <= 256);
+
+    SoftwareBackend backend;
+    backend.resize(160, 120);
+
+    uint32_t tex_px[4] = {0xFF2080FFu, 0xFF2080FFu, 0xFF2080FFu, 0xFF2080FFu};
+    TextureDesc td{};
+    td.width = 2;
+    td.height = 2;
+    td.format = TextureFormat::Rgba8Unorm;
+    td.initial_data = tex_px;
+    td.initial_stride_bytes = 8;
+    TextureHandle tex = backend.create_texture(td);
+    REQUIRE(tex.valid());
+
+    uint8_t cpu_rgba[16] = {
+        255, 0, 0, 255,  255, 0, 0, 255,
+        255, 0, 0, 255,  255, 0, 0, 255
+    };
+    CpuFramebufferView fb_view{cpu_rgba, 2, 2, 8, AlphaMode::Premultiplied};
+
+    int custom_draws = 0;
+    Rect last_custom_bounds{};
+
+    Scene rec_scene;
+    rec_scene.clear({0, 0, 160, 120});
+    const size_t cmd_start = rec_scene.commands().size();
+    const size_t vert_start = rec_scene.mesh_vertices().size();
+    const size_t pre_start = rec_scene.pre_pass_callbacks().size();
+
+    rec_scene.push_layer(0.9f, {4, 4, 120, 90});
+    ShadowPrimitive sp{};
+    sp.bounds = {8, 8, 40, 24};
+    sp.shadow = {{0, 2}, 4.0f, 0.0f, rgb(0x000000).with_alpha(0.5f), false};
+    rec_scene.paint_shadow(sp);
+
+    QuadPrimitive qp{};
+    qp.bounds = {8, 8, 40, 24};
+    qp.background = rgb(0x3366CC);
+    qp.background_end = rgb(0x3366CC);
+    rec_scene.paint_quad(qp);
+
+    rec_scene.paint_texture({52, 8, 16, 16}, tex);
+    rec_scene.paint_msdf_icon({72, 8, 16, 16}, tex, {0, 0, 1, 1}, rgb(0xFFFFFF), 4.0f);
+    rec_scene.paint_cpu_framebuffer({92, 8, 8, 8}, fb_view);
+    rec_scene.paint_line({8, 40}, {48, 44}, rgb(0x00FF88), 2.0f);
+
+    PathBuilder tri;
+    tri.move_to({8, 52});
+    tri.line_to({28, 52});
+    tri.line_to({18, 70});
+    tri.close();
+    rec_scene.fill_path(tri, rgb(0xFFAA00));
+
+    rec_scene.paint_custom_gpu({36, 52, 30, 18}, [&](GpuContext&, Rect b_px, Rect) {
+        ++custom_draws;
+        last_custom_bounds = b_px;
+    });
+    rec_scene.pop_layer();
+
+    RecordedSceneSlice slice = rec_scene.capture_slice(cmd_start, vert_start, pre_start, {4.0f, 4.0f});
+    REQUIRE(slice.commands.size() == 10);
+
+    const CustomGpuDrawCallback* orig_custom_ptr = nullptr;
+    for (const SceneCommand& c : slice.commands) {
+        if (c.kind == PrimitiveKind::CustomGpuDraw) {
+            REQUIRE(static_cast<bool>(c.custom_draw));
+            orig_custom_ptr = c.custom_draw.shared().get();
+        }
+    }
+    REQUIRE(orig_custom_ptr != nullptr);
+
+    Scene replay_scene;
+    replay_scene.clear({0, 0, 160, 120});
+    replay_scene.replay_slice(slice, {16.0f, 12.0f}); // +12x, +8y shift
+    REQUIRE(replay_scene.commands().size() == 10);
+
+    bool verified_custom = false;
+    for (const SceneCommand& c : replay_scene.commands()) {
+        if (c.kind == PrimitiveKind::CustomGpuDraw) {
+            CHECK(c.custom_draw.shared().get() == orig_custom_ptr);
+            CHECK_NEAR(c.custom_bounds.x, 48.0f, 0.01f);
+            CHECK_NEAR(c.custom_bounds.y, 60.0f, 0.01f);
+            verified_custom = true;
+        } else if (c.kind == PrimitiveKind::Line) {
+            CHECK_NEAR(c.line.p0.x, 20.0f, 0.01f);
+            CHECK_NEAR(c.line.p0.y, 48.0f, 0.01f);
+        } else if (c.kind == PrimitiveKind::Quad) {
+            CHECK_NEAR(c.quad.bounds.x, 20.0f, 0.01f);
+            CHECK_NEAR(c.quad.bounds.y, 16.0f, 0.01f);
+        }
+    }
+    CHECK(verified_custom);
+
+    backend.invalidate_all();
+    backend.render(replay_scene, rgb(0x101014), 1.0f);
+    CHECK(custom_draws == 1);
+    CHECK_NEAR(last_custom_bounds.x, 48.0f, 0.01f);
+    CHECK_NEAR(last_custom_bounds.y, 60.0f, 0.01f);
+
+    backend.destroy_texture(tex);
+}
