@@ -108,6 +108,18 @@ using GpuPrePassCallback = std::function<void(GpuContext& gpu)>;
 
 using CustomGpuDrawCallback = std::function<void(GpuContext& gpu, Rect bounds_px, Rect clip_px)>;
 
+// Native Vulkan 1.1 handles exposed by `GpuContext::get_native_vulkan_handles()` without leaking
+// `<vulkan/vulkan.h>` into public headers, enabling zero-copy compute pipelines on the same VkDevice.
+struct NativeVulkanHandles {
+    void* instance = nullptr;               // VkInstance
+    void* physical_device = nullptr;        // VkPhysicalDevice
+    void* device = nullptr;                 // VkDevice
+    void* queue = nullptr;                  // VkQueue (GRAPHICS | COMPUTE when available)
+    uint32_t queue_family = 0;
+    void* get_instance_proc_addr = nullptr; // PFN_vkGetInstanceProcAddr
+    void* active_frame_fence = nullptr;     // VkFence submitted with active_render_encoder() during render()
+};
+
 // Shared GPU context created by the framework for a surface and lent to application code.
 class GpuContext {
 public:
@@ -128,6 +140,17 @@ public:
     // Active command buffer or render encoder during `GpuPrePassCallback` and `CustomGpuDraw`
     // (`VkCommandBuffer` on Vulkan, `ID3D11DeviceContext*` on D3D11, `id<MTLRenderCommandEncoder>` on Metal).
     virtual void* active_render_encoder() const { return native_context(); }
+
+    virtual bool get_native_vulkan_handles(NativeVulkanHandles& out) const {
+        (void)out;
+        return false;
+    }
+
+    // Registers a callback invoked immediately before the underlying GPU device is destroyed
+    // (after waiting for GPU idle), so external compute engines sharing this device can tear down safely.
+    virtual void add_device_teardown_callback(std::function<void()> cb) {
+        (void)cb;
+    }
 
     virtual std::shared_ptr<SharedGpuDevice> shared_device() const { return nullptr; }
 

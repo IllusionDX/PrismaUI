@@ -139,6 +139,10 @@ VulkanBackend::SharedVulkanState::~SharedVulkanState() {
     if (device && vk && vk->vkDeviceWaitIdle) {
         vk->vkDeviceWaitIdle(device);
     }
+    for (auto it = teardown_callbacks.rbegin(); it != teardown_callbacks.rend(); ++it) {
+        if (*it) (*it)();
+    }
+    teardown_callbacks.clear();
     if (device && vk) {
         for (auto& kv : textures) {
             auto& e = kv.second;
@@ -364,6 +368,7 @@ bool VulkanBackend::pick_device_and_create(bool require_swapchain) {
             else if (props.deviceType == vk::VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) score = 80;
             else if (props.deviceType == vk::VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU) score = 50;
             else if (props.deviceType == vk::VK_PHYSICAL_DEVICE_TYPE_CPU) score = 20;
+            if (qfs[i].queueFlags & vk::kVK_QUEUE_COMPUTE_BIT) score += 10;
 
             if (score > best_score) {
                 best_score = score;
@@ -371,7 +376,6 @@ bool VulkanBackend::pick_device_and_create(bool require_swapchain) {
                 chosen_qf = i;
                 chosen_name = props.deviceName;
             }
-            break;
         }
     }
 
@@ -1510,17 +1514,19 @@ void VulkanBackend::render(const Scene& scene, Color clear_color, float dpi_scal
     std::vector<ActiveL> active_l;
     const auto& scene_mesh = scene.mesh_vertices();
 
-    auto append_tex_quad = [&](const ClipStatePx& cs, vk::VkDescriptorSet ds, bool is_msdf,
-                               float x, float y, float w, float h,
-                               float u0, float v0, float u1, float v1,
-                               const float tint[4], const float params[4]) {
-        const float x1 = x + w, y1 = y + h;
-        const float xy[6][2] = {{x, y}, {x1, y}, {x, y1}, {x1, y}, {x1, y1}, {x, y1}};
+    auto append_tex_quad_pts = [&](const ClipStatePx& cs, vk::VkDescriptorSet ds, bool is_msdf,
+                                   const float xy[4][2],
+                                   float u0, float v0, float u1, float v1,
+                                   const float tint[4], const float params[4]) {
+        const float tri_xy[6][2] = {
+            {xy[0][0], xy[0][1]}, {xy[1][0], xy[1][1]}, {xy[3][0], xy[3][1]},
+            {xy[1][0], xy[1][1]}, {xy[2][0], xy[2][1]}, {xy[3][0], xy[3][1]}
+        };
         const float uv[6][2] = {{u0, v0}, {u1, v0}, {u0, v1}, {u1, v0}, {u1, v1}, {u0, v1}};
         TexVertex tv[6]{};
         for (int i = 0; i < 6; ++i) {
-            tv[i].pos[0] = xy[i][0]; tv[i].pos[1] = xy[i][1];
-            tv[i].uv[0] = uv[i][0];  tv[i].uv[1] = uv[i][1];
+            tv[i].pos[0] = tri_xy[i][0]; tv[i].pos[1] = tri_xy[i][1];
+            tv[i].uv[0] = uv[i][0];      tv[i].uv[1] = uv[i][1];
             std::memcpy(tv[i].tint, tint, sizeof(tv[i].tint));
             std::memcpy(tv[i].params, params, sizeof(tv[i].params));
         }
@@ -1541,6 +1547,15 @@ void VulkanBackend::render(const Scene& scene, Color clear_color, float dpi_scal
             op.desc_set = ds;
             ops.push_back(std::move(op));
         }
+    };
+
+    auto append_tex_quad = [&](const ClipStatePx& cs, vk::VkDescriptorSet ds, bool is_msdf,
+                               float x, float y, float w, float h,
+                               float u0, float v0, float u1, float v1,
+                               const float tint[4], const float params[4]) {
+        const float x1 = x + w, y1 = y + h;
+        const float xy[4][2] = {{x, y}, {x1, y}, {x1, y1}, {x, y1}};
+        append_tex_quad_pts(cs, ds, is_msdf, xy, u0, v0, u1, v1, tint, params);
     };
 
     for (const auto& cmd : scene.commands()) {
@@ -1700,11 +1715,23 @@ void VulkanBackend::render(const Scene& scene, Color clear_color, float dpi_scal
                 float tint[4] = {tq.tint.r, tq.tint.g, tq.tint.b, tq.tint.a};
                 float mode = (tq.alpha_mode == AlphaMode::Premultiplied) ? 2.0f : 0.0f;
                 float params[4] = {0, 0, 0, mode};
-                append_tex_quad(cs, ds, false,
-                                tq.bounds.x * dpi_scale, tq.bounds.y * dpi_scale,
-                                tq.bounds.w * dpi_scale, tq.bounds.h * dpi_scale,
-                                tq.uv_rect.x, tq.uv_rect.y, tq.uv_rect.right(), tq.uv_rect.bottom(),
-                                tint, params);
+                if (tq.has_quad_pts) {
+                    const float xy[4][2] = {
+                        {tq.quad_pts[0].x * dpi_scale, tq.quad_pts[0].y * dpi_scale},
+                        {tq.quad_pts[1].x * dpi_scale, tq.quad_pts[1].y * dpi_scale},
+                        {tq.quad_pts[2].x * dpi_scale, tq.quad_pts[2].y * dpi_scale},
+                        {tq.quad_pts[3].x * dpi_scale, tq.quad_pts[3].y * dpi_scale}
+                    };
+                    append_tex_quad_pts(cs, ds, false, xy,
+                                        tq.uv_rect.x, tq.uv_rect.y, tq.uv_rect.right(), tq.uv_rect.bottom(),
+                                        tint, params);
+                } else {
+                    append_tex_quad(cs, ds, false,
+                                    tq.bounds.x * dpi_scale, tq.bounds.y * dpi_scale,
+                                    tq.bounds.w * dpi_scale, tq.bounds.h * dpi_scale,
+                                    tq.uv_rect.x, tq.uv_rect.y, tq.uv_rect.right(), tq.uv_rect.bottom(),
+                                    tint, params);
+                }
             }
         } else if (cmd.kind == PrimitiveKind::CpuFramebuffer) {
             if (!cpu_upload_tex_.valid()) continue;
@@ -1833,6 +1860,7 @@ void VulkanBackend::render(const Scene& scene, Color clear_color, float dpi_scal
     cbbi.flags = vk::kVK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     vk_->vkBeginCommandBuffer(slot.cmd, &cbbi);
     active_cmd_ = slot.cmd;
+    active_fence_ = slot.in_flight;
 
     if (!scene.pre_pass_callbacks().empty()) {
         // Execute application compute dispatches and offscreen render passes before opening the UI render pass,
@@ -2003,6 +2031,7 @@ void VulkanBackend::render(const Scene& scene, Color clear_color, float dpi_scal
         0, 0, nullptr, 0, nullptr, 1, &final_bar);
 
     active_cmd_ = nullptr;
+    active_fence_ = 0;
     vk_->vkEndCommandBuffer(slot.cmd);
 
     vk::VkFlags wait_stage = vk::kVK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
@@ -2415,6 +2444,24 @@ TextureHandle VulkanBackend::import_native_texture(const NativeTextureImportDesc
 
 void VulkanBackend::release_imported_texture(TextureHandle& tex) {
     destroy_texture(tex);
+}
+
+bool VulkanBackend::get_native_vulkan_handles(NativeVulkanHandles& out) const {
+    if (!instance_ || !phys_dev_ || !device_ || !queue_ || !vk_) return false;
+    out.instance = instance_;
+    out.physical_device = phys_dev_;
+    out.device = device_;
+    out.queue = queue_;
+    out.queue_family = queue_family_;
+    out.get_instance_proc_addr = reinterpret_cast<void*>(vk_->vkGetInstanceProcAddr);
+    out.active_frame_fence = reinterpret_cast<void*>(static_cast<uintptr_t>(active_fence_));
+    return true;
+}
+
+void VulkanBackend::add_device_teardown_callback(std::function<void()> cb) {
+    if (shared_ && cb) {
+        shared_->teardown_callbacks.push_back(std::move(cb));
+    }
 }
 
 void* VulkanBackend::native_texture_resource(TextureHandle tex) const {

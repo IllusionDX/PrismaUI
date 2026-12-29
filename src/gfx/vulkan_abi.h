@@ -243,6 +243,7 @@ enum VkPhysicalDeviceType : int32_t {
 
 // Bitmask constants
 constexpr VkFlags kVK_QUEUE_GRAPHICS_BIT = 0x00000001u;
+constexpr VkFlags kVK_QUEUE_COMPUTE_BIT  = 0x00000002u;
 constexpr VkFlags kVK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT = 0x00000001u;
 constexpr VkFlags kVK_MEMORY_PROPERTY_HOST_VISIBLE_BIT = 0x00000002u;
 constexpr VkFlags kVK_MEMORY_PROPERTY_HOST_COHERENT_BIT = 0x00000004u;

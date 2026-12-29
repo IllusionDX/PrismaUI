@@ -77,6 +77,8 @@ struct TextureQuadPrimitive {
     Corners corner_radii{};
     bool nearest_filter = false;
     AlphaMode alpha_mode = AlphaMode::Straight;
+    bool has_quad_pts = false;
+    Vec2 quad_pts[4]{}; // TL, TR, BR, BL in logical DIP when rotated/arbitrary quad
 };
 
 struct MsdfIconPrimitive {
@@ -433,9 +435,45 @@ public:
                        AlphaMode alpha_mode = AlphaMode::Straight) {
         if (current_clip().empty() || bounds.empty() || !tex.valid()) return;
         const Affine2D& xf = current_transform();
-        if (!xf.is_identity()) bounds = xf.apply_aabb(bounds);
         SceneCommand cmd = make_cmd(PrimitiveKind::TextureQuad);
-        std::construct_at(&cmd.tex_quad, TextureQuadPrimitive{bounds, uv_rect, tex, tint, {}, nearest_filter, alpha_mode});
+        if (!xf.is_axis_aligned()) {
+            const Vec2 p0 = xf.apply({bounds.x, bounds.y});
+            const Vec2 p1 = xf.apply({bounds.right(), bounds.y});
+            const Vec2 p2 = xf.apply({bounds.right(), bounds.bottom()});
+            const Vec2 p3 = xf.apply({bounds.x, bounds.bottom()});
+            const Rect aabb = xf.apply_aabb(bounds);
+            std::construct_at(&cmd.tex_quad,
+                              TextureQuadPrimitive{aabb, uv_rect, tex, tint, {}, nearest_filter, alpha_mode, true, {p0, p1, p2, p3}});
+        } else {
+            if (!xf.is_identity()) bounds = xf.apply_aabb(bounds);
+            std::construct_at(&cmd.tex_quad,
+                              TextureQuadPrimitive{bounds, uv_rect, tex, tint, {}, nearest_filter, alpha_mode, false, {}});
+        }
+        commands_.push_back(std::move(cmd));
+    }
+
+    // Paints a textured quad defined by four arbitrary corners in logical DIP (TL, TR, BR, BL).
+    void paint_texture_quad(const Vec2 pts[4], TextureHandle tex,
+                            Rect uv_rect = {0.0f, 0.0f, 1.0f, 1.0f},
+                            bool nearest_filter = false,
+                            Color tint = {1.0f, 1.0f, 1.0f, 1.0f},
+                            AlphaMode alpha_mode = AlphaMode::Straight) {
+        if (current_clip().empty() || !pts || !tex.valid()) return;
+        const Affine2D& xf = current_transform();
+        Vec2 q[4];
+        float min_x = 1e30f, min_y = 1e30f, max_x = -1e30f, max_y = -1e30f;
+        for (int i = 0; i < 4; ++i) {
+            q[i] = xf.is_identity() ? pts[i] : xf.apply(pts[i]);
+            min_x = std::min(min_x, q[i].x);
+            min_y = std::min(min_y, q[i].y);
+            max_x = std::max(max_x, q[i].x);
+            max_y = std::max(max_y, q[i].y);
+        }
+        const Rect aabb{min_x, min_y, std::max(0.0f, max_x - min_x), std::max(0.0f, max_y - min_y)};
+        if (aabb.empty()) return;
+        SceneCommand cmd = make_cmd(PrimitiveKind::TextureQuad);
+        std::construct_at(&cmd.tex_quad,
+                          TextureQuadPrimitive{aabb, uv_rect, tex, tint, {}, nearest_filter, alpha_mode, true, {q[0], q[1], q[2], q[3]}});
         commands_.push_back(std::move(cmd));
     }
 
@@ -621,7 +659,12 @@ public:
                 switch (c.kind) {
                     case PrimitiveKind::Quad:           shift_rect(c.quad.bounds); break;
                     case PrimitiveKind::Shadow:         shift_rect(c.shadow.bounds); break;
-                    case PrimitiveKind::TextureQuad:    shift_rect(c.tex_quad.bounds); break;
+                    case PrimitiveKind::TextureQuad:
+                        shift_rect(c.tex_quad.bounds);
+                        if (c.tex_quad.has_quad_pts) {
+                            for (int qi = 0; qi < 4; ++qi) c.tex_quad.quad_pts[qi] = c.tex_quad.quad_pts[qi] + delta;
+                        }
+                        break;
                     case PrimitiveKind::MsdfIcon:       shift_rect(c.msdf_icon.bounds); break;
                     case PrimitiveKind::CpuFramebuffer: shift_rect(c.cpu_fb.bounds); break;
                     case PrimitiveKind::Line:

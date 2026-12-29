@@ -61,6 +61,7 @@ public:
         std::vector<PoolTracker> desc_pools;
         uint64_t next_tex_id = 1;
         std::unordered_map<uint64_t, GpuTextureEntry> textures;
+        std::vector<std::function<void()>> teardown_callbacks;
 
         SharedVulkanState();
         ~SharedVulkanState() override;
@@ -100,6 +101,8 @@ public:
     void* native_device() const override { return device_; }
     void* native_context() const override { return queue_; }
     void* active_render_encoder() const override { return active_cmd_; }
+    bool get_native_vulkan_handles(NativeVulkanHandles& out) const override;
+    void add_device_teardown_callback(std::function<void()> cb) override;
     std::shared_ptr<SharedGpuDevice> shared_device() const override { return shared_; }
 
     TextureHandle create_rgba8_texture(int width, int height, const uint8_t* initial_rgba8) override;
@@ -247,6 +250,7 @@ private:
     vk::VkCommandPool cmd_pool_ = 0;
     FrameSlot frames_[kMaxFramesInFlight]{};
     vk::VkCommandBuffer active_cmd_ = nullptr;
+    vk::VkFence active_fence_ = 0;
 
     vk::VkRenderPass clear_render_pass_ = 0;
     vk::VkRenderPass load_render_pass_ = 0;
