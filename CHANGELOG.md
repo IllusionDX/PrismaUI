@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Steady-State Zero-Copy `ImageElement` & Heterogeneous `ImageCache` Lookup (`ImageElement`, `ImageCache`)**: Elided per-frame encoded/RGBA8 `std::vector<uint8_t>` allocations and copies on transient frame `ImageCache` hits with current-frame eviction pinning, while preserving owned payload copies on cold misses, temporary rvalues, and retained subtrees, and upgraded `ImageCache` maps/sets to allocation-free `std::string_view` heterogeneous lookup.
 
 ### Added
+- **Zero-Copy Vulkan Compute Interop & Arbitrary-Corner Texture Quads (`GpuContext`, `VulkanBackend`, `Scene`)** (`91e85b9`): Added `NativeVulkanHandles` (`VkInstance`, `VkPhysicalDevice`, `VkDevice`, `VkQueue`, `queue_family`, `vkGetInstanceProcAddr`, `active_frame_fence`), `GpuContext::get_native_vulkan_handles`, `GpuContext::add_device_teardown_callback` (invoked after `vkDeviceWaitIdle` before `vkDestroyDevice`), `VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT` queue-family preference in `VulkanBackend`, and `Scene::paint_texture_quad` / arbitrary-quad `TextureQuadPrimitive` support for hardware-accelerated rotated textures.
 - **Contribution & `CHANGELOG.md` `[Unreleased]` Policy (`CONTRIBUTING.md`, `AGENTS.md`, `CI`)**: Added `CONTRIBUTING.md`, documented mandatory `## [Unreleased]` changelog entries without premature version bumps in `AGENTS.md`, and added an automated pull-request CI check enforcing `CHANGELOG.md` `[Unreleased]` updates.
 
 ### Fixed
