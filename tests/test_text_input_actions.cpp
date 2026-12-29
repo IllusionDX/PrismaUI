@@ -1333,3 +1333,386 @@ TEST_CASE("Re-entrant UiSurface callbacks rebuilding hitboxes mid-dispatch remai
     surf.dispatch_pointer_event(pe);
     CHECK(pointer_after_rebuild == 1);
 }
+
+namespace {
+
+class RetainedCachedTextPanel final : public RetainedView {
+public:
+    std::string label = "Retained Zero-Copy Typography Headline";
+
+    ElementPtr render(Window& /*win*/) override {
+        return div()
+            .w(240.0f)
+            .h(64.0f)
+            .bg(rgb(0x14161D))
+            .child(
+                text(label)
+                    .family("TestProportionalLongFamilyNameForHeterogeneousLookup")
+                    .size(16.0f)
+                    .color(rgb(0x38BDF8))
+            )
+            .child(
+                styled_text()
+                    .family("TestProportionalLongFamilyNameForHeterogeneousLookup")
+                    .size(14.0f)
+                    .span("Gain ", TextSpanStyle{}.fg(rgb(0xCBD5E1)))
+                    .span("+2.5 dB", TextSpanStyle{}.bold().fg(rgb(0x34D399)))
+            )
+            .into_any();
+    }
+};
+
+} // namespace
+
+TEST_CASE("GlyphCache heterogeneous lookup, zero-copy TextLayout borrowing and O(1) LRU eviction", "[text][glyph_cache][lru]") {
+    SoftwareBackend backend;
+    backend.resize(320, 120);
+    HeadlessWindow win(backend);
+
+    MockFontRasterizer mock;
+    GlyphCache cache(mock, backend.gpu(), 256, 4);
+
+    // Non-SSO font family, content and ellipsis (> 64 bytes) to exercise heap-free string_view lookups
+    FontKey long_font{};
+    long_font.family = "PrismaStudioExtendedVariableDisplaySansSerifFamilyName_NonSsoBufferTest";
+    long_font.size_px = 16.0f;
+
+    const std::string long_label =
+        "Brush Engine Dynamics — Opacity Jitter, Tilt Response & Wet Mixing Layer 01";
+    const std::string long_ellipsis =
+        " ... [truncated-for-narrow-inspector-column-non-sso-ellipsis]";
+
+    const TextLayout* p1 = cache.layout_text_ptr(long_label, long_font, 1.25f);
+    REQUIRE(p1 != nullptr);
+    const int calls_after_cold = mock.rasterize_calls;
+    CHECK(calls_after_cold > 0);
+
+    // Subsequent heterogeneous lookup returns the exact same live TextLayout address with zero re-rasterization
+    const TextLayout* p2 = cache.layout_text_ptr(std::string_view(long_label), long_font, 1.25f);
+    CHECK(p2 == p1);
+    CHECK(mock.rasterize_calls == calls_after_cold);
+    CHECK(cache.measure_text(long_label, long_font, 1.25f).width == p1->size.width);
+
+    // Wrapped, elided and styled pointer APIs return stable in-cache addresses
+    const TextLayout* pw1 = cache.layout_text_wrapped_ptr(long_label, long_font, 1.0f, 140.0f);
+    const TextLayout* pw2 = cache.layout_text_wrapped_ptr(long_label, long_font, 1.0f, 140.0f);
+    REQUIRE(pw1 != nullptr);
+    CHECK(pw1 == pw2);
+
+    const TextLayout* pe1 = cache.layout_text_elided_ptr(long_label, long_font, 1.0f, 180.0f, long_ellipsis);
+    const TextLayout* pe2 = cache.layout_text_elided_ptr(long_label, long_font, 1.0f, 180.0f, long_ellipsis);
+    REQUIRE(pe1 != nullptr);
+    CHECK(pe1 == pe2);
+
+    std::vector<TextHighlight> hls = {{{0, 5}, TextSpanStyle{}.bold().fg(rgb(0xFFAA00))}};
+    const TextLayout* ps1 = cache.layout_styled_text_ptr(long_label, long_font, rgb(0xEEEEEE), hls, 1.0f);
+    const TextLayout* ps2 = cache.layout_styled_text_ptr(long_label, long_font, rgb(0xEEEEEE), hls, 1.0f);
+    REQUIRE(ps1 != nullptr);
+    CHECK(ps1 == ps2);
+
+    // TextElement::request_layout and StyledText::request_layout borrow the exact cached TextLayout without copying
+    {
+        LayoutTree tree;
+        LayoutContext lcx{tree, &cache, 1.25f};
+        TextElement te_a(long_label);
+        te_a.family(long_font.family).size(long_font.size_px);
+        TextElement te_b(long_label);
+        te_b.family(long_font.family).size(long_font.size_px);
+
+        (void)te_a.request_layout(kInvalidLayoutNode, lcx);
+        (void)te_b.request_layout(kInvalidLayoutNode, lcx);
+        CHECK(&te_a.last_layout() == p1);
+        CHECK(&te_b.last_layout() == p1);
+
+        LayoutContext lcx_1x{tree, &cache, 1.0f};
+        StyledText st_a(long_label, hls);
+        st_a.family(long_font.family).size(long_font.size_px).color(rgb(0xEEEEEE));
+        (void)st_a.request_layout(kInvalidLayoutNode, lcx_1x);
+        CHECK(&st_a.last_layout() == ps1);
+    }
+
+    // Verify strict O(1) intrusive doubly-linked LRU eviction order
+    {
+        GlyphCache lru(mock, backend.gpu(), 256, 4);
+        lru.set_max_layout_entries(4);
+        CHECK(lru.max_layout_entries() == 4u);
+
+        lru.begin_frame();
+        const TextLayout* la = lru.layout_text_ptr("Entry_A_NonSsoPadding_0123456789", long_font, 1.0f);
+        const TextLayout* lb = lru.layout_text_ptr("Entry_B_NonSsoPadding_0123456789", long_font, 1.0f);
+        const TextLayout* lc = lru.layout_text_ptr("Entry_C_NonSsoPadding_0123456789", long_font, 1.0f);
+        const TextLayout* ld = lru.layout_text_ptr("Entry_D_NonSsoPadding_0123456789", long_font, 1.0f);
+        REQUIRE(lru.cached_layout_count() == 4u);
+        CHECK(lru.layout_eviction_count() == 0u);
+        (void)lc;
+        (void)ld;
+
+        lru.begin_frame();
+        // Touch A and B so C (oldest) and D (second oldest) sit at the LRU tail
+        CHECK(lru.layout_text_ptr("Entry_A_NonSsoPadding_0123456789", long_font, 1.0f) == la);
+        CHECK(lru.layout_text_ptr("Entry_B_NonSsoPadding_0123456789", long_font, 1.0f) == lb);
+
+        // Inserting E and F must evict C and D in O(1) while keeping A and B at identical addresses
+        (void)lru.layout_text_ptr("Entry_E_NonSsoPadding_0123456789", long_font, 1.0f);
+        (void)lru.layout_text_ptr("Entry_F_NonSsoPadding_0123456789", long_font, 1.0f);
+        CHECK(lru.cached_layout_count() == 4u);
+        CHECK(lru.layout_eviction_count() == 2u);
+        CHECK(lru.layout_text_ptr("Entry_A_NonSsoPadding_0123456789", long_font, 1.0f) == la);
+        CHECK(lru.layout_text_ptr("Entry_B_NonSsoPadding_0123456789", long_font, 1.0f) == lb);
+    }
+
+    // Mid-frame raw pointer borrow safety when > max_layout_entries AND atlas page eviction fire mid-frame
+    {
+        GlyphCache torture(mock, backend.gpu(), 128, /*max_pages=*/2);
+        torture.set_max_layout_entries(4);
+
+        // Seed frame 1 so page 0/1 become evictable on frame 2
+        torture.begin_frame();
+        FontKey big_font{" TortureSans ", 30.0f, false};
+        (void)torture.layout_text("ABCDEFGHIJKLMN", big_font, 1.0f);
+
+        torture.begin_frame();
+        const std::string pinned_text = "EarlyFrameBorrowedPointerMustNeverDangleMidFrame";
+        const TextLayout* early_ptr = torture.layout_text_ptr(pinned_text, long_font, 1.0f);
+        REQUIRE(early_ptr != nullptr);
+        const size_t expected_clusters = early_ptr->clusters.size();
+
+        // Overflow both layout_cache_ (32 > 4) and the 128x128 2-page atlas within the exact same frame
+        for (int i = 0; i < 32; ++i) {
+            std::string s = "MidFrameOverflowItem_" + std::to_string(i) + "_0123456789ABCDEF";
+            (void)torture.layout_text_ptr(s, big_font, 1.0f);
+        }
+        CHECK(torture.cached_layout_count() <= 4u);
+        CHECK(torture.layout_eviction_count() >= 28u);
+
+        // `early_ptr` remains alive via `retired_frame_layouts_` until the next `begin_frame()`
+        CHECK(early_ptr->source_text == pinned_text);
+        CHECK(early_ptr->clusters.size() == expected_clusters);
+
+        torture.begin_frame();
+    }
+
+    // RetainedView::invalidate_paint() cross-frame safety after GlyphCache evicts all layout entries
+    {
+        GlyphCache rcache(mock, backend.gpu(), 256, 4);
+        rcache.set_max_layout_entries(4);
+        ViewHandle<RetainedCachedTextPanel> panel = win.create_view<RetainedCachedTextPanel>();
+
+        auto render_retained_frame = [&]() {
+            rcache.begin_frame();
+            RetainedViewElement elem = retained_view(win, panel);
+            LayoutTree ltree;
+            LayoutContext lcx{ltree, &rcache, 1.0f};
+            LayoutNodeId rid = elem.request_layout(kInvalidLayoutNode, lcx);
+            ltree.compute(rid, {240.0f, 64.0f});
+
+            HitboxRegistry hbs;
+            PrepaintContext pcx{ltree, hbs, {}, 0, 0, false, {0, 0, 240, 64}, {}, &rcache, 1.0f};
+            elem.prepaint(ltree.bounds(rid), win, pcx);
+
+            Scene scene;
+            scene.clear({0, 0, 240, 64});
+            PaintContext paint_cx{ltree, backend.gpu(), 1.0f, {}, 0.016f, nullptr, &rcache, {}, &hbs};
+            elem.paint(ltree.bounds(rid), scene, paint_cx);
+            backend.render(scene, rgb(0x000000), 1.0f);
+            CHECK(!scene.commands().empty());
+        };
+
+        render_retained_frame();
+
+        // Flush `rcache` layout entries across 10 frames of unrelated text
+        for (int f = 0; f < 10; ++f) {
+            rcache.begin_frame();
+            for (int k = 0; k < 6; ++k) {
+                (void)rcache.layout_text("EvictFiller_" + std::to_string(f * 10 + k), long_font, 1.0f);
+            }
+        }
+
+        // Paint-only invalidation re-runs `TextElement::paint` and `StyledText::paint` without `request_layout`
+        win.invalidate_view_paint(panel);
+        render_retained_frame();
+    }
+}
+
+TEST_CASE("GlyphCache R8Unorm monochrome vs Rgba8Unorm color atlas pages across Software SIMD and Vulkan 1.1", "[text][gfx][r8]") {
+    STATIC_REQUIRE(bytes_per_pixel(TextureFormat::R8Unorm) == 1);
+    STATIC_REQUIRE(bytes_per_pixel(TextureFormat::Rgba8Unorm) == 4);
+
+    // 1) Separate R8Unorm monochrome page vs Rgba8Unorm color emoji page + format-switching eviction
+    {
+        SoftwareBackend soft;
+        soft.resize(160, 64);
+        ColorGlyphMockRasterizer cm_rast;
+        GlyphCache cache(cm_rast, soft.gpu(), 128, /*max_pages=*/2);
+        FontKey fk{"ColorMix", 20.0f, false};
+
+        cache.begin_frame();
+        const CachedGlyph& g_mono = cache.get_glyph(fk, 'A', 1.0f, 0);
+        REQUIRE(g_mono.valid);
+        CHECK(!g_mono.is_color);
+        TextureHandle mono_tex = cache.atlas_texture(g_mono.page_index);
+        REQUIRE(mono_tex.valid());
+        CHECK(mono_tex.format == TextureFormat::R8Unorm);
+
+        const CachedGlyph& g_color = cache.get_glyph(fk, 0x1F525u, 1.0f, 0);
+        REQUIRE(g_color.valid);
+        CHECK(g_color.is_color);
+        CHECK(g_color.page_index != g_mono.page_index);
+        TextureHandle color_tex = cache.atlas_texture(g_color.page_index);
+        REQUIRE(color_tex.valid());
+        CHECK(color_tex.format == TextureFormat::Rgba8Unorm);
+        CHECK(cache.page_count() == 2u);
+
+        // Advance frame and overflow monochrome glyphs with max_pages=2: older Rgba8Unorm page converts cleanly to R8Unorm
+        cache.begin_frame();
+        FontKey huge_fk{"ColorMix", 36.0f, false};
+        for (uint32_t cp = 'B'; cp <= 'Z'; ++cp) {
+            (void)cache.get_glyph(huge_fk, cp, 1.0f, 0);
+        }
+        CHECK(cache.page_count() == 2u);
+        CHECK(cache.eviction_count() >= 1u);
+    }
+
+    // 2) Pixel-accurate R8Unorm monochrome glyph tinting + color glyph + unaligned 11x13 R8Unorm texture across SIMD ISAs
+    auto render_r8_scene = [](SoftwareSimdIsa isa, std::vector<uint32_t>& out_fb,
+                              uint32_t& out_mono_px, uint32_t& out_emoji_px, uint32_t& out_mask_px) {
+        SoftwareBackend soft;
+        soft.set_simd_isa(isa);
+        soft.resize(128, 64);
+
+        ColorGlyphMockRasterizer rast;
+        GlyphCache cache(rast, soft.gpu(), 128, 4);
+        FontKey fk{"SimdFont", 20.0f, false};
+
+        // Create an odd-sized 11x13 R8Unorm coverage texture with 50% coverage (128) in the interior
+        TextureDesc r8_desc{};
+        r8_desc.width = 11;
+        r8_desc.height = 13;
+        r8_desc.format = TextureFormat::R8Unorm;
+        std::vector<uint8_t> r8_pixels(11u * 13u, 128u);
+        r8_desc.initial_data = r8_pixels.data();
+        r8_desc.initial_stride_bytes = 11;
+        TextureHandle r8_tex = soft.gpu().create_texture(r8_desc);
+        REQUIRE(r8_tex.valid());
+        REQUIRE(r8_tex.format == TextureFormat::R8Unorm);
+
+        // Text with monochrome 'A' tinted cyan (#00CCFF) + color glyph U+1F525 (#FF6600)
+        StyledText st;
+        st.family("SimdFont").size(20.0f).color(rgb(0x00CCFF));
+        st.span("A\xF0\x9F\x94\xA5");
+
+        HeadlessWindow win(soft.gpu());
+        LayoutTree tree;
+        LayoutContext lcx{tree, &cache, 1.0f};
+        LayoutNodeId rid = st.request_layout(kInvalidLayoutNode, lcx);
+        tree.compute(rid, {128.0f, 64.0f});
+
+        Scene scene;
+        scene.clear({0.0f, 0.0f, 128.0f, 64.0f});
+        HitboxRegistry hbs;
+        PaintContext pcx{tree, soft.gpu(), 1.0f, {}, 0.016f, nullptr, &cache, {}, &hbs};
+        st.paint({4.0f, 4.0f, 96.0f, 28.0f}, scene, pcx);
+        scene.paint_texture({80.0f, 36.0f, 11.0f, 13.0f}, r8_tex, {0.0f, 0.0f, 1.0f, 1.0f},
+                            /*nearest_filter=*/true, rgb(0x00FF00));
+
+        soft.render(scene, rgb(0x000000), 1.0f);
+        REQUIRE(st.last_layout().glyphs.size() == 2u);
+        const Rect b_mono = st.last_layout().glyphs[0].bounds;
+        const Rect b_emoji = st.last_layout().glyphs[1].bounds;
+
+        out_mono_px = soft.pixel_bgra(4 + static_cast<int>(b_mono.x) + 2, 4 + static_cast<int>(b_mono.y) + 2);
+        out_emoji_px = soft.pixel_bgra(4 + static_cast<int>(b_emoji.x) + 2, 4 + static_cast<int>(b_emoji.y) + 2);
+        out_mask_px = soft.pixel_bgra(85, 42);
+
+        out_fb.resize(128u * 64u);
+        for (int y = 0; y < 64; ++y) {
+            for (int x = 0; x < 128; ++x) {
+                out_fb[static_cast<size_t>(y) * 128u + static_cast<size_t>(x)] = soft.pixel_bgra(x, y);
+            }
+        }
+        soft.gpu().destroy_texture(r8_tex);
+    };
+
+    std::vector<uint32_t> scalar_fb;
+    uint32_t mono_px = 0, emoji_px = 0, mask_px = 0;
+    render_r8_scene(SoftwareSimdIsa::Scalar, scalar_fb, mono_px, emoji_px, mask_px);
+
+    // BGRA8 check: monochrome 'A' is #00CCFF -> B=0xFF, G=0xCC, R=0x00; emoji is #FF6600 -> B=0x00, G=0x66, R=0xFF
+    CHECK(mono_px == 0xFF00CCFFu);
+    CHECK(emoji_px == 0xFFFF6600u);
+    // 50% green (128/255 * 255 = 128) over black -> G in [127, 129], R=0, B=0
+    const uint8_t mask_g = static_cast<uint8_t>((mask_px >> 8) & 0xFFu);
+    CHECK((mask_px & 0xFFu) == 0u);
+    CHECK(((mask_px >> 16) & 0xFFu) == 0u);
+    CHECK(std::abs(static_cast<int>(mask_g) - 128) <= 1);
+
+    if (is_software_simd_supported(SoftwareSimdIsa::Avx2)) {
+        std::vector<uint32_t> avx2_fb;
+        uint32_t m0 = 0, e0 = 0, k0 = 0;
+        render_r8_scene(SoftwareSimdIsa::Avx2, avx2_fb, m0, e0, k0);
+        CHECK(avx2_fb == scalar_fb);
+    }
+    if (is_software_simd_supported(SoftwareSimdIsa::Neon)) {
+        std::vector<uint32_t> neon_fb;
+        uint32_t m0 = 0, e0 = 0, k0 = 0;
+        render_r8_scene(SoftwareSimdIsa::Neon, neon_fb, m0, e0, k0);
+        CHECK(neon_fb == scalar_fb);
+    }
+
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer) && !defined(PRISMAUI_TEST_ASAN_ACTIVE)
+#define PRISMAUI_TEST_ASAN_ACTIVE 1
+#endif
+#endif
+#if defined(__SANITIZE_ADDRESS__) && !defined(PRISMAUI_TEST_ASAN_ACTIVE)
+#define PRISMAUI_TEST_ASAN_ACTIVE 1
+#endif
+#if (defined(_WIN32) || defined(__linux__)) && !defined(PRISMAUI_TEST_ASAN_ACTIVE)
+    // 3) Headless Vulkan 1.1 VK_FORMAT_R8_UNORM + kVkTexFS mode 3.0f verification
+    {
+        VulkanBackend vk;
+        if (vk.initialize_headless(128, 64)) {
+            ColorGlyphMockRasterizer rast;
+            GlyphCache cache(rast, vk.gpu(), 128, 4);
+
+            StyledText st;
+            st.family("VkFont").size(20.0f).color(rgb(0x00CCFF));
+            st.span("A\xF0\x9F\x94\xA5");
+
+            HeadlessWindow win(vk.gpu());
+            LayoutTree tree;
+            LayoutContext lcx{tree, &cache, 1.0f};
+            LayoutNodeId rid = st.request_layout(kInvalidLayoutNode, lcx);
+            tree.compute(rid, {128.0f, 64.0f});
+
+            Scene scene;
+            scene.clear({0.0f, 0.0f, 128.0f, 64.0f});
+            HitboxRegistry hbs;
+            PaintContext pcx{tree, vk.gpu(), 1.0f, {}, 0.016f, nullptr, &cache, {}, &hbs};
+            st.paint({4.0f, 4.0f, 96.0f, 28.0f}, scene, pcx);
+
+            vk.render(scene, rgb(0x000000), 1.0f);
+            std::vector<uint8_t> rgba;
+            REQUIRE(vk.readback_rgba8(rgba));
+            REQUIRE(rgba.size() == 128u * 64u * 4u);
+
+            REQUIRE(st.last_layout().glyphs.size() == 2u);
+            const Rect b_mono = st.last_layout().glyphs[0].bounds;
+            const Rect b_emoji = st.last_layout().glyphs[1].bounds;
+
+            auto px_at = [&](int x, int y) -> const uint8_t* {
+                return &rgba[(static_cast<size_t>(y) * 128u + static_cast<size_t>(x)) * 4u];
+            };
+            const uint8_t* p_mono = px_at(4 + static_cast<int>(b_mono.x) + 2, 4 + static_cast<int>(b_mono.y) + 2);
+            CHECK(p_mono[0] <= 2);
+            CHECK(std::abs(static_cast<int>(p_mono[1]) - 0xCC) <= 2);
+            CHECK(std::abs(static_cast<int>(p_mono[2]) - 0xFF) <= 2);
+
+            const uint8_t* p_emoji = px_at(4 + static_cast<int>(b_emoji.x) + 2, 4 + static_cast<int>(b_emoji.y) + 2);
+            CHECK(std::abs(static_cast<int>(p_emoji[0]) - 0xFF) <= 2);
+            CHECK(std::abs(static_cast<int>(p_emoji[1]) - 0x66) <= 2);
+            CHECK(p_emoji[2] <= 2);
+        }
+    }
+#endif
+}

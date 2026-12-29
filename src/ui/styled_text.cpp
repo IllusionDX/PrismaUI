@@ -15,11 +15,13 @@ LayoutNodeId StyledText::request_layout(LayoutNodeId parent, LayoutContext& cx) 
     FlexStyle style{};
     style.flex_shrink = 0.0f;
     if (cx.glyphs) {
-        cached_layout_ = cx.glyphs->layout_styled_text(
+        cached_layout_ = cx.glyphs->layout_styled_text_shared(
             content_, base_font_, base_color_, highlights_, cx.dpi_scale, max_width_, elide_);
-        style.width = Length::px(std::ceil(cached_layout_.size.width));
-        style.height = Length::px(std::ceil(cached_layout_.size.height));
+        const Size sz = cached_layout_ ? cached_layout_->size : Size{};
+        style.width = Length::px(std::ceil(sz.width));
+        style.height = Length::px(std::ceil(sz.height));
     } else {
+        cached_layout_.reset();
         style.width = Length::px(static_cast<float>(content_.size()) * base_font_.size_px * 0.55f);
         style.height = Length::px(std::ceil(base_font_.size_px * 1.3f));
     }
@@ -29,7 +31,11 @@ LayoutNodeId StyledText::request_layout(LayoutNodeId parent, LayoutContext& cx) 
 
 void StyledText::prepaint(Rect bounds, Window& /*window*/, PrepaintContext& /*cx*/) {
     if (bound_buffer_) {
-        bound_buffer_->bind_layout(cached_layout_, {bounds.x, bounds.y});
+        if (cached_layout_) {
+            bound_buffer_->bind_layout(cached_layout_, {bounds.x, bounds.y});
+        } else {
+            bound_buffer_->clear_layout();
+        }
         if (auto sel = bound_buffer_->selected_text_range(true)) {
             if (!sel->range.empty()) {
                 selection_range_ = sel->range;
@@ -45,14 +51,15 @@ void StyledText::prepaint(Rect bounds, Window& /*window*/, PrepaintContext& /*cx
 }
 
 void StyledText::paint(Rect bounds, Scene& scene, PaintContext& cx) {
-    if (!cx.glyphs) return;
+    if (!cx.glyphs || !cached_layout_) return;
+    const TextLayout& layout = *cached_layout_;
 
     const float safe_dpi = std::max(0.5f, cx.dpi_scale);
     const float ox = std::round(bounds.x * safe_dpi) / safe_dpi;
     const float oy = std::round(bounds.y * safe_dpi) / safe_dpi;
 
     // 1. Span background highlight boxes
-    for (const auto& bg : cached_layout_.background_quads) {
+    for (const auto& bg : layout.background_quads) {
         if (bg.color.is_transparent()) continue;
         QuadPrimitive q{};
         q.bounds = {ox + bg.bounds.x, oy + bg.bounds.y, bg.bounds.w, bg.bounds.h};
@@ -64,7 +71,7 @@ void StyledText::paint(Rect bounds, Scene& scene, PaintContext& cx) {
 
     // 2. Selection highlight rectangles
     if (selection_range_.has_value() && !selection_range_->empty() && !selection_color_.is_transparent()) {
-        std::vector<Rect> sel_rects = cached_layout_.rects_for_range(
+        std::vector<Rect> sel_rects = layout.rects_for_range(
             selection_range_->min(), selection_range_->max());
         for (const auto& sr : sel_rects) {
             QuadPrimitive q{};
@@ -76,7 +83,7 @@ void StyledText::paint(Rect bounds, Scene& scene, PaintContext& cx) {
     }
 
     // 3. Shaped glyphs (preserving color glyph RGBA while tinting monochrome runs per span)
-    for (const auto& g : cached_layout_.glyphs) {
+    for (const auto& g : layout.glyphs) {
         const Color run_col = g.has_custom_color ? g.color : base_color_;
         if (run_col.is_transparent()) continue;
         TextureHandle atlas = cx.glyphs->atlas_texture(g.page_index);
@@ -87,7 +94,7 @@ void StyledText::paint(Rect bounds, Scene& scene, PaintContext& cx) {
     }
 
     // 4. Span underlines and strikethroughs
-    for (const auto& dec : cached_layout_.styled_decorations) {
+    for (const auto& dec : layout.styled_decorations) {
         const Color dcol = dec.has_custom_color ? dec.color : base_color_;
         if (dcol.is_transparent()) continue;
         QuadPrimitive q{};
@@ -100,7 +107,7 @@ void StyledText::paint(Rect bounds, Scene& scene, PaintContext& cx) {
 
     // 5. Active uncommitted IME marked composition underline
     if (marked_range_.has_value() && !marked_range_->empty() && !marked_color_.is_transparent()) {
-        std::vector<Rect> mrects = cached_layout_.rects_for_range(marked_range_->min(), marked_range_->max());
+        std::vector<Rect> mrects = layout.rects_for_range(marked_range_->min(), marked_range_->max());
         const float thick = std::max(1.5f, std::round(base_font_.size_px * 0.11f));
         for (const auto& mr : mrects) {
             QuadPrimitive q{};
@@ -114,7 +121,7 @@ void StyledText::paint(Rect bounds, Scene& scene, PaintContext& cx) {
 
     // 6. Active caret quad
     if (caret_byte_.has_value() && !caret_color_.is_transparent()) {
-        Rect cr = cached_layout_.caret_rect_for_index(*caret_byte_, caret_thickness_);
+        Rect cr = layout.caret_rect_for_index(*caret_byte_, caret_thickness_);
         QuadPrimitive q{};
         q.bounds = {ox + cr.x, oy + cr.y, cr.w, cr.h};
         q.background = caret_color_;
@@ -147,7 +154,7 @@ void InteractiveText::prepaint(Rect bounds, Window& window, PrepaintContext& cx)
     struct SharedInteractiveState {
         uint64_t hitbox_id = 0;
         Rect text_bounds{};
-        TextLayout layout;
+        std::shared_ptr<const TextLayout> layout;
         std::vector<TextRange> click_ranges;
         InteractiveRangeClickHandler on_range_click;
         std::vector<LinkEntry> links;
@@ -159,6 +166,10 @@ void InteractiveText::prepaint(Rect bounds, Window& window, PrepaintContext& cx)
         bool enable_editor = false;
         Window* win_ptr = nullptr;
         std::optional<size_t> last_hovered_char{};
+
+        const TextLayout& layout_ref() const noexcept {
+            return layout ? *layout : empty_text_layout();
+        }
     };
 
     auto state = std::make_shared<SharedInteractiveState>();
@@ -180,7 +191,7 @@ void InteractiveText::prepaint(Rect bounds, Window& window, PrepaintContext& cx)
     CursorKind resolved_cursor = base_cursor_;
     if (visible.contains(cx.mouse_pos)) {
         const Vec2 local_mouse{cx.mouse_pos.x - bounds.x, cx.mouse_pos.y - bounds.y};
-        if (auto hit_idx = state->layout.glyph_index_at_point(local_mouse)) {
+        if (auto hit_idx = state->layout_ref().glyph_index_at_point(local_mouse)) {
             for (const auto& lk : state->links) {
                 if (lk.range.contains(*hit_idx)) {
                     resolved_cursor = CursorKind::Hand;
@@ -229,7 +240,7 @@ void InteractiveText::prepaint(Rect bounds, Window& window, PrepaintContext& cx)
         if (state->on_range_click || !state->links.empty()) {
             cb.on_click = [state](ClickEvent& ev, Window& w) {
                 const Vec2 local_pt{ev.position.x - state->text_bounds.x, ev.position.y - state->text_bounds.y};
-                auto hit_idx = state->layout.glyph_index_at_point(local_pt);
+                auto hit_idx = state->layout_ref().glyph_index_at_point(local_pt);
                 if (!hit_idx.has_value()) return;
                 for (const auto& lk : state->links) {
                     if (lk.range.contains(*hit_idx) && lk.on_click) {
@@ -252,7 +263,7 @@ void InteractiveText::prepaint(Rect bounds, Window& window, PrepaintContext& cx)
             cb.on_mouse_down = [state](MouseDownEvent& ev) {
                 if (!state->win_ptr) return;
                 const Vec2 local_pt{ev.position.x - state->text_bounds.x, ev.position.y - state->text_bounds.y};
-                const size_t idx = state->layout.character_index_for_point(local_pt);
+                const size_t idx = state->layout_ref().character_index_for_point(local_pt);
                 if (state->enable_editor && state->editor_buffer && ev.button == MouseButton::Left) {
                     if (ev.click_count >= 3) {
                         state->editor_buffer->select_all(*state->win_ptr);
@@ -277,13 +288,13 @@ void InteractiveText::prepaint(Rect bounds, Window& window, PrepaintContext& cx)
             cb.on_mouse_move = [state](MouseMoveEvent& ev) {
                 const Vec2 local_pt{ev.position.x - state->text_bounds.x, ev.position.y - state->text_bounds.y};
                 if (state->on_char_hover) {
-                    auto strict_idx = state->layout.glyph_index_at_point(local_pt);
+                    auto strict_idx = state->layout_ref().glyph_index_at_point(local_pt);
                     if (strict_idx != state->last_hovered_char) {
                         state->last_hovered_char = strict_idx;
                         state->on_char_hover(strict_idx, ev);
                     }
                 }
-                const size_t caret_idx = state->layout.character_index_for_point(local_pt);
+                const size_t caret_idx = state->layout_ref().character_index_for_point(local_pt);
                 if (state->enable_editor && state->editor_buffer && state->win_ptr &&
                     ev.left_down && state->win_ptr->captured_hitbox() == state->hitbox_id) {
                     const size_t anchor = state->editor_buffer->selection().anchor();
@@ -312,7 +323,7 @@ void InteractiveText::prepaint(Rect bounds, Window& window, PrepaintContext& cx)
             cb.on_mouse_up = [state](MouseUpEvent& ev) {
                 if (!state->win_ptr) return;
                 const Vec2 local_pt{ev.position.x - state->text_bounds.x, ev.position.y - state->text_bounds.y};
-                const size_t idx = state->layout.character_index_for_point(local_pt);
+                const size_t idx = state->layout_ref().character_index_for_point(local_pt);
                 state->on_text_up(idx, ev, *state->win_ptr);
             };
         }

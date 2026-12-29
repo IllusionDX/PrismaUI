@@ -233,6 +233,12 @@ void main() {
                   singleClipAlpha(vScreenPx, uOuterClipRect, uOuterClipRadii);
     if (clipA <= 0.001) discard;
     vec4 texel = texture(uTex, vUv);
+    if (vParams.w > 2.5) {
+        float a = texel.r * vTint.a * clipA;
+        if (a <= 0.001) discard;
+        oColor = vec4(vTint.rgb * a, a);
+        return;
+    }
     if (vParams.w > 1.5) {
         // Premultiplied source texture (vParams.w == 2.0): scale by tint.a * clipA without re-multiplying by texel.a
         float scale = vTint.a * clipA;

@@ -1086,7 +1086,7 @@ void GL3LinuxBackend::render(const Scene& scene, Color clear_color, float dpi_sc
             } else {
                 const auto& tq = scene.tex_quad(cmd);
                 float tint[4] = {tq.tint.r, tq.tint.g, tq.tint.b, tq.tint.a};
-                float mode = (tq.alpha_mode == AlphaMode::Premultiplied) ? 2.0f : 0.0f;
+                float mode = (te->format == TextureFormat::R8Unorm) ? 3.0f : ((tq.alpha_mode == AlphaMode::Premultiplied) ? 2.0f : 0.0f);
                 float params[4] = {0, 0, 0, mode};
                 emit_tex_verts(tq.bounds.x * dpi_scale, tq.bounds.y * dpi_scale,
                                tq.bounds.w * dpi_scale, tq.bounds.h * dpi_scale,
@@ -1229,9 +1229,16 @@ namespace {
 constexpr GLenum kGL_BGRA_EXT = 0x80E1;
 constexpr GLint  kGL_RGBA16F_EXT = 0x881A;
 constexpr GLenum kGL_HALF_FLOAT_EXT = 0x140B;
+constexpr GLint  kGL_R8_EXT = 0x8229;
+constexpr GLenum kGL_RED_CORE = 0x1903;
 
 void gl_format_info(TextureFormat fmt, GLint& internal_fmt, GLenum& pixel_fmt, GLenum& pixel_type) noexcept {
     switch (fmt) {
+        case TextureFormat::R8Unorm:
+            internal_fmt = kGL_R8_EXT;
+            pixel_fmt = kGL_RED_CORE;
+            pixel_type = GL_UNSIGNED_BYTE;
+            break;
         case TextureFormat::Bgra8Unorm:
             internal_fmt = GL_RGBA8;
             pixel_fmt = kGL_BGRA_EXT;

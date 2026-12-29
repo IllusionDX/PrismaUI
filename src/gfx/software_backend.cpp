@@ -80,6 +80,13 @@ inline void convert_row_to_rgba8(const SoftwareSimdOps& simd,
             dst_rgba8[i * 4 + 2] = to_u8(half_to_float(ch[2]));
             dst_rgba8[i * 4 + 3] = to_u8(half_to_float(ch[3]));
         }
+    } else if (fmt == TextureFormat::R8Unorm) {
+        for (int i = 0; i < pixel_count; ++i) {
+            dst_rgba8[i * 4 + 0] = 255;
+            dst_rgba8[i * 4 + 1] = 255;
+            dst_rgba8[i * 4 + 2] = 255;
+            dst_rgba8[i * 4 + 3] = src[i];
+        }
     }
 }
 
@@ -1066,6 +1073,50 @@ void SoftwareBackend::draw_texture(const TextureQuadPrimitive& tq, const ClipMas
                                    (sx_first >= 0) &&
                                    (sx_first <= static_cast<int64_t>(st.width) - static_cast<int64_t>(span_w));
 
+    if (st.format == TextureFormat::R8Unorm && st.rgba8.empty() && !st.raw_storage.empty()) {
+        for (int y = iy0; y < iy1; ++y) {
+            const double sy_d = static_cast<double>(tq.uv_rect.y) * st.height + (static_cast<double>(y) + 0.5 - y0) * v_scale;
+            int sy = static_cast<int>(std::clamp<int64_t>(std::isfinite(sy_d) ? static_cast<int64_t>(sy_d) : 0, 0, max_sy));
+            const uint8_t* src_r8_row = st.raw_storage.data() + static_cast<size_t>(sy) * static_cast<size_t>(st.width);
+            uint32_t* dst_row = pixels_ + static_cast<size_t>(y) * width_;
+            if (is_1to1_unclamped) {
+                const uint8_t* cov_span = src_r8_row + static_cast<size_t>(sx_first);
+                if (ta == 255u) {
+                    for (int i = 0; i < span_w; ++i) {
+                        const uint8_t a = cov_span[i];
+                        if (a == 255u) {
+                            dst_row[ix0 + i] = pack_bgra(tr, tg, tb, 255u);
+                        } else if (a > 0u) {
+                            blend_u8(dst_row[ix0 + i], tr, tg, tb, a);
+                        }
+                    }
+                } else {
+                    for (int i = 0; i < span_w; ++i) {
+                        const uint8_t a = mul_u8(cov_span[i], ta);
+                        if (a > 0u) {
+                            blend_u8(dst_row[ix0 + i], tr, tg, tb, a);
+                        }
+                    }
+                }
+                continue;
+            }
+            int64_t u_fp = u_start_fp;
+            const float fy = static_cast<float>(y) + 0.5f;
+            for (int x = ix0; x < ix1; ++x) {
+                int sx = static_cast<int>(std::clamp<int64_t>(u_fp >> 16, 0, max_sx));
+                u_fp += du_fp;
+                const uint8_t cov = src_r8_row[static_cast<size_t>(sx)];
+                if (cov == 0u) continue;
+                const uint8_t clip_cov = has_rounded_clip ? cm.coverage(static_cast<float>(x) + 0.5f, fy) : 255u;
+                if (clip_cov == 0u) continue;
+                blend_u8(dst_row[x], tr, tg, tb, mul_u8(mul_u8(cov, ta), clip_cov));
+            }
+        }
+        return;
+    }
+
+    if (st.rgba8.empty()) return;
+
     for (int y = iy0; y < iy1; ++y) {
         const double sy_d = static_cast<double>(tq.uv_rect.y) * st.height + (static_cast<double>(y) + 0.5 - y0) * v_scale;
         int sy = static_cast<int>(std::clamp<int64_t>(std::isfinite(sy_d) ? static_cast<int64_t>(sy_d) : 0, 0, max_sy));
@@ -1121,7 +1172,7 @@ void SoftwareBackend::draw_msdf_icon(const MsdfIconPrimitive& icon, const ClipMa
     auto it = shared_dev_->textures.find(icon.texture.id);
     if (it == shared_dev_->textures.end()) return;
     const SoftTexture& st = it->second;
-    if (st.width <= 0 || st.height <= 0) return;
+    if (st.width <= 0 || st.height <= 0 || st.rgba8.empty()) return;
 
     float x0 = icon.bounds.x * scale;
     float y0 = icon.bounds.y * scale;
@@ -1476,7 +1527,9 @@ TextureHandle SoftwareBackend::create_texture(const TextureDesc& desc) {
     st.width = desc.width;
     st.height = desc.height;
     st.format = desc.format;
-    st.rgba8.resize(static_cast<size_t>(desc.width) * static_cast<size_t>(desc.height) * 4, 0);
+    if (desc.format != TextureFormat::R8Unorm) {
+        st.rgba8.resize(static_cast<size_t>(desc.width) * static_cast<size_t>(desc.height) * 4, 0);
+    }
     st.raw_storage.resize(static_cast<size_t>(desc.width) * static_cast<size_t>(desc.height) * static_cast<size_t>(bpp), 0);
 
     shared_dev_->textures[id] = std::move(st);
@@ -1525,8 +1578,10 @@ bool SoftwareBackend::update_texture(TextureHandle tex, int x, int y, int w, int
                              + (static_cast<size_t>(row) * static_cast<size_t>(st.width) + static_cast<size_t>(x0)) * static_cast<size_t>(bpp);
             std::memcpy(raw_dst, src, static_cast<size_t>(span_px) * static_cast<size_t>(bpp));
         }
-        uint8_t* rgba_dst = st.rgba8.data() + (static_cast<size_t>(row) * static_cast<size_t>(st.width) + static_cast<size_t>(x0)) * 4;
-        convert_row_to_rgba8(*simd_ops_, st.format, src, rgba_dst, span_px);
+        if (!st.rgba8.empty()) {
+            uint8_t* rgba_dst = st.rgba8.data() + (static_cast<size_t>(row) * static_cast<size_t>(st.width) + static_cast<size_t>(x0)) * 4;
+            convert_row_to_rgba8(*simd_ops_, st.format, src, rgba_dst, span_px);
+        }
     }
     ++st.version;
     return true;

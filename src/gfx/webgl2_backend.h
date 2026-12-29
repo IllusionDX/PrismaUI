@@ -37,6 +37,9 @@ public:
     TextureHandle create_rgba8_texture(int width, int height, const uint8_t* initial_rgba8) override;
     bool update_rgba8_texture(TextureHandle tex, int x, int y, int w, int h,
                               const uint8_t* rgba8, int stride_bytes) override;
+    TextureHandle create_texture(const TextureDesc& desc) override;
+    bool update_texture(TextureHandle tex, int x, int y, int w, int h,
+                        const void* data, int stride_bytes) override;
     void destroy_texture(TextureHandle& tex) override;
 
 private:
@@ -71,6 +74,7 @@ private:
         GLuint gl_id = 0;
         int width = 0;
         int height = 0;
+        TextureFormat format = TextureFormat::Rgba8Unorm;
     };
 
     bool create_pipelines();

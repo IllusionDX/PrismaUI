@@ -196,6 +196,11 @@ fragment float4 tex_fs(TexOut i [[stage_in]],
     float clipA = dualRoundedClipAlpha(i.screen_px, u);
     if (clipA <= 0.001) discard_fragment();
     float4 texel = tex.sample(samp, i.uv);
+    if (i.params.w > 2.5) {
+        float a = texel.r * i.tint.a * clipA;
+        if (a <= 0.001) discard_fragment();
+        return float4(i.tint.rgb * a, a);
+    }
     if (i.params.w > 1.5) {
         float scale = i.tint.a * clipA;
         float4 outC = float4(texel.rgb * i.tint.rgb * scale, texel.a * scale);
@@ -363,6 +368,7 @@ struct MetalBackend::MetalState {
         id<MTLTexture> tex = nil;
         int width = 0;
         int height = 0;
+        TextureFormat format = TextureFormat::Rgba8Unorm;
     };
     std::unordered_map<uint64_t, TexEntry> textures;
     std::vector<id<MTLTexture>> layer_pool;
@@ -857,7 +863,7 @@ void MetalBackend::render(const Scene& scene, Color clear_color, float dpi_scale
                 Rect uvr = is_msdf ? scene.msdf_icon(c).uv_rect : scene.tex_quad(c).uv_rect;
                 Color tc = is_msdf ? scene.msdf_icon(c).tint : scene.tex_quad(c).tint;
                 float tint[4] = {tc.r, tc.g, tc.b, tc.a};
-                float mode = is_msdf ? 1.0f : (scene.tex_quad(c).alpha_mode == AlphaMode::Premultiplied ? 2.0f : 0.0f);
+                float mode = is_msdf ? 1.0f : (te->format == TextureFormat::R8Unorm ? 3.0f : (scene.tex_quad(c).alpha_mode == AlphaMode::Premultiplied ? 2.0f : 0.0f));
                 float prm[4] = {is_msdf ? scene.msdf_icon(c).px_range : 0.0f,
                                 static_cast<float>(te->width), static_cast<float>(te->height),
                                 mode};
@@ -1017,33 +1023,67 @@ Status MetalBackend::present(bool vsync) {
 }
 
 TextureHandle MetalBackend::create_rgba8_texture(int width, int height, const uint8_t* initial_rgba8) {
-    if (!mtl_->device || width <= 0 || height <= 0 || width > 16384 || height > 16384) return {};
-    @autoreleasepool {
-        MTLTextureDescriptor* td = [MTLTextureDescriptor
-            texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
-                                         width:static_cast<NSUInteger>(width)
-                                        height:static_cast<NSUInteger>(height)
-                                     mipmapped:NO];
-        td.usage = MTLTextureUsageShaderRead;
-        id<MTLTexture> tex = [mtl_->device newTextureWithDescriptor:td];
-        if (!tex) return {};
-        if (initial_rgba8) {
-            MTLRegion r = MTLRegionMake2D(0, 0, static_cast<NSUInteger>(width), static_cast<NSUInteger>(height));
-            [tex replaceRegion:r mipmapLevel:0 withBytes:initial_rgba8
-                   bytesPerRow:static_cast<NSUInteger>(width) * 4u];
-        }
-        uint64_t id = next_tex_id_++;
-        mtl_->textures[id] = MetalState::TexEntry{tex, width, height};
-        return TextureHandle{id, (__bridge void*)tex, width, height, device_epoch()};
-    }
+    TextureDesc desc{};
+    desc.width = width;
+    desc.height = height;
+    desc.format = TextureFormat::Rgba8Unorm;
+    desc.usage = static_cast<uint8_t>(TextureUsage::Sampled);
+    desc.initial_data = initial_rgba8;
+    desc.initial_stride_bytes = width * 4;
+    return create_texture(desc);
 }
 
 bool MetalBackend::update_rgba8_texture(TextureHandle tex, int x, int y, int w, int h,
                                         const uint8_t* rgba8, int stride_bytes) {
-    if (!owns_texture(tex) || !rgba8 || w <= 0 || h <= 0) return false;
-    auto it = mtl_->textures.find(tex.id);
-    if (it == mtl_->textures.end()) return false;
+    return update_texture(tex, x, y, w, h, rgba8, stride_bytes);
+}
 
+TextureHandle MetalBackend::create_texture(const TextureDesc& desc) {
+    if (!mtl_->device || desc.width <= 0 || desc.height <= 0 || desc.width > 16384 || desc.height > 16384) return {};
+    @autoreleasepool {
+        MTLPixelFormat mtl_fmt = MTLPixelFormatRGBA8Unorm;
+        switch (desc.format) {
+            case TextureFormat::R8Unorm:     mtl_fmt = MTLPixelFormatR8Unorm; break;
+            case TextureFormat::Bgra8Unorm:  mtl_fmt = MTLPixelFormatBGRA8Unorm; break;
+            case TextureFormat::Rgba16Float: mtl_fmt = MTLPixelFormatRGBA16Float; break;
+            case TextureFormat::Rgba8Unorm:
+            default:                         mtl_fmt = MTLPixelFormatRGBA8Unorm; break;
+        }
+        MTLTextureDescriptor* td = [MTLTextureDescriptor
+            texture2DDescriptorWithPixelFormat:mtl_fmt
+                                         width:static_cast<NSUInteger>(desc.width)
+                                        height:static_cast<NSUInteger>(desc.height)
+                                     mipmapped:NO];
+        MTLTextureUsage usage = MTLTextureUsageShaderRead;
+        if ((desc.usage & static_cast<uint8_t>(TextureUsage::RenderTarget)) != 0) {
+            usage |= MTLTextureUsageRenderTarget;
+        }
+        if ((desc.usage & static_cast<uint8_t>(TextureUsage::Storage)) != 0) {
+            usage |= MTLTextureUsageShaderWrite;
+        }
+        td.usage = usage;
+        id<MTLTexture> tex = [mtl_->device newTextureWithDescriptor:td];
+        if (!tex) return {};
+
+        const uint64_t id = next_tex_id_++;
+        mtl_->textures[id] = MetalState::TexEntry{tex, desc.width, desc.height, desc.format};
+        TextureHandle th{id, (__bridge void*)tex, desc.width, desc.height, device_epoch(), desc.format, false};
+        if (desc.initial_data) {
+            const int bpp = bytes_per_pixel(desc.format);
+            update_texture(th, 0, 0, desc.width, desc.height, desc.initial_data,
+                           desc.initial_stride_bytes > 0 ? desc.initial_stride_bytes : (desc.width * bpp));
+        }
+        return th;
+    }
+}
+
+bool MetalBackend::update_texture(TextureHandle tex, int x, int y, int w, int h,
+                                  const void* data, int stride_bytes) {
+    if (!owns_texture(tex) || !data || w <= 0 || h <= 0) return false;
+    auto it = mtl_->textures.find(tex.id);
+    if (it == mtl_->textures.end() || !it->second.tex) return false;
+
+    const int bpp = bytes_per_pixel(it->second.format);
     const int64_t x0_64 = std::max<int64_t>(0, x);
     const int64_t y0_64 = std::max<int64_t>(0, y);
     const int64_t x1_64 = std::min<int64_t>(it->second.width, static_cast<int64_t>(x) + static_cast<int64_t>(w));
@@ -1053,26 +1093,29 @@ bool MetalBackend::update_rgba8_texture(TextureHandle tex, int x, int y, int w, 
     const int y0 = static_cast<int>(y0_64);
     const int rw = static_cast<int>(x1_64 - x0_64);
     const int rh = static_cast<int>(y1_64 - y0_64);
-    const int eff_stride = stride_bytes > 0 ? stride_bytes : (w * 4);
-    if (eff_stride < rw * 4) return false;
-    const uint8_t* src_base = rgba8 + static_cast<size_t>(y0 - y) * static_cast<size_t>(eff_stride)
-                            + static_cast<size_t>(x0 - x) * 4u;
+    const int row_bytes = rw * bpp;
+    const int eff_stride = stride_bytes > 0 ? stride_bytes : (w * bpp);
+    if (eff_stride < row_bytes) return false;
+    const auto* src_bytes = static_cast<const uint8_t*>(data);
+    const uint8_t* src_base = src_bytes
+                            + static_cast<size_t>(y0 - y) * static_cast<size_t>(eff_stride)
+                            + static_cast<size_t>(x0 - x) * static_cast<size_t>(bpp);
 
     @autoreleasepool {
         MTLRegion r = MTLRegionMake2D(static_cast<NSUInteger>(x0),
                                       static_cast<NSUInteger>(y0),
                                       static_cast<NSUInteger>(rw),
                                       static_cast<NSUInteger>(rh));
-        if (eff_stride == rw * 4) {
-            [it->second.tex replaceRegion:r mipmapLevel:0 withBytes:src_base bytesPerRow:static_cast<NSUInteger>(rw * 4)];
+        if (eff_stride == row_bytes) {
+            [it->second.tex replaceRegion:r mipmapLevel:0 withBytes:src_base bytesPerRow:static_cast<NSUInteger>(row_bytes)];
         } else {
-            std::vector<uint8_t> packed(static_cast<size_t>(rw) * rh * 4);
+            std::vector<uint8_t> packed(static_cast<size_t>(row_bytes) * static_cast<size_t>(rh));
             for (int row = 0; row < rh; ++row) {
-                std::memcpy(packed.data() + static_cast<size_t>(row) * rw * 4,
-                            src_base + static_cast<size_t>(row) * eff_stride,
-                            static_cast<size_t>(rw) * 4);
+                std::memcpy(packed.data() + static_cast<size_t>(row) * static_cast<size_t>(row_bytes),
+                            src_base + static_cast<size_t>(row) * static_cast<size_t>(eff_stride),
+                            static_cast<size_t>(row_bytes));
             }
-            [it->second.tex replaceRegion:r mipmapLevel:0 withBytes:packed.data() bytesPerRow:static_cast<NSUInteger>(rw * 4)];
+            [it->second.tex replaceRegion:r mipmapLevel:0 withBytes:packed.data() bytesPerRow:static_cast<NSUInteger>(row_bytes)];
         }
         return true;
     }

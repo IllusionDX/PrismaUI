@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -46,7 +47,9 @@ public:
 #undef PUI_TEXT_METHOD
 
     const FontKey& font_key() const noexcept { return font_; }
-    const TextLayout& last_layout() const noexcept { return cached_layout_; }
+    const TextLayout& last_layout() const noexcept {
+        return cached_layout_ ? *cached_layout_ : empty_text_layout();
+    }
 
     ElementPtr into_any() && {
         return make_element<TextElement>(std::move(*this));
@@ -74,7 +77,7 @@ private:
     std::vector<GroupColorRule> group_hover_colors_{};
     float max_width_ = 0.0f;
     bool elide_ = false;
-    TextLayout cached_layout_{};
+    std::shared_ptr<const TextLayout> cached_layout_{};
     LayoutNodeId layout_id_ = kInvalidLayoutNode;
 };
 
