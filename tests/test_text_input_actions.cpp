@@ -895,4 +895,78 @@ TEST_CASE("Multi-chord keymap, compiled ContextPredicate, tab_index ordering and
     }
 }
 
+TEST_CASE("UiSurface dispatches key-release (pressed=false) to on_key_capture and on_key without re-triggering actions",
+          "[input][keys][regression]") {
+    WindowOptions wopts{};
+    wopts.width = 240;
+    wopts.height = 160;
+    wopts.backend = PreferredBackend::Software;
+
+    bool space_held = false;
+    int capture_downs = 0;
+    int capture_ups = 0;
+    int bubble_downs = 0;
+    int bubble_ups = 0;
+    int action_fires = 0;
+    FocusHandle root_focus{};
+
+    UiSurface surf;
+    if (!surf.create_standalone(wopts, [&](Window& w) -> ElementPtr {
+            if (!root_focus.valid()) {
+                root_focus = w.create_focus_handle();
+                root_focus.focus(w);
+                w.bind_key(KeyBinding("b", "test::brush"));
+                w.on_action("test::brush", [&](Window&) { ++action_fires; });
+            }
+            return div()
+                .size_full()
+                .track_focus(root_focus)
+                .on_key_capture([&](KeyEvent& ev, Window&) {
+                    if (ev.key_code == key::Space) {
+                        if (ev.pressed) {
+                            ++capture_downs;
+                            space_held = true;
+                        } else {
+                            ++capture_ups;
+                            space_held = false;
+                        }
+                    }
+                })
+                .on_key([&](KeyEvent& ev, Window&) {
+                    if (ev.key_code == key::Space) {
+                        if (ev.pressed) ++bubble_downs;
+                        else ++bubble_ups;
+                    }
+                })
+                .into_any();
+        })) {
+        SUCCEED("Headless platform window unavailable on this host");
+        return;
+    }
+
+    surf.render_frame();
+    REQUIRE(root_focus.valid());
+    REQUIRE(surf.window()->focused_id() == root_focus.id);
+
+    // Press Space -> both capture and bubble receive pressed=true
+    surf.dispatch_key_event(KeyEvent{key::Space, true, {}, false});
+    CHECK(space_held);
+    CHECK(capture_downs == 1);
+    CHECK(bubble_downs == 1);
+    CHECK(capture_ups == 0);
+    CHECK(bubble_ups == 0);
+
+    // Release Space -> both capture and bubble MUST receive pressed=false (regression for stuck Space/R modifiers!)
+    surf.dispatch_key_event(KeyEvent{key::Space, false, {}, false});
+    CHECK(!space_held);
+    CHECK(capture_ups == 1);
+    CHECK(bubble_ups == 1);
+
+    // Bound actions must fire on key-down and must NOT re-fire on key-up
+    surf.dispatch_key_event(KeyEvent{'B', true, {}, false});
+    CHECK(action_fires == 1);
+    surf.dispatch_key_event(KeyEvent{'B', false, {}, false});
+    CHECK(action_fires == 1);
+}
+
 

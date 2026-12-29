@@ -2,8 +2,78 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 
 namespace prismaui {
+
+size_t compute_wintab_packet_stride(uint32_t pkt_mask) noexcept {
+    size_t stride = 0;
+    if (pkt_mask & wintab_pkt::kStatus)          stride += sizeof(uint32_t);
+    if (pkt_mask & wintab_pkt::kTime)            stride += sizeof(uint32_t);
+    if (pkt_mask & wintab_pkt::kButtons)         stride += sizeof(uint32_t);
+    if (pkt_mask & wintab_pkt::kX)               stride += sizeof(int32_t);
+    if (pkt_mask & wintab_pkt::kY)               stride += sizeof(int32_t);
+    if (pkt_mask & wintab_pkt::kNormalPressure)  stride += sizeof(uint32_t);
+    if (pkt_mask & wintab_pkt::kTangentPressure) stride += sizeof(uint32_t);
+    if (pkt_mask & wintab_pkt::kOrientation)     stride += sizeof(int32_t) * 3u;
+    return stride;
+}
+
+bool parse_wintab_packet_bytes(std::span<const uint8_t> packet_bytes,
+                               uint32_t pkt_mask,
+                               ParsedWinTabPacket& out_pkt) noexcept {
+    const size_t stride = compute_wintab_packet_stride(pkt_mask);
+    if (stride == 0 || packet_bytes.size() < stride) {
+        return false;
+    }
+
+    out_pkt = ParsedWinTabPacket{};
+    const uint8_t* ptr = packet_bytes.data();
+    auto read_field = [&ptr](auto& dst) {
+        std::memcpy(&dst, ptr, sizeof(dst));
+        ptr += sizeof(dst);
+    };
+
+    if (pkt_mask & wintab_pkt::kStatus)          read_field(out_pkt.status);
+    if (pkt_mask & wintab_pkt::kTime)            read_field(out_pkt.time_ms);
+    if (pkt_mask & wintab_pkt::kButtons)         read_field(out_pkt.buttons);
+    if (pkt_mask & wintab_pkt::kX)               read_field(out_pkt.x);
+    if (pkt_mask & wintab_pkt::kY)               read_field(out_pkt.y);
+    if (pkt_mask & wintab_pkt::kNormalPressure)  read_field(out_pkt.normal_pressure);
+    if (pkt_mask & wintab_pkt::kTangentPressure) read_field(out_pkt.tangent_pressure);
+    if (pkt_mask & wintab_pkt::kOrientation) {
+        read_field(out_pkt.orient_azimuth);
+        read_field(out_pkt.orient_altitude);
+        read_field(out_pkt.orient_twist);
+    }
+    return true;
+}
+
+MouseSuppressionDecision evaluate_win32_mouse_suppression(bool is_synthetic_pen_or_touch,
+                                                          bool wintab_context_active,
+                                                          bool wintab_in_proximity,
+                                                          bool wintab_tip_down,
+                                                          uint64_t now_us,
+                                                          uint64_t last_wintab_packet_us,
+                                                          uint64_t stale_timeout_us) noexcept {
+    if (is_synthetic_pen_or_touch) {
+        return MouseSuppressionDecision::SuppressSyntheticPenOrTouch;
+    }
+    if (!wintab_context_active) {
+        return MouseSuppressionDecision::AllowMouse;
+    }
+    const bool any_proximity = wintab_in_proximity || wintab_tip_down;
+    if (!any_proximity) {
+        return MouseSuppressionDecision::AllowMouse;
+    }
+    const bool recent_wintab = (last_wintab_packet_us != 0) &&
+                               (now_us >= last_wintab_packet_us) &&
+                               ((now_us - last_wintab_packet_us) < stale_timeout_us);
+    if (recent_wintab) {
+        return MouseSuppressionDecision::SuppressActiveWinTab;
+    }
+    return MouseSuppressionDecision::RecoverStaleWinTabAndAllowMouse;
+}
 
 float normalize_tablet_pressure(int64_t raw_pressure,
                                 int64_t min_pressure,

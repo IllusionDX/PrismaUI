@@ -216,3 +216,108 @@ TEST_CASE("TabletPacketCoalescer splits contact transitions inside single multi-
         CHECK((out[2].buttons_mask & pointer_buttons::Eraser) != 0u);
     }
 }
+
+TEST_CASE("WinTab dynamic packet stride and multi-packet parsing without tangent pressure", "[input][tablet][wintab][regression]") {
+    using namespace prismaui::wintab_pkt;
+
+    auto append_val = [](std::vector<uint8_t>& buf, auto val) {
+        const size_t pos = buf.size();
+        buf.resize(pos + sizeof(val));
+        std::memcpy(buf.data() + pos, &val, sizeof(val));
+    };
+
+    SECTION("Packet mask without kTangentPressure parses 3 consecutive packets with zero 4-byte shift") {
+        const uint32_t mask = kStatus | kTime | kButtons | kX | kY | kNormalPressure | kOrientation;
+        const size_t stride = compute_wintab_packet_stride(mask);
+        REQUIRE(stride == 36u); // 6*4 + 3*4 = 36 bytes (NOT 40 bytes!)
+
+        std::vector<uint8_t> stream;
+        for (int i = 0; i < 3; ++i) {
+            append_val(stream, uint32_t(i == 2 ? 0x10u : 0x00u)); // status (eraser on packet 2)
+            append_val(stream, uint32_t(1000 + i * 5));           // time_ms
+            append_val(stream, uint32_t(1u + i));                 // buttons
+            append_val(stream, int32_t(10000 + i * 250));         // x
+            append_val(stream, int32_t(20000 + i * 500));         // y
+            append_val(stream, uint32_t(512u + i * 200u));        // normal_pressure
+            append_val(stream, int32_t(900 + i * 10));            // orient_azimuth
+            append_val(stream, int32_t(450 + i * 20));            // orient_altitude
+            append_val(stream, int32_t(15 + i * 5));              // orient_twist
+        }
+        REQUIRE(stream.size() == 3u * stride);
+
+        for (int i = 0; i < 3; ++i) {
+            ParsedWinTabPacket pkt{};
+            REQUIRE(parse_wintab_packet_bytes(
+                std::span<const uint8_t>(stream.data() + static_cast<size_t>(i) * stride, stride),
+                mask, pkt));
+            CHECK(pkt.status == uint32_t(i == 2 ? 0x10u : 0x00u));
+            CHECK(pkt.time_ms == uint32_t(1000 + i * 5));
+            CHECK(pkt.buttons == uint32_t(1u + i));
+            CHECK(pkt.x == int32_t(10000 + i * 250));
+            CHECK(pkt.y == int32_t(20000 + i * 500));
+            CHECK(pkt.normal_pressure == uint32_t(512u + i * 200u));
+            CHECK(pkt.tangent_pressure == 0u);
+            CHECK(pkt.orient_azimuth == int32_t(900 + i * 10));
+            CHECK(pkt.orient_altitude == int32_t(450 + i * 20));
+            CHECK(pkt.orient_twist == int32_t(15 + i * 5));
+        }
+    }
+
+    SECTION("Packet mask with kTangentPressure parses 40-byte stride and rejects truncated buffers") {
+        const uint32_t mask = kStatus | kTime | kButtons | kX | kY | kNormalPressure | kTangentPressure | kOrientation;
+        const size_t stride = compute_wintab_packet_stride(mask);
+        REQUIRE(stride == 40u);
+
+        std::vector<uint8_t> buf;
+        append_val(buf, uint32_t(0u));
+        append_val(buf, uint32_t(42u));
+        append_val(buf, uint32_t(1u));
+        append_val(buf, int32_t(500));
+        append_val(buf, int32_t(600));
+        append_val(buf, uint32_t(4096u));
+        append_val(buf, uint32_t(777u));
+        append_val(buf, int32_t(1200));
+        append_val(buf, int32_t(600));
+        append_val(buf, int32_t(90));
+        REQUIRE(buf.size() == 40u);
+
+        ParsedWinTabPacket pkt{};
+        REQUIRE(parse_wintab_packet_bytes(buf, mask, pkt));
+        CHECK(pkt.normal_pressure == 4096u);
+        CHECK(pkt.tangent_pressure == 777u);
+        CHECK(pkt.orient_azimuth == 1200);
+        CHECK(pkt.orient_twist == 90);
+
+        // Truncated buffer must fail cleanly instead of reading past bounds
+        CHECK(!parse_wintab_packet_bytes(std::span<const uint8_t>(buf.data(), 36u), mask, pkt));
+    }
+}
+
+TEST_CASE("Win32 mouse suppression recovers from stale WinTab proximity without freezing clicks", "[input][tablet][wintab][regression]") {
+    constexpr uint64_t kTimeoutUs = 120000ull;
+
+    // 1. Synthetic pen/touch mouse messages are always suppressed regardless of WinTab state
+    CHECK(evaluate_win32_mouse_suppression(true, false, false, false, 500000ull, 0ull, kTimeoutUs)
+          == MouseSuppressionDecision::SuppressSyntheticPenOrTouch);
+
+    // 2. Real mouse with no active WinTab context is always allowed
+    CHECK(evaluate_win32_mouse_suppression(false, false, true, true, 500000ull, 499000ull, kTimeoutUs)
+          == MouseSuppressionDecision::AllowMouse);
+
+    // 3. Real mouse while WinTab is open but pen is NOT in proximity is allowed
+    CHECK(evaluate_win32_mouse_suppression(false, true, false, false, 500000ull, 499000ull, kTimeoutUs)
+          == MouseSuppressionDecision::AllowMouse);
+
+    // 4. Active WinTab stream (packet arrived 20ms ago < 120ms) suppresses duplicate system mouse
+    CHECK(evaluate_win32_mouse_suppression(false, true, true, true, 500000ull, 480000ull, kTimeoutUs)
+          == MouseSuppressionDecision::SuppressActiveWinTab);
+
+    // 5. Stale WinTab proximity (driver missed WT_PROXIMITY(0), last packet 250ms ago >= 120ms)
+    //    MUST recover and allow real physical mouse clicks instead of freezing the UI!
+    CHECK(evaluate_win32_mouse_suppression(false, true, true, false, 750000ull, 500000ull, kTimeoutUs)
+          == MouseSuppressionDecision::RecoverStaleWinTabAndAllowMouse);
+
+    // 6. Stuck proximity at startup (in_proximity=true, last_wintab_packet_us=0) MUST recover immediately
+    CHECK(evaluate_win32_mouse_suppression(false, true, true, false, 100000ull, 0ull, kTimeoutUs)
+          == MouseSuppressionDecision::RecoverStaleWinTabAndAllowMouse);
+}

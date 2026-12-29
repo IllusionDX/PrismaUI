@@ -582,6 +582,10 @@ public:
     std::shared_ptr<SharedGpuDevice> shared_gpu_device() const;
     Window* window();
 
+    // Injects a synthetic key or pointer event directly through the surface's event pipeline.
+    void dispatch_key_event(KeyEvent ev);
+    void dispatch_pointer_event(PointerEvent ev);
+
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

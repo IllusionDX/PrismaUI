@@ -40,6 +40,58 @@ constexpr bool is_win32_synthetic_touch_extra_info(uint64_t extra_info) noexcept
     return (static_cast<uint32_t>(extra_info) & kWin32MiWpPenOrTouchMask) == kWin32MiWpSignatureTouch;
 }
 
+namespace wintab_pkt {
+inline constexpr uint32_t kStatus          = 0x0002u;
+inline constexpr uint32_t kTime            = 0x0004u;
+inline constexpr uint32_t kButtons         = 0x0040u;
+inline constexpr uint32_t kX               = 0x0080u;
+inline constexpr uint32_t kY               = 0x0100u;
+inline constexpr uint32_t kNormalPressure  = 0x0400u;
+inline constexpr uint32_t kTangentPressure = 0x0800u;
+inline constexpr uint32_t kOrientation     = 0x1000u;
+} // namespace wintab_pkt
+
+struct ParsedWinTabPacket {
+    uint32_t status = 0;
+    uint32_t time_ms = 0;
+    uint32_t buttons = 0;
+    int32_t x = 0;
+    int32_t y = 0;
+    uint32_t normal_pressure = 0;
+    uint32_t tangent_pressure = 0;
+    int32_t orient_azimuth = 0;
+    int32_t orient_altitude = 0;
+    int32_t orient_twist = 0;
+};
+
+/// Returns the packed byte stride of a WinTab packet for the given `lcPktData` bitmask.
+size_t compute_wintab_packet_stride(uint32_t pkt_mask) noexcept;
+
+/// Parses one packed WinTab packet from `packet_bytes` according to `pkt_mask`.
+/// Returns false if `packet_bytes.size()` is smaller than `compute_wintab_packet_stride(pkt_mask)`.
+bool parse_wintab_packet_bytes(std::span<const uint8_t> packet_bytes,
+                               uint32_t pkt_mask,
+                               ParsedWinTabPacket& out_pkt) noexcept;
+
+enum class MouseSuppressionDecision : uint8_t {
+    AllowMouse = 0,
+    SuppressSyntheticPenOrTouch = 1,
+    SuppressActiveWinTab = 2,
+    RecoverStaleWinTabAndAllowMouse = 3
+};
+
+/// Decides whether a Win32 mouse message should be suppressed due to synthetic pen/touch
+/// emulation or an active WinTab stylus stream. When WinTab proximity is stale
+/// (`now_us - last_wintab_packet_us >= stale_timeout_us`), returns
+/// `RecoverStaleWinTabAndAllowMouse` so physical mouse clicks are never frozen.
+MouseSuppressionDecision evaluate_win32_mouse_suppression(bool is_synthetic_pen_or_touch,
+                                                          bool wintab_context_active,
+                                                          bool wintab_in_proximity,
+                                                          bool wintab_tip_down,
+                                                          uint64_t now_us,
+                                                          uint64_t last_wintab_packet_us,
+                                                          uint64_t stale_timeout_us = 120000ull) noexcept;
+
 /// Normalizes a raw hardware pressure reading in `[min_pressure, max_pressure]` into `[0.0f, 1.0f]`.
 /// Safely handles non-zero pressure deadzones (`min_pressure > 0`), negative floors, and degenerate spans.
 float normalize_tablet_pressure(int64_t raw_pressure,

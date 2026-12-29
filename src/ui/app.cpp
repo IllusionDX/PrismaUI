@@ -192,6 +192,7 @@ struct UiSurface::Impl final : public Window {
     bool needs_redraw = true;
     Status last_status = Status::Ok();
     std::chrono::steady_clock::time_point last_frame_time = std::chrono::steady_clock::now();
+    PlatformWindowCallbacks active_cbs{};
 
     void log(LogLevel level, std::string_view message) const override {
         if (opts.log_callback) opts.log_callback(level, message);
@@ -1387,7 +1388,8 @@ bool UiSurface::create_standalone(const WindowOptions& options, RenderRootFn ren
         impl_->plat->configure_window_style(options.decorations, options.kind, options.always_on_top);
         impl_->plat->configure_window_placement(options.initial_position_px, options.owner_native_window);
     }
-    if (!impl_->plat || !impl_->plat->create_toplevel(options.title, options.width, options.height, impl_->make_callbacks())) {
+    impl_->active_cbs = impl_->make_callbacks();
+    if (!impl_->plat || !impl_->plat->create_toplevel(options.title, options.width, options.height, impl_->active_cbs)) {
         impl_->last_status = Status::error(StatusCode::PlatformError, "Failed to create top-level platform window");
         impl_->log(LogLevel::Error, impl_->last_status.message);
         return false;
@@ -1424,7 +1426,8 @@ bool UiSurface::attach_to_parent(void* native_parent, const WindowOptions& optio
     }
     impl_->render_fn = std::move(render_root);
     impl_->plat = create_platform_window();
-    if (!impl_->plat || !impl_->plat->create_embedded(native_parent, options.width, options.height, impl_->make_callbacks())) {
+    impl_->active_cbs = impl_->make_callbacks();
+    if (!impl_->plat || !impl_->plat->create_embedded(native_parent, options.width, options.height, impl_->active_cbs)) {
         impl_->last_status = Status::error(StatusCode::PlatformError, "Failed to attach embedded platform window");
         impl_->log(LogLevel::Error, impl_->last_status.message);
         return false;
@@ -1510,6 +1513,18 @@ std::shared_ptr<SharedGpuDevice> UiSurface::shared_gpu_device() const {
     return impl_->renderer ? impl_->renderer->gpu().shared_device() : nullptr;
 }
 Window* UiSurface::window() { return impl_.get(); }
+
+void UiSurface::dispatch_key_event(KeyEvent ev) {
+    if (impl_ && impl_->active_cbs.on_key) {
+        impl_->active_cbs.on_key(ev);
+    }
+}
+
+void UiSurface::dispatch_pointer_event(PointerEvent ev) {
+    if (impl_ && impl_->active_cbs.on_pointer) {
+        impl_->active_cbs.on_pointer(ev);
+    }
+}
 
 UiSurface* App::open_window(const WindowOptions& options, RenderRootFn render_root) {
     WindowOptions eff_opts = options;
