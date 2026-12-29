@@ -1029,6 +1029,193 @@ TEST_CASE("Win32 Alt key release and SC_KEYMENU never stall in system modal menu
     CHECK(SendMessageW(hwnd, WM_SYSCOMMAND, SC_KEYMENU, 0) == 0);
     CHECK(surf.is_open());
 }
+
+TEST_CASE("Win32 pitfall regressions: focus loss releases held keys, WM_SIZE minimize ignores 0x0, unpaired low surrogate dropped, WM_CAPTURECHANGED releases held buttons without duplicate Left up",
+          "[input][win32][audit][regression]") {
+    WindowOptions wopts{};
+    wopts.width = 320;
+    wopts.height = 240;
+    wopts.visible = false;
+    wopts.backend = PreferredBackend::Software;
+
+    int key_ups = 0;
+    uint32_t last_up_vk = 0;
+    int left_ups = 0;
+    int right_ups = 0;
+    int text_inputs = 0;
+    FocusHandle fh{};
+
+    UiSurface surf;
+    REQUIRE(surf.create_standalone(wopts, [&](Window& w) -> ElementPtr {
+        if (!fh.valid()) {
+            fh = w.create_focus_handle();
+            fh.focus(w);
+        }
+        return div()
+            .id("audit-root")
+            .size_full()
+            .track_focus(fh)
+            .on_key([&](KeyEvent& ev, Window&) {
+                if (!ev.pressed) {
+                    ++key_ups;
+                    last_up_vk = ev.key_code;
+                }
+            })
+            .on_mouse_up([&](MouseUpEvent& ev) {
+                if (ev.button == MouseButton::Left) ++left_ups;
+                if (ev.button == MouseButton::Right) ++right_ups;
+            })
+            .on_text_input([&](TextInputEvent&, Window&) {
+                ++text_inputs;
+            })
+            .into_any();
+    }));
+
+    surf.render_frame();
+    HWND hwnd = static_cast<HWND>(surf.window()->native_window_handle());
+    REQUIRE(hwnd != nullptr);
+
+    // 1) WM_SIZE with SIZE_MINIMIZED (0x0) must NOT shrink viewport to 1x1
+    const Size size_before = surf.window()->viewport_size();
+    REQUIRE(size_before.width > 100.0f);
+    SendMessageW(hwnd, WM_SIZE, SIZE_MINIMIZED, 0);
+    CHECK(surf.window()->viewport_size().width == Catch::Approx(size_before.width));
+    CHECK(surf.window()->viewport_size().height == Catch::Approx(size_before.height));
+
+    // 2) Held key is synthesized as key-up on WM_KILLFOCUS (Alt-Tab / UAC / Win+D)
+    SendMessageW(hwnd, WM_KEYDOWN, VK_SPACE, 0);
+    CHECK(key_ups == 0);
+    SendMessageW(hwnd, WM_KILLFOCUS, 0, 0);
+    CHECK(key_ups == 1);
+    CHECK(last_up_vk == VK_SPACE);
+
+    // 3) Lone unpaired UTF-16 low surrogate in WM_CHAR is silently dropped
+    SendMessageW(hwnd, WM_CHAR, 0xDC00u, 0);
+    CHECK(text_inputs == 0);
+    SendMessageW(hwnd, WM_CHAR, L'A', 0);
+    CHECK(text_inputs == 1);
+
+    // 4) External WM_CAPTURECHANGED releases held Right button (not bogus Left)
+    SendMessageW(hwnd, WM_RBUTTONDOWN, MK_RBUTTON, MAKELPARAM(40, 40));
+    SendMessageW(hwnd, WM_CAPTURECHANGED, 0, 0);
+    CHECK(right_ups == 1);
+    CHECK(left_ups == 0);
+}
 #endif
+
+TEST_CASE("Audit regressions: unnormalized TextRange clamp, DragController cancel on release outside, SoftwareBackend null CpuFramebuffer & DPI redraw, Tablet NaN tilt & barrel button Up, deep a11y tree",
+          "[core][audit][regression]") {
+    // 1) TextBufferInputHandler::clamp_state preserves unnormalized (start > end) selection
+    {
+        SoftwareBackend sb;
+        sb.resize(64, 64);
+        HeadlessWindow win(sb);
+        std::string buf = "Hello PrismaUI";
+        TextBufferInputHandler handler(&buf);
+        handler.set_selection(TextSelection{TextRange{12, 6}, true});
+        auto sel = handler.selected_text_range(true);
+        REQUIRE(sel.has_value());
+        CHECK(sel->range.min() == 6);
+        CHECK(sel->range.max() == 12);
+    }
+
+    // 2) DragController cancels cleanly when mouse returns with left_down == false
+    {
+        SoftwareBackend sb;
+        sb.resize(128, 128);
+        HeadlessWindow win(sb);
+        HitboxRegistry hb;
+        Hitbox src{};
+        src.id = element_id("drag-src");
+        src.bounds = {0, 0, 100, 100};
+        src.on_drag = [](const DragStartEvent&, Window&) -> std::optional<DragPayload> {
+            return DragPayload::make<int>("item", 7, "Item");
+        };
+        hb.insert(std::move(src));
+
+        DragController dc;
+        dc.handle_mouse_down({10, 10}, {}, hb);
+        CHECK(dc.handle_mouse_move({40, 10}, true, {}, hb, win));
+        REQUIRE(dc.is_dragging());
+        // Simulate releasing mouse outside window then re-entering with left_down == false
+        CHECK(!dc.handle_mouse_move({20, 20}, false, {}, hb, win));
+        CHECK(!dc.is_dragging());
+    }
+
+    // 3) SoftwareBackend safely ignores invalid/null CpuFramebuffer and redraws on dpi_scale change
+    {
+        SoftwareBackend sb;
+        sb.resize(64, 64);
+        Scene sc;
+        sc.clear({0, 0, 64, 64});
+        CpuFramebufferView null_view{};
+        sc.paint_cpu_framebuffer({0, 0, 32, 32}, null_view);
+        QuadPrimitive q{};
+        q.bounds = {0, 0, 10, 10};
+        q.background = rgb(0xFF0000);
+        sc.paint_quad(q);
+        sb.render(sc, rgb(0x000000), 1.0f);
+        CHECK(sb.pixel_bgra(15, 5) == 0xFF000000u);
+        // Same scene, same physical size, DPI doubles -> (15, 5) is now inside 20x20 red quad!
+        sb.render(sc, rgb(0x000000), 2.0f);
+        CHECK(sb.pixel_bgra(15, 5) == 0xFFFF0000u);
+    }
+
+    // 4) Tablet NaN orientation tilt guard + matching Up button for secondary barrel stroke
+    {
+        const auto tilt = spherical_orientation_to_tilt_deg(
+            std::numeric_limits<float>::quiet_NaN(), 45.0f, true);
+        CHECK(tilt.tilt_x == 0.0f);
+        CHECK(tilt.tilt_y == 0.0f);
+
+        TabletPacketCoalescer coal;
+        std::vector<PointerEvent> evs;
+        RawTabletPacket p1{};
+        p1.tip_down = true;
+        p1.secondary_barrel_down = true;
+        p1.pressure = 0.5f;
+        RawTabletPacket p2 = p1;
+        p2.tip_down = false;
+        p2.secondary_barrel_down = false;
+        p2.pressure = 0.0f;
+        RawTabletPacket batch[2] = {p1, p2};
+        coal.process_packets(batch, {}, evs);
+        REQUIRE(evs.size() == 2);
+        CHECK(evs[0].action == PointerAction::Down);
+        CHECK(evs[0].button == MouseButton::Right);
+        CHECK(evs[1].action == PointerAction::Up);
+        CHECK(evs[1].button == MouseButton::Right);
+    }
+
+    // 5) build_accessibility_tree preserves deep semantic descendants separated by non-semantic wrappers
+    {
+        HitboxRegistry hb;
+        Hitbox dlg{};
+        dlg.id = 1; dlg.parent_id = 0; dlg.bounds = {0, 0, 200, 200}; dlg.role = Role::Dialog; dlg.aria_label = "Modal";
+        Hitbox wrap1{};
+        wrap1.id = 2; wrap1.parent_id = 1; wrap1.bounds = {0, 0, 200, 200}; wrap1.role = Role::None;
+        Hitbox grp{};
+        grp.id = 3; grp.parent_id = 2; grp.bounds = {10, 10, 180, 180}; grp.role = Role::Checkbox; grp.aria_label = "Footer";
+        Hitbox wrap2{};
+        wrap2.id = 4; wrap2.parent_id = 3; wrap2.bounds = {10, 10, 180, 180}; wrap2.role = Role::None;
+        Hitbox btn{};
+        btn.id = 5; btn.parent_id = 4; btn.bounds = {20, 20, 80, 30}; btn.role = Role::Button; btn.aria_label = "OK";
+        hb.insert(std::move(dlg));
+        hb.insert(std::move(wrap1));
+        hb.insert(std::move(grp));
+        hb.insert(std::move(wrap2));
+        hb.insert(std::move(btn));
+
+        auto roots = build_accessibility_tree(hb, 5);
+        REQUIRE(roots.size() == 1);
+        CHECK(roots[0].id == 1);
+        REQUIRE(roots[0].children.size() == 1);
+        CHECK(roots[0].children[0].id == 3);
+        REQUIRE(roots[0].children[0].children.size() == 1);
+        CHECK(roots[0].children[0].children[0].id == 5);
+        CHECK(roots[0].children[0].children[0].focused);
+    }
+}
+
 
 

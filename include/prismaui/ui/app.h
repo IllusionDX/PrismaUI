@@ -579,6 +579,9 @@ public:
     bool fire_due_timers();
     int next_timer_wait_ms() const;
     void collect_poll_fds(std::vector<int>& out_fds) const;
+    bool has_pending_events() const;
+    bool prepare_poll();
+    void finish_poll(bool fd_ready);
     bool run_custom_loop(std::function<void()> tick);
     Status last_status() const;
     std::shared_ptr<SharedGpuDevice> shared_gpu_device() const;
@@ -596,7 +599,7 @@ private:
 class App {
 public:
     App() = default;
-    ~App() = default;
+    ~App();
 
     App(const App&) = delete;
     App& operator=(const App&) = delete;
@@ -630,10 +633,15 @@ public:
     size_t window_count() const { return surfaces_.size(); }
 
 private:
+    struct ManagedSurface {
+        std::unique_ptr<UiSurface> surface;
+        UiSurface* owner = nullptr;
+    };
+
     bool share_gpu_device_ = true;
     std::shared_ptr<SharedGpuDevice> shared_device_;
     std::shared_ptr<BackgroundExecutor> background_executor_;
-    std::vector<std::unique_ptr<UiSurface>> surfaces_;
+    std::vector<ManagedSurface> surfaces_;
 };
 
 int run_app(const WindowOptions& options, RenderRootFn render_root);

@@ -54,57 +54,53 @@ std::vector<AccessibilityNode> build_accessibility_tree(const HitboxRegistry& hi
         flat.push_back(std::move(node));
     }
 
-    auto attach_children = [&](auto& self, AccessibilityNode& parent) -> void {
-        for (size_t i = 0; i < flat.size(); ++i) {
-            if (flat[i].id != 0 && flat[i].parent_id == parent.id && flat[i].id != parent.id) {
-                AccessibilityNode child = flat[i];
-                self(self, child);
-                parent.children.push_back(std::move(child));
-            }
-        }
-    };
+    // Precompute each semantic node's nearest semantic ancestor (with cycle guard)
+    // so deep descendants separated by non-semantic layout wrappers are preserved.
+    std::unordered_map<uint64_t, size_t> id_to_index;
+    id_to_index.reserve(flat.size());
+    for (size_t i = 0; i < flat.size(); ++i) {
+        if (flat[i].id != 0) id_to_index[flat[i].id] = i;
+    }
 
-    auto has_semantic_ancestor = [&](uint64_t pid) -> bool {
-        uint64_t cur = pid;
+    std::vector<std::vector<size_t>> children_by_idx(flat.size());
+    std::vector<size_t> root_indices;
+    for (size_t i = 0; i < flat.size(); ++i) {
+        uint64_t cur = flat[i].parent_id;
+        uint64_t nearest = 0;
         size_t guard = 0;
         while (cur != 0 && guard++ < all.size()) {
-            for (const auto& fn : flat) {
-                if (fn.id == cur) return true;
+            if (cur != flat[i].id && id_to_index.find(cur) != id_to_index.end()) {
+                nearest = cur;
+                break;
             }
             const Hitbox* phb = hitboxes.find_by_id(cur);
             if (!phb || phb->parent_id == cur) break;
             cur = phb->parent_id;
         }
-        return false;
+        if (nearest != 0) {
+            children_by_idx[id_to_index[nearest]].push_back(i);
+        } else {
+            root_indices.push_back(i);
+        }
+    }
+
+    std::vector<uint8_t> visited(flat.size(), 0);
+    auto build_subtree = [&](auto& self, size_t idx) -> AccessibilityNode {
+        AccessibilityNode node = flat[idx];
+        visited[idx] = 1;
+        for (size_t child_idx : children_by_idx[idx]) {
+            if (!visited[child_idx]) {
+                node.children.push_back(self(self, child_idx));
+            }
+        }
+        return node;
     };
 
     std::vector<AccessibilityNode> roots;
-    for (const auto& n : flat) {
-        if (!has_semantic_ancestor(n.parent_id)) {
-            AccessibilityNode root = n;
-            // Attach descendants whose nearest semantic ancestor is `root.id`
-            for (const auto& cand : flat) {
-                if (cand.id == root.id) continue;
-                uint64_t cur = cand.parent_id;
-                uint64_t nearest = 0;
-                size_t guard = 0;
-                while (cur != 0 && guard++ < all.size()) {
-                    bool found_sem = false;
-                    for (const auto& fn : flat) {
-                        if (fn.id == cur) { nearest = cur; found_sem = true; break; }
-                    }
-                    if (found_sem) break;
-                    const Hitbox* phb = hitboxes.find_by_id(cur);
-                    if (!phb || phb->parent_id == cur) break;
-                    cur = phb->parent_id;
-                }
-                if (nearest == root.id) {
-                    AccessibilityNode child = cand;
-                    attach_children(attach_children, child);
-                    root.children.push_back(std::move(child));
-                }
-            }
-            roots.push_back(std::move(root));
+    roots.reserve(root_indices.size());
+    for (size_t ridx : root_indices) {
+        if (!visited[ridx]) {
+            roots.push_back(build_subtree(build_subtree, ridx));
         }
     }
     return roots;
@@ -419,8 +415,9 @@ struct UiSurface::Impl final : public Window {
         if (timers.empty()) return false;
         const auto now = std::chrono::steady_clock::now();
         bool fired = false;
-        // Index-based loop so callbacks can safely add or cancel timers
-        for (size_t i = 0; i < timers.size(); ++i) {
+        // Snapshot `count` so a self-rescheduling 0ms timer fires on the next tick instead of looping infinitely.
+        const size_t count = timers.size();
+        for (size_t i = 0; i < count; ++i) {
             if (timers[i].cancelled || timers[i].next_fire > now) continue;
             auto cb = timers[i].callback;
             if (timers[i].repeating) {
@@ -537,6 +534,7 @@ struct UiSurface::Impl final : public Window {
 
         glyph_cache.reset();
         vector_cache.reset();
+        image_cache_ptr.reset();
         auto soft = create_platform_renderer(*plat, PreferredBackend::Software);
         if (!soft) {
             last_status = Status::error(StatusCode::GraphicsError, "Fallback to Software backend failed");
@@ -624,6 +622,13 @@ struct UiSurface::Impl final : public Window {
         cbs.on_window_focus = [this](bool active) {
             window_focused_val = active;
             if (!active) {
+                drag_controller_.cancel();
+                actions.reset_pending_chords();
+                if (TextInputHandler* h = active_text_input_handler()) {
+                    if (h->marked_text_range().has_value()) {
+                        h->unmark_text(*this);
+                    }
+                }
                 if (captured_id != 0) release_mouse();
                 pressed_id = 0;
             }
@@ -637,7 +642,9 @@ struct UiSurface::Impl final : public Window {
         };
         cbs.on_mouse_down = [this](MouseDownEvent& ev) {
             mouse_pos = ev.position;
-            pressed_id = 0;
+            if (ev.button == MouseButton::Left) {
+                pressed_id = 0;
+            }
             ev.click_count = update_click_streak(ev.position, ev.button);
 
             if (ev.button == MouseButton::Left) {
@@ -646,43 +653,51 @@ struct UiSurface::Impl final : public Window {
 
             std::vector<const Hitbox*> stack;
             hitboxes.hits_at(ev.position, stack);
+            std::vector<uint64_t> stack_ids;
+            stack_ids.reserve(stack.size());
+            uint64_t next_focus = 0;
+            for (const Hitbox* hb : stack) {
+                stack_ids.push_back(hb->id);
+                if (ev.button == MouseButton::Left && pressed_id == 0 &&
+                    (hb->on_click || hb->on_mouse_down || hb->on_pointer || hb->is_click_focusable())) {
+                    pressed_id = hb->id;
+                }
+                if (ev.button == MouseButton::Left && next_focus == 0 && hb->is_click_focusable() && hb->id != 0) {
+                    next_focus = hb->id;
+                }
+            }
 
-            if (!stack.empty()) {
+            if (!stack_ids.empty()) {
                 ev.phase = EventPhase::Capture;
-                for (int i = static_cast<int>(stack.size()) - 1; i >= 0; --i) {
-                    const Hitbox* hb = stack[static_cast<size_t>(i)];
-                    if (hb->on_mouse_down_capture) {
-                        hb->on_mouse_down_capture(ev);
+                for (int i = static_cast<int>(stack_ids.size()) - 1; i >= 0; --i) {
+                    const Hitbox* hb = hitboxes.find_by_id(stack_ids[static_cast<size_t>(i)]);
+                    if (hb && hb->on_mouse_down_capture) {
+                        auto cb = hb->on_mouse_down_capture;
+                        cb(ev);
                         if (ev.handled) break;
                     }
                 }
 
-                uint64_t next_focus = 0;
-                for (const Hitbox* hb : stack) {
-                    if (ev.button == MouseButton::Left && pressed_id == 0 &&
-                        (hb->on_click || hb->on_mouse_down || hb->on_pointer || hb->is_click_focusable())) {
-                        pressed_id = hb->id;
-                    }
-                    if (ev.button == MouseButton::Left && next_focus == 0 && hb->is_click_focusable() && hb->id != 0) {
-                        next_focus = hb->id;
-                    }
-                }
-
                 if (!ev.handled && ev.button == MouseButton::Left) {
-                    const Hitbox* top_hb = stack.front();
-                    if (top_hb->window_control == WindowControlArea::Drag && !top_hb->on_click && !top_hb->on_mouse_down) {
-                        if (ev.click_count == 2) {
-                            plat->toggle_maximize();
-                        } else {
-                            plat->start_system_move();
+                    if (const Hitbox* top_hb = hitboxes.find_by_id(stack_ids.front())) {
+                        if (top_hb->window_control == WindowControlArea::Drag && !top_hb->on_click && !top_hb->on_mouse_down) {
+                            if (ev.click_count == 2) {
+                                plat->toggle_maximize();
+                            } else {
+                                plat->start_system_move();
+                            }
+                            ev.handled = true;
                         }
-                        ev.handled = true;
                     }
                 }
                 if (!ev.handled) {
                     ev.phase = EventPhase::Bubble;
-                    for (const Hitbox* hb : stack) {
+                    for (uint64_t id : stack_ids) {
+                        const Hitbox* hb = hitboxes.find_by_id(id);
+                        if (!hb) continue;
+                        const bool has_click = static_cast<bool>(hb->on_click);
                         if (hb->on_pointer) {
+                            auto ptr_cb = hb->on_pointer;
                             PointerEvent pe{};
                             pe.pointer_id = 0;
                             pe.pointer_type = PointerType::Mouse;
@@ -695,13 +710,18 @@ struct UiSurface::Impl final : public Window {
                             pe.sample.pressure = 1.0f;
                             pe.coalesced.push_back(pe.sample);
                             pe.mods = ev.mods;
-                            hb->on_pointer(pe);
+                            ptr_cb(pe);
                             ev.handled = pe.handled;
                         }
-                        if (!ev.handled && hb->on_mouse_down) {
-                            hb->on_mouse_down(ev);
+                        if (!ev.handled) {
+                            if (const Hitbox* hb2 = hitboxes.find_by_id(id)) {
+                                if (hb2->on_mouse_down) {
+                                    auto down_cb = hb2->on_mouse_down;
+                                    down_cb(ev);
+                                }
+                            }
                         }
-                        if (ev.handled || hb->on_click) break;
+                        if (ev.handled || has_click) break;
                     }
                 }
 
@@ -780,25 +800,29 @@ struct UiSurface::Impl final : public Window {
             }
 
             hitboxes.resolve_hover(mouse_pos, captured_id);
-            const auto& curr_hovered = hitboxes.hovered_ids();
+            const auto curr_hovered = hitboxes.hovered_ids();
             const bool hover_changed = (curr_hovered != prev_hovered_ids);
 
             if (hover_changed) {
+                std::vector<uint64_t> left_ids;
+                std::vector<uint64_t> entered_ids;
                 for (uint64_t old_id : prev_hovered_ids) {
-                    if (curr_hovered.find(old_id) == curr_hovered.end()) {
-                        if (const Hitbox* h = hitboxes.find_by_id(old_id)) {
-                            if (h->on_mouse_leave) h->on_mouse_leave();
-                        }
-                    }
+                    if (curr_hovered.find(old_id) == curr_hovered.end()) left_ids.push_back(old_id);
                 }
                 for (uint64_t new_id : curr_hovered) {
-                    if (prev_hovered_ids.find(new_id) == prev_hovered_ids.end()) {
-                        if (const Hitbox* h = hitboxes.find_by_id(new_id)) {
-                            if (h->on_mouse_enter) h->on_mouse_enter();
-                        }
-                    }
+                    if (prev_hovered_ids.find(new_id) == prev_hovered_ids.end()) entered_ids.push_back(new_id);
                 }
                 prev_hovered_ids = curr_hovered;
+                for (uint64_t old_id : left_ids) {
+                    if (const Hitbox* h = hitboxes.find_by_id(old_id)) {
+                        if (h->on_mouse_leave) { auto cb = h->on_mouse_leave; cb(); }
+                    }
+                }
+                for (uint64_t new_id : entered_ids) {
+                    if (const Hitbox* h = hitboxes.find_by_id(new_id)) {
+                        if (h->on_mouse_enter) { auto cb = h->on_mouse_enter; cb(); }
+                    }
+                }
             }
 
             if (const Hitbox* active = captured_id ? hitboxes.find_by_id(captured_id) : hitboxes.top_hit(mouse_pos)) {
@@ -853,7 +877,9 @@ struct UiSurface::Impl final : public Window {
                     }
                 }
             }
-            pressed_id = 0;
+            if (ev.button == MouseButton::Left) {
+                pressed_id = 0;
+            }
             if (captured_id != 0) release_mouse();
             needs_redraw = true;
             if (plat->is_embedded()) plat->invalidate();
@@ -875,10 +901,15 @@ struct UiSurface::Impl final : public Window {
             } else {
                 hitboxes.hits_at(ev.sample.position, stack);
             }
+            std::vector<uint64_t> stack_ids;
+            stack_ids.reserve(stack.size());
+            for (const Hitbox* hb : stack) stack_ids.push_back(hb->id);
 
-            for (const Hitbox* hb : stack) {
-                if (hb->on_pointer) {
-                    hb->on_pointer(ev);
+            for (uint64_t id : stack_ids) {
+                const Hitbox* hb = hitboxes.find_by_id(id);
+                if (hb && hb->on_pointer) {
+                    auto cb = hb->on_pointer;
+                    cb(ev);
                     if (ev.handled) break;
                 }
             }
@@ -888,7 +919,9 @@ struct UiSurface::Impl final : public Window {
                     const uint32_t streak = update_click_streak(ev.sample.position, ev.button);
                     uint64_t next_focus = 0;
                     uint64_t next_pressed = 0;
-                    for (const Hitbox* hb : stack) {
+                    for (uint64_t id : stack_ids) {
+                        const Hitbox* hb = hitboxes.find_by_id(id);
+                        if (!hb) continue;
                         if (ev.button == MouseButton::Left && next_pressed == 0 &&
                             (hb->on_click || hb->on_mouse_down || hb->on_pointer || hb->is_click_focusable())) {
                             next_pressed = hb->id;
@@ -898,8 +931,8 @@ struct UiSurface::Impl final : public Window {
                             next_focus = hb->id;
                         }
                     }
-                    pressed_id = next_pressed;
                     if (ev.button == MouseButton::Left) {
+                        pressed_id = next_pressed;
                         apply_focus_change(next_focus, false);
                     }
 
@@ -908,29 +941,35 @@ struct UiSurface::Impl final : public Window {
                             drag_controller_.handle_mouse_down(ev.sample.position, ev.mods, hitboxes);
                         }
                         MouseDownEvent me{ev.sample.position, ev.button, ev.mods, streak, false, EventPhase::Capture};
-                        for (int i = static_cast<int>(stack.size()) - 1; i >= 0; --i) {
-                            const Hitbox* hb = stack[static_cast<size_t>(i)];
-                            if (hb->on_mouse_down_capture) {
-                                hb->on_mouse_down_capture(me);
+                        for (int i = static_cast<int>(stack_ids.size()) - 1; i >= 0; --i) {
+                            const Hitbox* hb = hitboxes.find_by_id(stack_ids[static_cast<size_t>(i)]);
+                            if (hb && hb->on_mouse_down_capture) {
+                                auto cb = hb->on_mouse_down_capture;
+                                cb(me);
                                 if (me.handled) break;
                             }
                         }
-                        if (!me.handled && ev.button == MouseButton::Left && !stack.empty()) {
-                            const Hitbox* top_hb = stack.front();
-                            if (top_hb->window_control == WindowControlArea::Drag &&
-                                !top_hb->on_click && !top_hb->on_mouse_down) {
-                                if (streak == 2) plat->toggle_maximize();
-                                else plat->start_system_move();
-                                me.handled = true;
+                        if (!me.handled && ev.button == MouseButton::Left && !stack_ids.empty()) {
+                            if (const Hitbox* top_hb = hitboxes.find_by_id(stack_ids.front())) {
+                                if (top_hb->window_control == WindowControlArea::Drag &&
+                                    !top_hb->on_click && !top_hb->on_mouse_down) {
+                                    if (streak == 2) plat->toggle_maximize();
+                                    else plat->start_system_move();
+                                    me.handled = true;
+                                }
                             }
                         }
                         if (!me.handled) {
                             me.phase = EventPhase::Bubble;
-                            for (const Hitbox* hb : stack) {
+                            for (uint64_t id : stack_ids) {
+                                const Hitbox* hb = hitboxes.find_by_id(id);
+                                if (!hb) continue;
+                                const bool has_click = static_cast<bool>(hb->on_click);
                                 if (hb->on_mouse_down) {
-                                    hb->on_mouse_down(me);
+                                    auto cb = hb->on_mouse_down;
+                                    cb(me);
                                 }
-                                if (me.handled || hb->on_click) break;
+                                if (me.handled || has_click) break;
                             }
                         }
                     }
@@ -952,27 +991,34 @@ struct UiSurface::Impl final : public Window {
                         me.right_down = (ev.buttons_mask & pointer_buttons::Right) != 0;
                         me.middle_down = (ev.buttons_mask & pointer_buttons::Middle) != 0;
                         me.mods = ev.mods;
-                        for (const Hitbox* hb : stack) {
-                            if (hb->on_mouse_move) {
-                                hb->on_mouse_move(me);
+                        for (uint64_t id : stack_ids) {
+                            const Hitbox* hb = hitboxes.find_by_id(id);
+                            if (hb && hb->on_mouse_move) {
+                                auto cb = hb->on_mouse_move;
+                                cb(me);
                                 if (me.handled) break;
                             }
                         }
                     }
                 } else if (ev.action == PointerAction::Up || ev.action == PointerAction::Cancel) {
-                    if (!ev.handled && ev.action == PointerAction::Up && ev.button == MouseButton::Left &&
-                        drag_controller_.handle_mouse_up(ev.sample.position, ev.mods, hitboxes, *this)) {
-                        pressed_id = 0;
-                        if (captured_id != 0) release_mouse();
-                        needs_redraw = true;
-                        if (plat->is_embedded()) plat->invalidate();
-                        return;
+                    if (ev.action == PointerAction::Cancel) {
+                        drag_controller_.cancel();
+                    } else if (ev.button == MouseButton::Left && drag_controller_.is_dragging()) {
+                        if (drag_controller_.handle_mouse_up(ev.sample.position, ev.mods, hitboxes, *this)) {
+                            pressed_id = 0;
+                            if (captured_id != 0) release_mouse();
+                            needs_redraw = true;
+                            if (plat->is_embedded()) plat->invalidate();
+                            return;
+                        }
                     }
                     if (!ev.handled) {
                         MouseUpEvent me{ev.sample.position, ev.button, ev.mods, false};
-                        for (const Hitbox* hb : stack) {
-                            if (hb->on_mouse_up) {
-                                hb->on_mouse_up(me);
+                        for (uint64_t id : stack_ids) {
+                            const Hitbox* hb = hitboxes.find_by_id(id);
+                            if (hb && hb->on_mouse_up) {
+                                auto cb = hb->on_mouse_up;
+                                cb(me);
                                 if (me.handled) break;
                             }
                         }
@@ -981,44 +1027,49 @@ struct UiSurface::Impl final : public Window {
                             hitboxes.hits_at(ev.sample.position, release_stack);
                             for (const Hitbox* hb : release_stack) {
                                 if (hb->id == pressed_id && hb->on_click) {
+                                    auto cb = hb->on_click;
                                     ClickEvent ce{ev.sample.position, ev.mods, false, std::max(1u, click_streak)};
-                                    hb->on_click(ce, *this);
+                                    cb(ce, *this);
                                     break;
                                 }
                             }
                         }
                     }
-                    pressed_id = 0;
+                    if (ev.button == MouseButton::Left || ev.action == PointerAction::Cancel) {
+                        pressed_id = 0;
+                    }
                     if (captured_id != 0) release_mouse();
                 }
 
                 // Keep hover highlights, enter/leave callbacks, and cursor feedback synchronized with stylus motion.
                 hitboxes.resolve_hover(mouse_pos, captured_id);
-                const auto& curr_hovered = hitboxes.hovered_ids();
+                const auto curr_hovered = hitboxes.hovered_ids();
                 if (curr_hovered != prev_hovered_ids) {
+                    std::vector<uint64_t> left_ids;
+                    std::vector<uint64_t> entered_ids;
                     for (uint64_t old_id : prev_hovered_ids) {
-                        if (curr_hovered.find(old_id) == curr_hovered.end()) {
-                            if (const Hitbox* h = hitboxes.find_by_id(old_id)) {
-                                if (h->on_mouse_leave) h->on_mouse_leave();
-                            }
-                        }
+                        if (curr_hovered.find(old_id) == curr_hovered.end()) left_ids.push_back(old_id);
                     }
                     for (uint64_t new_id : curr_hovered) {
-                        if (prev_hovered_ids.find(new_id) == prev_hovered_ids.end()) {
-                            if (const Hitbox* h = hitboxes.find_by_id(new_id)) {
-                                if (h->on_mouse_enter) h->on_mouse_enter();
-                            }
-                        }
+                        if (prev_hovered_ids.find(new_id) == prev_hovered_ids.end()) entered_ids.push_back(new_id);
                     }
                     prev_hovered_ids = curr_hovered;
+                    for (uint64_t old_id : left_ids) {
+                        if (const Hitbox* h = hitboxes.find_by_id(old_id)) {
+                            if (h->on_mouse_leave) { auto cb = h->on_mouse_leave; cb(); }
+                        }
+                    }
+                    for (uint64_t new_id : entered_ids) {
+                        if (const Hitbox* h = hitboxes.find_by_id(new_id)) {
+                            if (h->on_mouse_enter) { auto cb = h->on_mouse_enter; cb(); }
+                        }
+                    }
                 }
                 if (const Hitbox* active = captured_id ? hitboxes.find_by_id(captured_id) : hitboxes.top_hit(mouse_pos)) {
                     plat->set_cursor(active->cursor);
                 } else {
                     plat->set_cursor(CursorKind::Default);
                 }
-            } else if (ev.action == PointerAction::Up || ev.action == PointerAction::Cancel) {
-                if (captured_id != 0) release_mouse();
             }
 
             needs_redraw = true;
@@ -1296,6 +1347,12 @@ struct UiSurface::Impl final : public Window {
             };
             root->prepaint(layout.bounds(root_id), *this, pcx);
             pcx.flush_deferred(*this);
+            if (captured_id != 0 && !hitboxes.find_by_id(captured_id)) {
+                release_mouse();
+            }
+            if (pressed_id != 0 && !hitboxes.find_by_id(pressed_id)) {
+                pressed_id = 0;
+            }
             sync_active_text_input_caret_rect();
 
             hitboxes.resolve_hover(mouse_pos, captured_id);
@@ -1518,6 +1575,15 @@ int UiSurface::next_timer_wait_ms() const { return impl_->next_timer_wait_ms(); 
 void UiSurface::collect_poll_fds(std::vector<int>& out_fds) const {
     if (impl_->plat) impl_->plat->collect_poll_fds(out_fds);
 }
+bool UiSurface::has_pending_events() const {
+    return impl_->plat ? impl_->plat->has_pending_events() : false;
+}
+bool UiSurface::prepare_poll() {
+    return impl_->plat ? impl_->plat->prepare_poll() : true;
+}
+void UiSurface::finish_poll(bool fd_ready) {
+    if (impl_->plat) impl_->plat->finish_poll(fd_ready);
+}
 bool UiSurface::run_custom_loop(std::function<void()> tick) {
     return impl_->plat ? impl_->plat->run_custom_loop(std::move(tick)) : false;
 }
@@ -1539,6 +1605,14 @@ void UiSurface::dispatch_pointer_event(PointerEvent ev) {
     }
 }
 
+App::~App() {
+    // Destroy floating/child surfaces before their owner surfaces so GPU swapchains
+    // always tear down while their native window handles are still valid.
+    while (!surfaces_.empty()) {
+        surfaces_.pop_back();
+    }
+}
+
 UiSurface* App::open_window(const WindowOptions& options, RenderRootFn render_root) {
     WindowOptions eff_opts = options;
     if (share_gpu_device_ && !eff_opts.shared_device && shared_device_) {
@@ -1555,7 +1629,7 @@ UiSurface* App::open_window(const WindowOptions& options, RenderRootFn render_ro
         shared_device_ = surf->shared_gpu_device();
     }
     UiSurface* ptr = surf.get();
-    surfaces_.push_back(std::move(surf));
+    surfaces_.push_back({std::move(surf), nullptr});
     return ptr;
 }
 
@@ -1572,42 +1646,81 @@ UiSurface* App::open_floating_window(UiSurface& owner, WindowOptions options, Re
             options.shared_device = shared_device_;
         }
     }
-    return open_window(options, std::move(render_root));
+    UiSurface* ptr = open_window(options, std::move(render_root));
+    if (ptr && !surfaces_.empty() && surfaces_.back().surface.get() == ptr) {
+        surfaces_.back().owner = &owner;
+    }
+    return ptr;
 }
 
 int App::run() {
     if (surfaces_.empty()) return 0;
 
-    auto step_all = [this]() -> bool {
-        // Index-based iteration avoids vector iterator invalidation when an input callback
-        // opens a tear-off floating window during `pump_events()` or `drain_tasks()`.
+    auto prune_closed = [this]() {
+        // Close owned floating windows before destroying their owner so swapchains tear down safely.
+        bool changed = true;
+        while (changed) {
+            changed = false;
+            for (auto& ms : surfaces_) {
+                if (!ms.surface || !ms.surface->is_open()) continue;
+                if (ms.owner) {
+                    bool owner_alive = false;
+                    for (const auto& cand : surfaces_) {
+                        if (cand.surface.get() == ms.owner && cand.surface->is_open()) {
+                            owner_alive = true;
+                            break;
+                        }
+                    }
+                    if (!owner_alive) {
+                        if (ms.surface->window()) ms.surface->window()->quit();
+                        ms.surface.reset();
+                        changed = true;
+                    }
+                }
+            }
+        }
+        // Erase in reverse order so floating children destroy before owners.
+        for (size_t i = surfaces_.size(); i > 0; --i) {
+            if (!surfaces_[i - 1].surface || !surfaces_[i - 1].surface->is_open()) {
+                surfaces_.erase(surfaces_.begin() + static_cast<ptrdiff_t>(i - 1));
+            }
+        }
+    };
+
+    auto step_all = [this, &prune_closed]() -> bool {
+        // Index-based iteration with raw pointer survives `surfaces_.push_back()` reallocation.
         for (size_t i = 0; i < surfaces_.size(); ++i) {
-            if (surfaces_[i] && surfaces_[i]->is_open()) {
-                surfaces_[i]->pump_events();
+            UiSurface* s = surfaces_[i].surface.get();
+            if (s && s->is_open()) {
+                s->pump_events();
             }
         }
 
-        surfaces_.erase(
-            std::remove_if(surfaces_.begin(), surfaces_.end(),
-                           [](const std::unique_ptr<UiSurface>& s) { return !s || !s->is_open(); }),
-            surfaces_.end());
+        prune_closed();
         if (surfaces_.empty()) return false;
 
         bool any_active = false;
         for (size_t i = 0; i < surfaces_.size(); ++i) {
-            auto& s = surfaces_[i];
-            if (!s) continue;
+            UiSurface* s = surfaces_[i].surface.get();
+            if (!s || !s->is_open()) continue;
             s->drain_tasks();
             s->fire_due_timers();
-            if (s->needs_redraw() || s->has_active_animations()) {
+            if (s->is_open() && (s->needs_redraw() || s->has_active_animations())) {
                 s->render_frame();
-                if (s->has_active_animations() || s->needs_redraw()) any_active = true;
+            }
+        }
+        // Post-scan all surfaces so cross-window `request_redraw()` from surface B -> A is never missed.
+        for (size_t i = 0; i < surfaces_.size(); ++i) {
+            UiSurface* s = surfaces_[i].surface.get();
+            if (s && s->is_open() && (s->needs_redraw() || s->has_active_animations() || s->has_pending_events())) {
+                any_active = true;
+                break;
             }
         }
         return any_active;
     };
 
-    if (surfaces_.front()->run_custom_loop([&]() { (void)step_all(); })) {
+    if (surfaces_.front().surface->run_custom_loop([&]() { (void)step_all(); })) {
         return 0;
     }
 
@@ -1618,31 +1731,57 @@ int App::run() {
 
         if (!any_active) {
             int min_timer_ms = -1;
+            bool has_queued = false;
             fds.clear();
-            for (const auto& s : surfaces_) {
-                s->collect_poll_fds(fds);
-                int tw = s->next_timer_wait_ms();
+            for (const auto& ms : surfaces_) {
+                if (!ms.surface) continue;
+                if (ms.surface->has_pending_events()) {
+                    has_queued = true;
+                    break;
+                }
+                ms.surface->collect_poll_fds(fds);
+                int tw = ms.surface->next_timer_wait_ms();
                 if (tw >= 0 && (min_timer_ms < 0 || tw < min_timer_ms)) {
                     min_timer_ms = tw;
                 }
             }
+            if (has_queued) continue;
 #if defined(__unix__) || defined(__APPLE__)
             if (!fds.empty()) {
+                bool all_prepared = true;
+                size_t prepared_count = 0;
+                for (size_t i = 0; i < surfaces_.size(); ++i) {
+                    if (surfaces_[i].surface && !surfaces_[i].surface->prepare_poll()) {
+                        all_prepared = false;
+                        break;
+                    }
+                    ++prepared_count;
+                }
+                if (!all_prepared) {
+                    for (size_t i = 0; i < prepared_count; ++i) {
+                        if (surfaces_[i].surface) surfaces_[i].surface->finish_poll(false);
+                    }
+                    continue;
+                }
                 std::vector<struct pollfd> pfds;
                 pfds.reserve(fds.size());
                 for (int fd : fds) {
                     if (fd >= 0) pfds.push_back({fd, POLLIN, 0});
                 }
+                int pr = 0;
                 if (!pfds.empty()) {
-                    ::poll(pfds.data(), static_cast<nfds_t>(pfds.size()), min_timer_ms);
-                    continue;
+                    pr = ::poll(pfds.data(), static_cast<nfds_t>(pfds.size()), min_timer_ms);
                 }
+                for (auto& ms : surfaces_) {
+                    if (ms.surface) ms.surface->finish_poll(pr > 0);
+                }
+                continue;
             }
 #endif
             if (min_timer_ms >= 0) {
-                surfaces_.front()->wait_events_timeout(min_timer_ms);
+                surfaces_.front().surface->wait_events_timeout(min_timer_ms);
             } else {
-                surfaces_.front()->wait_events();
+                surfaces_.front().surface->wait_events();
             }
         }
     }

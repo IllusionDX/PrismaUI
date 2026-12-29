@@ -750,7 +750,9 @@ bool VulkanBackend::create_render_passes() {
         dep.dstSubpass = 0;
         dep.srcStageMask = vk::kVK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | vk::kVK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
         dep.dstStageMask = vk::kVK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-        dep.srcAccessMask = 0;
+        dep.srcAccessMask = (load_op == vk::VK_ATTACHMENT_LOAD_OP_LOAD)
+                                ? vk::kVK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT
+                                : 0;
         dep.dstAccessMask = vk::kVK_ACCESS_COLOR_ATTACHMENT_READ_BIT | vk::kVK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
 
         vk::VkRenderPassCreateInfo rpci{};
@@ -972,6 +974,10 @@ bool VulkanBackend::create_pipelines() {
 
 void VulkanBackend::destroy_swapchain() {
     if (!device_) return;
+    for (vk::VkSemaphore sem : swapchain_render_done_) {
+        if (sem) vk_->vkDestroySemaphore(device_, sem, nullptr);
+    }
+    swapchain_render_done_.clear();
     for (vk::VkFramebuffer fb : swapchain_fbs_) {
         if (fb) vk_->vkDestroyFramebuffer(device_, fb, nullptr);
     }
@@ -1029,13 +1035,14 @@ bool VulkanBackend::recreate_swapchain(bool vsync) {
     }
 
     vk::VkExtent2D ext{};
-    if (caps.currentExtent.width != 0xFFFFFFFFu && caps.currentExtent.width > 0) {
+    if (caps.currentExtent.width != 0xFFFFFFFFu && caps.currentExtent.height != 0xFFFFFFFFu) {
         ext = caps.currentExtent;
     } else {
         ext.width = std::clamp(static_cast<uint32_t>(width_), caps.minImageExtent.width, caps.maxImageExtent.width);
         ext.height = std::clamp(static_cast<uint32_t>(height_), caps.minImageExtent.height, caps.maxImageExtent.height);
     }
     if (ext.width == 0 || ext.height == 0) return false;
+    const bool size_changed = (static_cast<int>(ext.width) != width_ || static_cast<int>(ext.height) != height_);
     width_ = static_cast<int>(ext.width);
     height_ = static_cast<int>(ext.height);
 
@@ -1044,6 +1051,10 @@ bool VulkanBackend::recreate_swapchain(bool vsync) {
         img_count = caps.maxImageCount;
     }
 
+    for (vk::VkSemaphore sem : swapchain_render_done_) {
+        if (sem) vk_->vkDestroySemaphore(device_, sem, nullptr);
+    }
+    swapchain_render_done_.clear();
     for (vk::VkFramebuffer fb : swapchain_fbs_) {
         if (fb) vk_->vkDestroyFramebuffer(device_, fb, nullptr);
     }
@@ -1052,6 +1063,21 @@ bool VulkanBackend::recreate_swapchain(bool vsync) {
         if (iv) vk_->vkDestroyImageView(device_, iv, nullptr);
     }
     swapchain_views_.clear();
+
+    vk::VkFlags chosen_alpha = vk::kVK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+    if ((caps.supportedCompositeAlpha & vk::kVK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR) == 0) {
+        constexpr vk::VkFlags kAlphaCandidates[] = {
+            0x00000002u, // VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR
+            0x00000004u, // VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR
+            0x00000008u  // VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR
+        };
+        for (vk::VkFlags cand : kAlphaCandidates) {
+            if ((caps.supportedCompositeAlpha & cand) != 0) {
+                chosen_alpha = cand;
+                break;
+            }
+        }
+    }
 
     vk::VkSwapchainKHR old_sc = swapchain_;
     vk::VkSwapchainCreateInfoKHR scci{};
@@ -1067,7 +1093,7 @@ bool VulkanBackend::recreate_swapchain(bool vsync) {
     scci.preTransform = (caps.supportedTransforms & vk::kVK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR)
                             ? vk::kVK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR
                             : caps.currentTransform;
-    scci.compositeAlpha = vk::kVK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+    scci.compositeAlpha = chosen_alpha;
     scci.presentMode = chosen_pm;
     scci.clipped = vk::kVK_TRUE;
     scci.oldSwapchain = old_sc;
@@ -1077,12 +1103,16 @@ bool VulkanBackend::recreate_swapchain(bool vsync) {
     if (old_sc) vk_->vkDestroySwapchainKHR(device_, old_sc, nullptr);
     if (res != vk::VK_SUCCESS) {
         swapchain_ = 0;
+        swapchain_dirty_ = true;
         return false;
     }
     swapchain_ = new_sc;
     current_vsync_ = vsync;
     swapchain_dirty_ = false;
 
+    if (size_changed) {
+        destroy_layer_pool();
+    }
     if (fmt_changed && clear_render_pass_) {
         destroy_layer_pool();
         create_render_passes();
@@ -1103,6 +1133,8 @@ bool VulkanBackend::recreate_swapchain(bool vsync) {
         ivci.format = target_format_;
         ivci.subresourceRange = {vk::kVK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         if (vk_->vkCreateImageView(device_, &ivci, nullptr, &swapchain_views_[i]) != vk::VK_SUCCESS) {
+            destroy_swapchain();
+            swapchain_dirty_ = true;
             return false;
         }
     }
@@ -1119,8 +1151,23 @@ bool VulkanBackend::recreate_swapchain(bool vsync) {
             fbci.height = ext.height;
             fbci.layers = 1;
             if (vk_->vkCreateFramebuffer(device_, &fbci, nullptr, &swapchain_fbs_[i]) != vk::VK_SUCCESS) {
+                destroy_swapchain();
+                swapchain_dirty_ = true;
                 return false;
             }
+        }
+    }
+
+    // Allocate one render-done semaphore per swapchain image so present synchronization
+    // never re-signals a semaphore still awaited by the presentation engine.
+    swapchain_render_done_.resize(actual_imgs, 0);
+    vk::VkSemaphoreCreateInfo sci{};
+    sci.sType = vk::VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+    for (uint32_t i = 0; i < actual_imgs; ++i) {
+        if (vk_->vkCreateSemaphore(device_, &sci, nullptr, &swapchain_render_done_[i]) != vk::VK_SUCCESS) {
+            destroy_swapchain();
+            swapchain_dirty_ = true;
+            return false;
         }
     }
     return true;
@@ -1183,11 +1230,11 @@ bool VulkanBackend::create_headless_target() {
     return vk_->vkCreateFramebuffer(device_, &fbci, nullptr, &headless_fb_) == vk::VK_SUCCESS;
 }
 
-vk::VkDescriptorPool VulkanBackend::obtain_descriptor_pool() {
+vk::VkDescriptorPool VulkanBackend::obtain_descriptor_pool(uint32_t count) {
     constexpr uint32_t kSetsPerPool = 128;
     for (auto& pt : shared_->desc_pools) {
-        if (pt.allocated + 2 <= kSetsPerPool) {
-            pt.allocated += 2;
+        if (pt.allocated + count <= kSetsPerPool) {
+            pt.allocated += count;
             return pt.pool;
         }
     }
@@ -1204,14 +1251,27 @@ vk::VkDescriptorPool VulkanBackend::obtain_descriptor_pool() {
 
     vk::VkDescriptorPool pool = 0;
     if (vk_->vkCreateDescriptorPool(device_, &dpci, nullptr, &pool) != vk::VK_SUCCESS) return 0;
-    shared_->desc_pools.push_back({pool, 2});
+    shared_->desc_pools.push_back({pool, count});
     return pool;
+}
+
+void VulkanBackend::release_descriptor_pool_slots(vk::VkDescriptorPool pool, uint32_t count) {
+    if (!shared_ || !pool || count == 0) return;
+    for (auto& pt : shared_->desc_pools) {
+        if (pt.pool == pool) {
+            pt.allocated = (pt.allocated >= count) ? (pt.allocated - count) : 0u;
+            return;
+        }
+    }
 }
 
 void VulkanBackend::destroy_layer_pool() {
     if (!device_) { layer_pool_.clear(); return; }
     for (auto& lt : layer_pool_) {
-        if (lt.desc_set && lt.pool) vk_->vkFreeDescriptorSets(device_, lt.pool, 1, &lt.desc_set);
+        if (lt.desc_set && lt.pool) {
+            vk_->vkFreeDescriptorSets(device_, lt.pool, 1, &lt.desc_set);
+            release_descriptor_pool_slots(lt.pool, 1);
+        }
         if (lt.fb) vk_->vkDestroyFramebuffer(device_, lt.fb, nullptr);
         if (lt.view) vk_->vkDestroyImageView(device_, lt.view, nullptr);
         if (lt.image) vk_->vkDestroyImage(device_, lt.image, nullptr);
@@ -1227,7 +1287,10 @@ bool VulkanBackend::ensure_layer_target(size_t idx) {
     if (lt.fb && lt.desc_set && lt.width == width_ && lt.height == height_) {
         return true;
     }
-    if (lt.desc_set && lt.pool) vk_->vkFreeDescriptorSets(device_, lt.pool, 1, &lt.desc_set);
+    if (lt.desc_set && lt.pool) {
+        vk_->vkFreeDescriptorSets(device_, lt.pool, 1, &lt.desc_set);
+        release_descriptor_pool_slots(lt.pool, 1);
+    }
     if (lt.fb) vk_->vkDestroyFramebuffer(device_, lt.fb, nullptr);
     if (lt.view) vk_->vkDestroyImageView(device_, lt.view, nullptr);
     if (lt.image) vk_->vkDestroyImage(device_, lt.image, nullptr);
@@ -1281,14 +1344,18 @@ bool VulkanBackend::ensure_layer_target(size_t idx) {
     fbci.layers = 1;
     if (vk_->vkCreateFramebuffer(device_, &fbci, nullptr, &lt.fb) != vk::VK_SUCCESS) return false;
 
-    lt.pool = obtain_descriptor_pool();
+    lt.pool = obtain_descriptor_pool(1);
     if (!lt.pool) return false;
     vk::VkDescriptorSetAllocateInfo dsai{};
     dsai.sType = vk::VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
     dsai.descriptorPool = lt.pool;
     dsai.descriptorSetCount = 1;
     dsai.pSetLayouts = &shared_->tex_set_layout;
-    if (vk_->vkAllocateDescriptorSets(device_, &dsai, &lt.desc_set) != vk::VK_SUCCESS) return false;
+    if (vk_->vkAllocateDescriptorSets(device_, &dsai, &lt.desc_set) != vk::VK_SUCCESS) {
+        release_descriptor_pool_slots(lt.pool, 1);
+        lt.pool = 0;
+        return false;
+    }
 
     vk::VkDescriptorImageInfo dii{};
     dii.sampler = shared_->nearest_sampler;
@@ -1393,8 +1460,13 @@ void VulkanBackend::render(const Scene& scene, Color clear_color, float dpi_scal
             }
         }
     }
-    if (max_layer_depth > layer_pool_.size() ||
-        (!layer_pool_.empty() && (layer_pool_[0].width != width_ || layer_pool_[0].height != height_))) {
+    bool need_layer_sync = (max_layer_depth > layer_pool_.size());
+    for (size_t i = 0; !need_layer_sync && i < max_layer_depth; ++i) {
+        if (layer_pool_[i].width != width_ || layer_pool_[i].height != height_) {
+            need_layer_sync = true;
+        }
+    }
+    if (need_layer_sync) {
         vk_->vkDeviceWaitIdle(device_);
         for (size_t i = 0; i < max_layer_depth; ++i) {
             if (!ensure_layer_target(i)) return;
@@ -1730,8 +1802,9 @@ void VulkanBackend::render(const Scene& scene, Color clear_color, float dpi_scal
         vk::VkResult acq = vk_->vkAcquireNextImageKHR(
             device_, swapchain_, ~0ull, slot.img_avail, 0, &acquired_image_idx_);
         if (acq == vk::VK_ERROR_OUT_OF_DATE_KHR) {
-            swapchain_dirty_ = true;
-            return;
+            if (!recreate_swapchain(current_vsync_)) return;
+            acq = vk_->vkAcquireNextImageKHR(
+                device_, swapchain_, ~0ull, slot.img_avail, 0, &acquired_image_idx_);
         }
         if (acq == vk::VK_SUBOPTIMAL_KHR) {
             swapchain_dirty_ = true;
@@ -1739,6 +1812,13 @@ void VulkanBackend::render(const Scene& scene, Color clear_color, float dpi_scal
             device_lost_ = true;
             return;
         } else if (acq != vk::VK_SUCCESS) {
+            swapchain_dirty_ = true;
+            return;
+        }
+        if (acquired_image_idx_ >= swapchain_fbs_.size() ||
+            acquired_image_idx_ >= swapchain_images_.size() ||
+            acquired_image_idx_ >= swapchain_render_done_.size()) {
+            swapchain_dirty_ = true;
             return;
         }
         root_fb = swapchain_fbs_[acquired_image_idx_];
@@ -1746,7 +1826,6 @@ void VulkanBackend::render(const Scene& scene, Color clear_color, float dpi_scal
     }
     if (!root_fb || !root_img) return;
 
-    vk_->vkResetFences(device_, 1, &slot.in_flight);
     vk_->vkResetCommandBuffer(slot.cmd, 0);
 
     vk::VkCommandBufferBeginInfo cbbi{};
@@ -1830,10 +1909,24 @@ void VulkanBackend::render(const Scene& scene, Color clear_color, float dpi_scal
             continue;
         }
 
-        int sx0 = std::max(0, static_cast<int>(std::floor(op.clip.scissor.x)));
-        int sy0 = std::max(0, static_cast<int>(std::floor(op.clip.scissor.y)));
-        int sx1 = std::min(width_, static_cast<int>(std::ceil(op.clip.scissor.right())));
-        int sy1 = std::min(height_, static_cast<int>(std::ceil(op.clip.scissor.bottom())));
+        auto clamp_floor_vk = [](float v, int max_v) noexcept -> int {
+            if (!std::isfinite(v)) return 0;
+            const double d = std::floor(static_cast<double>(v));
+            if (d <= 0.0) return 0;
+            if (d >= static_cast<double>(max_v)) return max_v;
+            return static_cast<int>(d);
+        };
+        auto clamp_ceil_vk = [](float v, int max_v) noexcept -> int {
+            if (!std::isfinite(v)) return 0;
+            const double d = std::ceil(static_cast<double>(v));
+            if (d <= 0.0) return 0;
+            if (d >= static_cast<double>(max_v)) return max_v;
+            return static_cast<int>(d);
+        };
+        int sx0 = clamp_floor_vk(op.clip.scissor.x, width_);
+        int sy0 = clamp_floor_vk(op.clip.scissor.y, height_);
+        int sx1 = clamp_ceil_vk(op.clip.scissor.right(), width_);
+        int sy1 = clamp_ceil_vk(op.clip.scissor.bottom(), height_);
         if (sx1 <= sx0 || sy1 <= sy0) continue;
 
         vk::VkRect2D sc{{sx0, sy0}, {static_cast<uint32_t>(sx1 - sx0), static_cast<uint32_t>(sy1 - sy0)}};
@@ -1920,19 +2013,19 @@ void VulkanBackend::render(const Scene& scene, Color clear_color, float dpi_scal
         si.pWaitSemaphores = &slot.img_avail;
         si.pWaitDstStageMask = &wait_stage;
         si.signalSemaphoreCount = 1;
-        si.pSignalSemaphores = &slot.render_done;
+        si.pSignalSemaphores = &swapchain_render_done_[acquired_image_idx_];
     }
     si.commandBufferCount = 1;
     si.pCommandBuffers = &slot.cmd;
 
+    vk_->vkResetFences(device_, 1, &slot.in_flight);
     vk::VkResult sub_res = vk_->vkQueueSubmit(queue_, 1, &si, slot.in_flight);
-    if (sub_res == vk::VK_ERROR_DEVICE_LOST) {
+    if (sub_res != vk::VK_SUCCESS) {
+        // Avoid leaving `slot.in_flight` permanently unsignaled on submit failure.
         device_lost_ = true;
         return;
     }
-    if (sub_res == vk::VK_SUCCESS) {
-        frame_ready_to_present_ = !headless_;
-    }
+    frame_ready_to_present_ = !headless_;
 }
 
 Status VulkanBackend::present(bool vsync) {
@@ -1949,16 +2042,15 @@ Status VulkanBackend::present(bool vsync) {
         swapchain_dirty_ = true;
         current_vsync_ = vsync;
     }
-    if (!frame_ready_to_present_ || !swapchain_) {
+    if (!frame_ready_to_present_ || !swapchain_ || acquired_image_idx_ >= swapchain_render_done_.size()) {
         return Status::Ok();
     }
     frame_ready_to_present_ = false;
-    FrameSlot& slot = frames_[current_frame_];
 
     vk::VkPresentInfoKHR pi{};
     pi.sType = vk::VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
     pi.waitSemaphoreCount = 1;
-    pi.pWaitSemaphores = &slot.render_done;
+    pi.pWaitSemaphores = &swapchain_render_done_[acquired_image_idx_];
     pi.swapchainCount = 1;
     pi.pSwapchains = &swapchain_;
     pi.pImageIndices = &acquired_image_idx_;
@@ -2117,7 +2209,7 @@ TextureHandle VulkanBackend::create_texture(const TextureDesc& desc) {
         return {};
     }
 
-    entry.pool = obtain_descriptor_pool();
+    entry.pool = obtain_descriptor_pool(2);
     vk::VkDescriptorSetLayout layouts[2] = {shared_->tex_set_layout, shared_->tex_set_layout};
     vk::VkDescriptorSet sets[2]{};
     vk::VkDescriptorSetAllocateInfo dsai{};
@@ -2126,6 +2218,7 @@ TextureHandle VulkanBackend::create_texture(const TextureDesc& desc) {
     dsai.descriptorSetCount = 2;
     dsai.pSetLayouts = layouts;
     if (!entry.pool || vk_->vkAllocateDescriptorSets(device_, &dsai, sets) != vk::VK_SUCCESS) {
+        if (entry.pool) release_descriptor_pool_slots(entry.pool, 2);
         vk_->vkDestroyImageView(device_, entry.view, nullptr);
         vk_->vkFreeMemory(device_, entry.memory, nullptr);
         vk_->vkDestroyImage(device_, entry.image, nullptr);
@@ -2284,7 +2377,7 @@ TextureHandle VulkanBackend::import_native_texture(const NativeTextureImportDesc
     entry.format = desc.format;
     entry.initialized = true;
     entry.imported = true;
-    entry.pool = obtain_descriptor_pool();
+    entry.pool = obtain_descriptor_pool(2);
 
     vk::VkDescriptorSetLayout layouts[2] = {shared_->tex_set_layout, shared_->tex_set_layout};
     vk::VkDescriptorSet sets[2]{};
@@ -2294,6 +2387,7 @@ TextureHandle VulkanBackend::import_native_texture(const NativeTextureImportDesc
     dsai.descriptorSetCount = 2;
     dsai.pSetLayouts = layouts;
     if (!entry.pool || vk_->vkAllocateDescriptorSets(device_, &dsai, sets) != vk::VK_SUCCESS) {
+        if (entry.pool) release_descriptor_pool_slots(entry.pool, 2);
         return {};
     }
     entry.desc_linear = sets[0];

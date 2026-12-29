@@ -429,8 +429,10 @@ SoftwareBackend::CmdSnapshot SoftwareBackend::snapshot_command(const SceneComman
             const auto& m = cmd.mesh;
             h = hash_bytes(h, &m.vertex_count, sizeof(m.vertex_count));
             const auto& verts = scene.mesh_vertices();
-            if (m.first_vertex + m.vertex_count <= verts.size() && m.vertex_count > 0) {
-                h = hash_bytes(h, verts.data() + m.first_vertex, m.vertex_count * sizeof(PathVertex));
+            if (static_cast<size_t>(m.first_vertex) + static_cast<size_t>(m.vertex_count) <= verts.size() &&
+                m.vertex_count > 0) {
+                h = hash_bytes(h, verts.data() + m.first_vertex,
+                               static_cast<size_t>(m.vertex_count) * sizeof(PathVertex));
             }
             Rect b{
                 std::floor(m.bounds.x * dpi_scale) - 1.0f,
@@ -491,7 +493,7 @@ void SoftwareBackend::render(const Scene& scene, Color clear_color, float dpi_sc
     }
 
     Rect dirty{};
-    if (full_dirty_ || clear_px != last_clear_px_) {
+    if (full_dirty_ || clear_px != last_clear_px_ || std::fabs(dpi_scale - last_dpi_scale_) > 1e-4f) {
         dirty = full_rect;
     } else {
         const size_t min_n = std::min(prev_snapshots_.size(), curr_snapshots_.size());
@@ -511,6 +513,7 @@ void SoftwareBackend::render(const Scene& scene, Color clear_color, float dpi_sc
     }
 
     full_dirty_ = false;
+    last_dpi_scale_ = dpi_scale;
     last_clear_px_ = clear_px;
     prev_snapshots_.swap(curr_snapshots_);
     last_dirty_px_ = dirty;
@@ -1005,10 +1008,24 @@ void SoftwareBackend::draw_texture(const TextureQuadPrimitive& tq, const ClipMas
     float h  = tq.bounds.h * scale;
     if (w <= 0.0f || h <= 0.0f) return;
 
-    int ix0 = std::max(0, static_cast<int>(std::floor(std::max(x0, cm.scissor.x))));
-    int iy0 = std::max(0, static_cast<int>(std::floor(std::max(y0, cm.scissor.y))));
-    int ix1 = std::min(width_, static_cast<int>(std::ceil(std::min(x0 + w, cm.scissor.right()))));
-    int iy1 = std::min(height_, static_cast<int>(std::ceil(std::min(y0 + h, cm.scissor.bottom()))));
+    auto clamp_floor_i = [](float v, int max_v) noexcept -> int {
+        if (!std::isfinite(v)) return 0;
+        const double d = std::floor(static_cast<double>(v));
+        if (d <= 0.0) return 0;
+        if (d >= static_cast<double>(max_v)) return max_v;
+        return static_cast<int>(d);
+    };
+    auto clamp_ceil_i = [](float v, int max_v) noexcept -> int {
+        if (!std::isfinite(v)) return 0;
+        const double d = std::ceil(static_cast<double>(v));
+        if (d <= 0.0) return 0;
+        if (d >= static_cast<double>(max_v)) return max_v;
+        return static_cast<int>(d);
+    };
+    int ix0 = clamp_floor_i(std::max(x0, cm.scissor.x), width_);
+    int iy0 = clamp_floor_i(std::max(y0, cm.scissor.y), height_);
+    int ix1 = clamp_ceil_i(std::min(x0 + w, cm.scissor.right()), width_);
+    int iy1 = clamp_ceil_i(std::min(y0 + h, cm.scissor.bottom()), height_);
     if (ix1 <= ix0 || iy1 <= iy0) return;
 
     const bool has_rounded_clip = cm.has_any_rounded();
@@ -1025,17 +1042,18 @@ void SoftwareBackend::draw_texture(const TextureQuadPrimitive& tq, const ClipMas
     const int64_t du_fp = static_cast<int64_t>(u_scale * 65536.0);
     const int64_t u_start_fp = static_cast<int64_t>(
         (static_cast<double>(tq.uv_rect.x) * st.width + (static_cast<double>(ix0) + 0.5 - x0) * u_scale) * 65536.0);
-    const int max_sx = st.width - 1;
-    const int max_sy = st.height - 1;
+    const int64_t max_sx = static_cast<int64_t>(st.width - 1);
+    const int64_t max_sy = static_cast<int64_t>(st.height - 1);
     const int span_w = ix1 - ix0;
-    const int sx_first = static_cast<int>(u_start_fp >> 16);
+    const int64_t sx_first = (u_start_fp >> 16);
     const bool is_1to1_unclamped = !has_rounded_clip &&
                                    (std::fabs(u_scale - 1.0) <= 1e-4) &&
                                    (sx_first >= 0) &&
-                                   (sx_first + span_w <= st.width);
+                                   (sx_first <= static_cast<int64_t>(st.width) - static_cast<int64_t>(span_w));
 
     for (int y = iy0; y < iy1; ++y) {
-        int sy = std::clamp(static_cast<int>(tq.uv_rect.y * st.height + (static_cast<double>(y) + 0.5 - y0) * v_scale), 0, max_sy);
+        const double sy_d = static_cast<double>(tq.uv_rect.y) * st.height + (static_cast<double>(y) + 0.5 - y0) * v_scale;
+        int sy = static_cast<int>(std::clamp<int64_t>(std::isfinite(sy_d) ? static_cast<int64_t>(sy_d) : 0, 0, max_sy));
         const uint8_t* src_row = st.rgba8.data() + static_cast<size_t>(sy) * st.width * 4;
         uint32_t* dst_row = pixels_ + static_cast<size_t>(y) * width_;
         if (is_1to1_unclamped) {
@@ -1049,9 +1067,9 @@ void SoftwareBackend::draw_texture(const TextureQuadPrimitive& tq, const ClipMas
 
         if (white_tint && !has_rounded_clip && !premul) {
             for (int x = ix0; x < ix1; ++x) {
-                int sx = std::clamp(static_cast<int>(u_fp >> 16), 0, max_sx);
+                int sx = static_cast<int>(std::clamp<int64_t>(u_fp >> 16, 0, max_sx));
                 u_fp += du_fp;
-                const uint8_t* p = src_row + sx * 4;
+                const uint8_t* p = src_row + static_cast<size_t>(sx) * 4u;
                 uint8_t a = p[3];
                 if (a == 255) {
                     dst_row[x] = pack_bgra(p[0], p[1], p[2], 255);
@@ -1061,9 +1079,9 @@ void SoftwareBackend::draw_texture(const TextureQuadPrimitive& tq, const ClipMas
             }
         } else {
             for (int x = ix0; x < ix1; ++x) {
-                int sx = std::clamp(static_cast<int>(u_fp >> 16), 0, max_sx);
+                int sx = static_cast<int>(std::clamp<int64_t>(u_fp >> 16, 0, max_sx));
                 u_fp += du_fp;
-                const uint8_t* p = src_row + sx * 4;
+                const uint8_t* p = src_row + static_cast<size_t>(sx) * 4u;
                 if (p[3] == 0 && !premul) continue;
                 uint8_t clip_cov = has_rounded_clip ? cm.coverage(static_cast<float>(x) + 0.5f, fy) : 255u;
                 if (clip_cov == 0u) continue;
@@ -1160,37 +1178,55 @@ void SoftwareBackend::draw_msdf_icon(const MsdfIconPrimitive& icon, const ClipMa
 }
 
 void SoftwareBackend::draw_cpu_fb(const CpuFramebufferPrimitive& fb, const ClipMaskPx& cm, float scale) {
+    if (!fb.view.valid()) return;
     float x0 = fb.bounds.x * scale;
     float y0 = fb.bounds.y * scale;
     float w  = fb.bounds.w * scale;
     float h  = fb.bounds.h * scale;
-    if (w <= 0.0f || h <= 0.0f) return;
+    if (!std::isfinite(x0) || !std::isfinite(y0) || !std::isfinite(w) || !std::isfinite(h) || w <= 0.0f || h <= 0.0f) {
+        return;
+    }
 
-    int ix0 = std::max(0, static_cast<int>(std::floor(std::max(x0, cm.scissor.x))));
-    int iy0 = std::max(0, static_cast<int>(std::floor(std::max(y0, cm.scissor.y))));
-    int ix1 = std::min(width_, static_cast<int>(std::ceil(std::min(x0 + w, cm.scissor.right()))));
-    int iy1 = std::min(height_, static_cast<int>(std::ceil(std::min(y0 + h, cm.scissor.bottom()))));
+    auto clamp_floor_i = [](float v, int max_v) noexcept -> int {
+        if (!std::isfinite(v)) return 0;
+        const double d = std::floor(static_cast<double>(v));
+        if (d <= 0.0) return 0;
+        if (d >= static_cast<double>(max_v)) return max_v;
+        return static_cast<int>(d);
+    };
+    auto clamp_ceil_i = [](float v, int max_v) noexcept -> int {
+        if (!std::isfinite(v)) return 0;
+        const double d = std::ceil(static_cast<double>(v));
+        if (d <= 0.0) return 0;
+        if (d >= static_cast<double>(max_v)) return max_v;
+        return static_cast<int>(d);
+    };
+    int ix0 = clamp_floor_i(std::max(x0, cm.scissor.x), width_);
+    int iy0 = clamp_floor_i(std::max(y0, cm.scissor.y), height_);
+    int ix1 = clamp_ceil_i(std::min(x0 + w, cm.scissor.right()), width_);
+    int iy1 = clamp_ceil_i(std::min(y0 + h, cm.scissor.bottom()), height_);
     if (ix1 <= ix0 || iy1 <= iy0) return;
 
     const double u_scale = static_cast<double>(fb.view.width) / static_cast<double>(w);
     const double v_scale = static_cast<double>(fb.view.height) / static_cast<double>(h);
     const int64_t du_fp = static_cast<int64_t>(u_scale * 65536.0);
     const int64_t u_start_fp = static_cast<int64_t>((static_cast<double>(ix0) + 0.5 - x0) * u_scale * 65536.0);
-    const int max_sx = fb.view.width - 1;
-    const int max_sy = fb.view.height - 1;
+    const int64_t max_sx = static_cast<int64_t>(fb.view.width - 1);
+    const int64_t max_sy = static_cast<int64_t>(fb.view.height - 1);
     const bool premul = (fb.view.alpha_mode == AlphaMode::Premultiplied);
     const bool has_rclip = cm.has_any_rounded();
     const int span_w = ix1 - ix0;
-    const int sx_first = static_cast<int>(u_start_fp >> 16);
+    const int64_t sx_first = (u_start_fp >> 16);
     const bool is_1to1_unclamped = !has_rclip &&
                                    (std::fabs(u_scale - 1.0) <= 1e-4) &&
                                    (sx_first >= 0) &&
-                                   (sx_first + span_w <= fb.view.width);
+                                   (sx_first <= static_cast<int64_t>(fb.view.width) - static_cast<int64_t>(span_w));
 
     for (int y = iy0; y < iy1; ++y) {
         float fy = static_cast<float>(y) + 0.5f;
-        int sy = std::clamp(static_cast<int>((static_cast<double>(y) + 0.5 - y0) * v_scale), 0, max_sy);
-        const uint8_t* src_row = fb.view.rgba8_pixels + static_cast<size_t>(sy) * fb.view.stride_bytes;
+        const double sy_d = (static_cast<double>(y) + 0.5 - y0) * v_scale;
+        int sy = static_cast<int>(std::clamp<int64_t>(std::isfinite(sy_d) ? static_cast<int64_t>(sy_d) : 0, 0, max_sy));
+        const uint8_t* src_row = fb.view.rgba8_pixels + static_cast<size_t>(sy) * static_cast<size_t>(fb.view.stride_bytes);
         uint32_t* dst_row = pixels_ + static_cast<size_t>(y) * width_;
         if (is_1to1_unclamped) {
             simd_ops_->blit_rgba8_1to1(dst_row + ix0,
@@ -1200,11 +1236,11 @@ void SoftwareBackend::draw_cpu_fb(const CpuFramebufferPrimitive& fb, const ClipM
         }
         int64_t u_fp = u_start_fp;
         for (int x = ix0; x < ix1; ++x) {
-            int sx = std::clamp(static_cast<int>(u_fp >> 16), 0, max_sx);
+            int sx = static_cast<int>(std::clamp<int64_t>(u_fp >> 16, 0, max_sx));
             u_fp += du_fp;
             uint8_t clip_cov = has_rclip ? cm.coverage(static_cast<float>(x) + 0.5f, fy) : 255u;
             if (clip_cov == 0u) continue;
-            const uint8_t* p = src_row + sx * 4;
+            const uint8_t* p = src_row + static_cast<size_t>(sx) * 4u;
             if (premul) {
                 blend_premul_u8(dst_row[x],
                                 mul_u8(p[0], clip_cov),
@@ -1258,10 +1294,12 @@ void SoftwareBackend::draw_line(const LinePrimitive& ln, const ClipMaskPx& cm, f
 void SoftwareBackend::draw_triangle_mesh(const TriangleMeshPrimitive& mesh,
                                          const std::vector<PathVertex>& verts,
                                          const ClipMaskPx& cm, float scale) {
-    if (mesh.vertex_count < 3 || mesh.first_vertex + mesh.vertex_count > verts.size()) return;
+    const size_t first_v = static_cast<size_t>(mesh.first_vertex);
+    const size_t count_v = static_cast<size_t>(mesh.vertex_count);
+    if (count_v < 3 || first_v > verts.size() || count_v > verts.size() - first_v) return;
     const bool has_rclip = cm.has_any_rounded();
 
-    for (uint32_t i = mesh.first_vertex; i + 2 < mesh.first_vertex + mesh.vertex_count; i += 3) {
+    for (size_t i = first_v; i + 2 < first_v + count_v; i += 3) {
         PathVertex v0 = verts[i];
         PathVertex v1 = verts[i + 1];
         PathVertex v2 = verts[i + 2];
@@ -1415,7 +1453,7 @@ bool SoftwareBackend::update_rgba8_texture(TextureHandle tex, int x, int y, int 
 }
 
 TextureHandle SoftwareBackend::create_texture(const TextureDesc& desc) {
-    if (desc.width <= 0 || desc.height <= 0 || !shared_dev_) return {};
+    if (desc.width <= 0 || desc.height <= 0 || desc.width > 16384 || desc.height > 16384 || !shared_dev_) return {};
     const int bpp = bytes_per_pixel(desc.format);
     const uint64_t id = shared_dev_->next_tex_id++;
 
@@ -1452,11 +1490,15 @@ bool SoftwareBackend::update_texture(TextureHandle tex, int x, int y, int w, int
     const int bpp = bytes_per_pixel(st.format);
     const int eff_stride = stride_bytes > 0 ? stride_bytes : (w * bpp);
 
-    const int x0 = std::max(0, x);
-    const int y0 = std::max(0, y);
-    const int x1 = std::min(st.width, x + w);
-    const int y1 = std::min(st.height, y + h);
-    if (x1 <= x0 || y1 <= y0) return false;
+    const int64_t x0_64 = std::max<int64_t>(0, x);
+    const int64_t y0_64 = std::max<int64_t>(0, y);
+    const int64_t x1_64 = std::min<int64_t>(st.width, static_cast<int64_t>(x) + static_cast<int64_t>(w));
+    const int64_t y1_64 = std::min<int64_t>(st.height, static_cast<int64_t>(y) + static_cast<int64_t>(h));
+    if (x1_64 <= x0_64 || y1_64 <= y0_64) return false;
+    const int x0 = static_cast<int>(x0_64);
+    const int y0 = static_cast<int>(y0_64);
+    const int x1 = static_cast<int>(x1_64);
+    const int y1 = static_cast<int>(y1_64);
 
     const auto* src_bytes = static_cast<const uint8_t*>(data);
     const int span_px = x1 - x0;

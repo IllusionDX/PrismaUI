@@ -204,7 +204,8 @@ private:
     uint32_t find_memory_type(uint32_t type_filter, vk::VkFlags properties) const;
     bool create_buffer(vk::VkDeviceSize size, vk::VkFlags usage, vk::VkFlags mem_props,
                        vk::VkBuffer& out_buf, vk::VkDeviceMemory& out_mem) const;
-    vk::VkDescriptorPool obtain_descriptor_pool();
+    vk::VkDescriptorPool obtain_descriptor_pool(uint32_t count = 2);
+    void release_descriptor_pool_slots(vk::VkDescriptorPool pool, uint32_t count);
     bool exec_one_shot(const std::function<void(vk::VkCommandBuffer)>& record_fn);
 
     std::shared_ptr<SharedVulkanState> shared_;
@@ -236,6 +237,7 @@ private:
     std::vector<vk::VkImage> swapchain_images_;
     std::vector<vk::VkImageView> swapchain_views_;
     std::vector<vk::VkFramebuffer> swapchain_fbs_;
+    std::vector<vk::VkSemaphore> swapchain_render_done_;
 
     vk::VkImage headless_image_ = 0;
     vk::VkDeviceMemory headless_mem_ = 0;

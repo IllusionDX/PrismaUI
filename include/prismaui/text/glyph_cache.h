@@ -86,7 +86,7 @@ struct TextSpanStyle {
     TextSpanStyle& font_family(std::string f) { family = std::move(f); return *this; }
     TextSpanStyle& font_size(float px_val) { size_px = px_val; return *this; }
     TextSpanStyle& font_weight(uint16_t w) { weight = w; return *this; }
-    TextSpanStyle& bold(bool b = true) { weight = b ? 700u : 400u; return *this; }
+    TextSpanStyle& bold(bool b = true) { weight = static_cast<uint16_t>(b ? 700 : 400); return *this; }
     TextSpanStyle& font_italic(bool it = true) { italic = it; return *this; }
     TextSpanStyle& tracking(float dip) { letter_spacing = dip; return *this; }
     TextSpanStyle& tabular(bool en = true) { tabular_nums = en; return *this; }

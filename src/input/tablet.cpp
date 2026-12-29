@@ -91,7 +91,7 @@ float normalize_tablet_pressure(int64_t raw_pressure,
 PlanarTilt spherical_orientation_to_tilt_deg(float azimuth_deg,
                                              float altitude_deg,
                                              bool has_orientation) noexcept {
-    if (!has_orientation) {
+    if (!has_orientation || !std::isfinite(azimuth_deg) || !std::isfinite(altitude_deg)) {
         return {0.0f, 0.0f};
     }
     constexpr double kPi = 3.14159265358979323846;
@@ -262,13 +262,16 @@ void TabletPacketCoalescer::process_packets(std::span<const RawTabletPacket> pac
             up_ev.pointer_type = last_eraser_ ? PointerType::Eraser : PointerType::Pen;
             up_ev.action = PointerAction::Up;
             up_ev.is_primary = true;
-            up_ev.button = MouseButton::Left;
-            up_ev.buttons_mask = build_buttons_mask(pkt, false);
+            up_ev.button = down_button_;
+            RawTabletPacket prev_pkt = pkt;
+            prev_pkt.is_eraser = last_eraser_;
+            up_ev.buttons_mask = build_buttons_mask(prev_pkt, false);
             up_ev.sample = to_pointer_sample(pkt, true);
             up_ev.coalesced.push_back(up_ev.sample);
             up_ev.mods = mods;
             out_events.push_back(std::move(up_ev));
             tip_was_down_ = false;
+            down_button_ = MouseButton::Left;
         }
 
         last_eraser_ = pkt.is_eraser;
@@ -282,7 +285,8 @@ void TabletPacketCoalescer::process_packets(std::span<const RawTabletPacket> pac
             down_ev.pointer_type = tool_type;
             down_ev.action = PointerAction::Down;
             down_ev.is_primary = true;
-            down_ev.button = pkt.secondary_barrel_down ? MouseButton::Right : MouseButton::Left;
+            down_button_ = pkt.secondary_barrel_down ? MouseButton::Right : MouseButton::Left;
+            down_ev.button = down_button_;
             down_ev.buttons_mask = build_buttons_mask(pkt, true);
             down_ev.sample = to_pointer_sample(pkt, false);
             if (down_ev.sample.pressure <= 0.0f) {
@@ -299,13 +303,14 @@ void TabletPacketCoalescer::process_packets(std::span<const RawTabletPacket> pac
             up_ev.pointer_type = tool_type;
             up_ev.action = PointerAction::Up;
             up_ev.is_primary = true;
-            up_ev.button = MouseButton::Left;
+            up_ev.button = down_button_;
             up_ev.buttons_mask = build_buttons_mask(pkt, false);
             up_ev.sample = to_pointer_sample(pkt, true);
             up_ev.coalesced.push_back(up_ev.sample);
             up_ev.mods = mods;
             out_events.push_back(std::move(up_ev));
             tip_was_down_ = false;
+            down_button_ = MouseButton::Left;
         } else {
             const uint32_t mask = build_buttons_mask(pkt, now_down);
             if (has_pending_move &&

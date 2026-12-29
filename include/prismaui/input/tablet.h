@@ -157,6 +157,7 @@ public:
         in_proximity_ = false;
         tip_was_down_ = false;
         last_eraser_ = false;
+        down_button_ = MouseButton::Left;
         last_pointer_id_ = 1;
         last_pos_ = {};
     }
@@ -174,6 +175,7 @@ private:
     bool in_proximity_ = false;
     bool tip_was_down_ = false;
     bool last_eraser_ = false;
+    MouseButton down_button_ = MouseButton::Left;
     uint32_t last_pointer_id_ = 1;
     Vec2 last_pos_{};
 };

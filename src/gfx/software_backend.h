@@ -137,6 +137,7 @@ private:
     std::shared_ptr<SharedState> shared_dev_;
 
     bool full_dirty_ = true;
+    float last_dpi_scale_ = 0.0f;
     uint32_t last_clear_px_ = 0;
     std::vector<CmdSnapshot> prev_snapshots_;
     std::vector<CmdSnapshot> curr_snapshots_;

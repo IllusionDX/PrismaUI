@@ -265,6 +265,14 @@ public:
     // so `App::run()` can multiplex N windows simultaneously without starving secondary surfaces.
     virtual void collect_poll_fds(std::vector<int>& /*out_fds*/) const {}
 
+    // Returns true if the platform queue already holds userspace-buffered events (e.g. X11 XPending
+    // or Wayland pending queue) so `App::run()` pumps them instead of blocking in `poll()`.
+    virtual bool has_pending_events() const { return false; }
+
+    // Wayland `wl_display_prepare_read` / `read_events` / `cancel_read` hooks for multi-window `poll()`.
+    virtual bool prepare_poll() { return true; }
+    virtual void finish_poll(bool /*fd_ready*/) {}
+
     // Optional platform-owned event loop (used by WebAssembly `requestAnimationFrame`).
     virtual bool run_custom_loop(std::function<void()> /*tick*/) { return false; }
 

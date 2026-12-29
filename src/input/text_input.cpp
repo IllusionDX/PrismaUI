@@ -206,11 +206,15 @@ void TextBufferInputHandler::clear_layout() noexcept {
 
 void TextBufferInputHandler::clamp_state() noexcept {
     const std::string_view sv(*target_);
-    selection_.range.start = utf8_snap_char_boundary(sv, selection_.range.min());
-    selection_.range.end = utf8_snap_char_boundary(sv, selection_.range.max());
+    const size_t s_min = selection_.range.min();
+    const size_t s_max = selection_.range.max();
+    selection_.range.start = utf8_snap_char_boundary(sv, s_min);
+    selection_.range.end = utf8_snap_char_boundary(sv, s_max);
     if (marked_.has_value()) {
-        marked_->start = utf8_snap_char_boundary(sv, marked_->min());
-        marked_->end = utf8_snap_char_boundary(sv, marked_->max());
+        const size_t m_min = marked_->min();
+        const size_t m_max = marked_->max();
+        marked_->start = utf8_snap_char_boundary(sv, m_min);
+        marked_->end = utf8_snap_char_boundary(sv, m_max);
         if (marked_->empty()) {
             marked_.reset();
         }
@@ -363,6 +367,7 @@ bool TextBufferInputHandler::delete_forward(Window& window) {
 
 void TextBufferInputHandler::move_cursor(int delta_codepoints, bool extend_selection, Window& window) {
     clamp_state();
+    marked_.reset();
     if (!extend_selection && !selection_.range.empty()) {
         const size_t collapse_to = (delta_codepoints < 0) ? selection_.range.min() : selection_.range.max();
         selection_ = TextSelection::collapsed(collapse_to);
@@ -390,6 +395,7 @@ void TextBufferInputHandler::move_cursor(int delta_codepoints, bool extend_selec
 
 void TextBufferInputHandler::move_to_start(bool extend_selection, Window& window) {
     clamp_state();
+    marked_.reset();
     selection_ = extend_selection
         ? TextSelection::from_anchor_head(selection_.anchor(), 0)
         : TextSelection::collapsed(0);
@@ -398,6 +404,7 @@ void TextBufferInputHandler::move_to_start(bool extend_selection, Window& window
 
 void TextBufferInputHandler::move_to_end(bool extend_selection, Window& window) {
     clamp_state();
+    marked_.reset();
     const size_t end = target_->size();
     selection_ = extend_selection
         ? TextSelection::from_anchor_head(selection_.anchor(), end)
@@ -406,6 +413,7 @@ void TextBufferInputHandler::move_to_end(bool extend_selection, Window& window) 
 }
 
 void TextBufferInputHandler::select_all(Window& window) {
+    marked_.reset();
     selection_ = TextSelection{{0, target_->size()}, false};
     window.request_redraw();
 }
