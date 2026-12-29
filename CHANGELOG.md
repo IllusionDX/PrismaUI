@@ -7,7 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-_No unreleased changes yet._
+### Added
+- **Contribution & `CHANGELOG.md` `[Unreleased]` Policy (`CONTRIBUTING.md`, `AGENTS.md`, `CI`)**: Added `CONTRIBUTING.md`, documented mandatory `## [Unreleased]` changelog entries without premature version bumps in `AGENTS.md`, and added an automated pull-request CI check enforcing `CHANGELOG.md` `[Unreleased]` updates.
+
+### Fixed
+- **macOS Build & Cross-Platform `key::Super` Modifier Constant (`actions.h`, `CocoaWindow`, `X11Window`, `WaylandWindow`, `WasmWindow`)**: Defined `prismaui::key::Super` (`0x5B`) to fix the macOS `CocoaWindow` `flagsChanged:` compilation failure and unified Super/Meta modifier keycode translation across Cocoa, X11, Wayland, and WebAssembly.
 
 ## [0.1.2] - 2026-12-29
 

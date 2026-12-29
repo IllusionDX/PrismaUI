@@ -1217,5 +1217,36 @@ TEST_CASE("Audit regressions: unnormalized TextRange clamp, DragController cance
     }
 }
 
+TEST_CASE("Modifier keycode constants including key::Super preserve pending chords", "[input][actions]") {
+    static_assert(key::Shift == 0x10u);
+    static_assert(key::Control == 0x11u);
+    static_assert(key::Alt == 0x12u);
+    static_assert(key::Super == 0x5Bu);
+    static_assert(key::is_modifier_only(key::Shift));
+    static_assert(key::is_modifier_only(key::Control));
+    static_assert(key::is_modifier_only(key::Alt));
+    static_assert(key::is_modifier_only(key::Super));
 
+    SoftwareBackend backend;
+    HeadlessWindow win(backend);
+    ActionRegistry reg;
+    int triggered = 0;
+    reg.bind_key(KeyBinding("ctrl-k ctrl-s", "workspace::save_all"));
+    reg.on_action("workspace::save_all", [&](Window&) { ++triggered; });
 
+    Modifiers ctrl_mod{};
+    ctrl_mod.ctrl = true;
+    CHECK(reg.match_key(KeyEvent{'K', true, ctrl_mod}, win).status == KeyMatchStatus::Pending);
+    REQUIRE(reg.has_pending_chords());
+
+    // Pressing or releasing standalone modifier keys (including Super/Command) must not cancel pending chords.
+    Modifiers super_mod{};
+    super_mod.super = true;
+    CHECK(reg.match_key(KeyEvent{key::Super, true, super_mod}, win).status == KeyMatchStatus::None);
+    CHECK(reg.match_key(KeyEvent{key::Super, false, {}}, win).status == KeyMatchStatus::None);
+    CHECK(reg.has_pending_chords());
+
+    CHECK(reg.match_key(KeyEvent{'S', true, ctrl_mod}, win).status == KeyMatchStatus::Dispatched);
+    CHECK(triggered == 1);
+    CHECK(!reg.has_pending_chords());
+}
