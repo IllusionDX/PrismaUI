@@ -2,7 +2,10 @@
 
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <optional>
+#include <span>
+#include <type_traits>
 #include <vector>
 #include "prismaui/core/types.h"
 
@@ -67,7 +70,7 @@ struct GridTrackSize {
     static constexpr GridTrackSize auto_track() noexcept { return {GridTrackKind::Auto, 0.0f, {}, {}}; }
     static constexpr GridTrackSize px(float v) noexcept { return {GridTrackKind::Px, v, {}, {}}; }
     static constexpr GridTrackSize percent(float pct) noexcept { return {GridTrackKind::Percent, pct, {}, {}}; }
-    static constexpr GridTrackSize rem(float r) noexcept { return {GridTrackKind::Rem, r, {}, {}}; }
+    static constexpr GridTrackSize rem(float r) noexcept { return {GridTrackKind::Rem, r}; }
     static constexpr GridTrackSize fr(float f) noexcept { return {GridTrackKind::Fr, f, {}, {}}; }
     static constexpr GridTrackSize min_content() noexcept { return {GridTrackKind::MinContent, 0.0f, {}, {}}; }
     static constexpr GridTrackSize max_content() noexcept { return {GridTrackKind::MaxContent, 0.0f, {}, {}}; }
@@ -117,6 +120,16 @@ struct FlexStyle {
     AlignContent align_content = AlignContent::Stretch;
     GridAutoFlow grid_auto_flow = GridAutoFlow::Row;
 
+    // When true along an axis, overflowing children keep their natural extent and scroll instead of shrinking.
+    bool overflow_x_scroll = false;
+    bool overflow_y_scroll = false;
+
+    // Out-of-flow absolute positioning flags relative to parent bounds.
+    bool absolute = false;
+    bool has_abs_left = false;
+    bool has_abs_top = false;
+    bool clamp_to_parent = false;
+
     Length width = Length::auto_size();
     Length height = Length::auto_size();
     Length flex_basis = Length::auto_size();
@@ -136,9 +149,10 @@ struct FlexStyle {
     Edges padding{};
     Edges margin{};
 
-    // 2D CSS Grid container track templates and implicit track definitions.
-    std::vector<GridTrackSize> grid_template_columns{};
-    std::vector<GridTrackSize> grid_template_rows{};
+    // Index into `LayoutTree`'s side pool of explicit 2D Grid track templates (`-1` when none).
+    int32_t grid_spec_id = -1;
+
+    // 2D CSS Grid implicit track definitions.
     GridTrackSize grid_auto_columns = GridTrackSize::auto_track();
     GridTrackSize grid_auto_rows = GridTrackSize::auto_track();
 
@@ -150,20 +164,17 @@ struct FlexStyle {
     float intrinsic_width = 0.0f;
     float intrinsic_height = 0.0f;
 
-    // When true along an axis, overflowing children keep their natural extent and scroll instead of shrinking.
-    bool overflow_x_scroll = false;
-    bool overflow_y_scroll = false;
-
-    // Out-of-flow absolute positioning relative to parent bounds (supports left/top/right/bottom & stretch).
-    bool absolute = false;
+    // Out-of-flow absolute inset coordinates relative to parent bounds.
     float abs_left = 0.0f;
     float abs_top = 0.0f;
-    bool has_abs_left = false;
-    bool has_abs_top = false;
     std::optional<float> abs_right{};
     std::optional<float> abs_bottom{};
-    bool clamp_to_parent = false;
 };
+
+static_assert(std::is_trivially_destructible_v<FlexStyle>,
+              "FlexStyle must remain trivially destructible so LayoutTree::clear() runs in O(1).");
+static_assert(std::is_trivially_copyable_v<FlexStyle>,
+              "FlexStyle must remain trivially copyable.");
 
 using LayoutNodeId = uint32_t;
 constexpr LayoutNodeId kInvalidLayoutNode = 0xFFFFFFFFu;
@@ -171,14 +182,28 @@ constexpr LayoutNodeId kInvalidLayoutNode = 0xFFFFFFFFu;
 /// Flat, cache-friendly Flexbox and 2D CSS Grid layout tree.
 class LayoutTree {
 public:
+    LayoutTree();
+    ~LayoutTree();
+    LayoutTree(const LayoutTree& other);
+    LayoutTree& operator=(const LayoutTree& other);
+    LayoutTree(LayoutTree&& other) noexcept;
+    LayoutTree& operator=(LayoutTree&& other) noexcept;
+
     void clear();
 
-    void set_root_font_size(float px_val) noexcept {
-        root_font_size_ = (px_val > 0.0f) ? px_val : 16.0f;
-    }
+    void set_root_font_size(float px_val) noexcept;
     float root_font_size() const noexcept { return root_font_size_; }
 
+    /// Registers explicit 2D CSS Grid column/row track templates in the side pool and returns `grid_spec_id`
+    /// (or `-1` when both spans are empty). Reuses pooled track vector capacity across `clear()` cycles.
+    int32_t add_grid_spec(std::span<const GridTrackSize> columns,
+                          std::span<const GridTrackSize> rows);
+
     LayoutNodeId add_node(const FlexStyle& style, LayoutNodeId parent = kInvalidLayoutNode);
+    LayoutNodeId add_node(const FlexStyle& style, LayoutNodeId parent,
+                          std::span<const GridTrackSize> grid_columns,
+                          std::span<const GridTrackSize> grid_rows);
+
     void compute(LayoutNodeId root, Size viewport);
     void compute(LayoutNodeId root, Size viewport, float root_font_size_px);
 
@@ -187,7 +212,13 @@ public:
     float content_height(LayoutNodeId id) const { return nodes_[id].content_height; }
     Size content_size(LayoutNodeId id) const { return {nodes_[id].content_width, nodes_[id].content_height}; }
     const FlexStyle& style(LayoutNodeId id) const { return nodes_[id].style; }
-    size_t node_count() const { return nodes_.size(); }
+    std::span<const GridTrackSize> grid_template_columns(LayoutNodeId id) const noexcept;
+    std::span<const GridTrackSize> grid_template_rows(LayoutNodeId id) const noexcept;
+
+    size_t node_count() const noexcept { return nodes_.size(); }
+    size_t grid_spec_count() const noexcept { return active_grid_specs_; }
+    uint32_t measure_executions() const noexcept { return measure_executions_; }
+    uint32_t measure_cache_hits() const noexcept { return measure_cache_hits_; }
 
 private:
     struct Node {
@@ -203,7 +234,32 @@ private:
         float content_width = 0.0f;
         float content_height = 0.0f;
         Rect bounds{};
+
+        // Current-state measurement memoization key for `node` and its descendant subtree.
+        float memo_avail_w = 0.0f;
+        float memo_avail_h = 0.0f;
+        uint32_t memo_epoch = 0;
+        uint8_t memo_flags = 0;
     };
+
+    static_assert(std::is_trivially_destructible_v<Node>,
+                  "LayoutTree::Node must remain trivially destructible.");
+    static_assert(std::is_trivially_copyable_v<Node>,
+                  "LayoutTree::Node must remain trivially copyable.");
+
+    struct GridTemplateSpec {
+        std::vector<GridTrackSize> columns;
+        std::vector<GridTrackSize> rows;
+    };
+
+    struct GridScratch;
+    struct FlexScratch;
+
+    GridScratch& acquire_grid_scratch(uint32_t depth);
+    FlexScratch& acquire_flex_scratch(uint32_t depth);
+    std::span<const GridTrackSize> grid_columns_for_spec(int32_t spec_id) const noexcept;
+    std::span<const GridTrackSize> grid_rows_for_spec(int32_t spec_id) const noexcept;
+    void invalidate_memo_epoch() noexcept;
 
     void measure_pass(LayoutNodeId id, float avail_w, float avail_h, bool definite_w, bool definite_h);
     void measure_grid(LayoutNodeId id, float inner_avail_w, float inner_avail_h,
@@ -214,7 +270,17 @@ private:
     void arrange_absolute_children(LayoutNodeId id, Rect rect);
 
     float root_font_size_ = 16.0f;
+    uint32_t active_grid_specs_ = 0;
+    uint32_t memo_epoch_ = 1;
+    uint32_t grid_scratch_depth_ = 0;
+    uint32_t flex_scratch_depth_ = 0;
+    uint32_t measure_executions_ = 0;
+    uint32_t measure_cache_hits_ = 0;
+
     std::vector<Node> nodes_;
+    std::vector<GridTemplateSpec> grid_specs_;
+    std::vector<std::unique_ptr<GridScratch>> grid_scratch_;
+    std::vector<std::unique_ptr<FlexScratch>> flex_scratch_;
 };
 
 } // namespace prismaui

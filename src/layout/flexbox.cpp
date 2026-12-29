@@ -2,16 +2,29 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <limits>
 
 namespace prismaui {
 
 namespace {
 
-inline float clamp_size(float v, float min_v, float max_v) {
+inline float clamp_size(float v, float min_v, float max_v) noexcept {
     if (v > max_v) v = max_v;
     if (v < min_v) v = min_v;
     return v;
+}
+
+inline float normalize_float_zero(float v) noexcept {
+    return (v == 0.0f) ? 0.0f : v;
+}
+
+inline bool float_bits_equal(float a, float b) noexcept {
+    uint32_t ua = 0;
+    uint32_t ub = 0;
+    std::memcpy(&ua, &a, sizeof(float));
+    std::memcpy(&ub, &b, sizeof(float));
+    return ua == ub;
 }
 
 inline bool is_definite_length(Length len, bool parent_definite) noexcept {
@@ -66,28 +79,42 @@ struct PlacedGridItem {
     uint32_t row_span = 1;
 };
 
-struct GridOccupancy {
+struct GridOccupancyView {
     uint32_t cols = 1;
     uint32_t rows = 0;
-    std::vector<uint8_t> cells;
+    std::vector<uint8_t>& cells;
+    std::vector<uint8_t>& scratch;
+
+    void reset(uint32_t init_cols, uint32_t init_rows) {
+        cols = std::max(1u, init_cols);
+        rows = init_rows;
+        cells.assign(static_cast<size_t>(cols) * rows, 0u);
+    }
 
     void ensure_size(uint32_t min_cols, uint32_t min_rows) {
-        uint32_t new_cols = std::max(cols, std::max(1u, min_cols));
-        uint32_t new_rows = std::max(rows, min_rows);
+        const uint32_t new_cols = std::max(cols, std::max(1u, min_cols));
+        const uint32_t new_rows = std::max(rows, min_rows);
         if (new_cols == cols && new_rows == rows) return;
 
-        std::vector<uint8_t> next(static_cast<size_t>(new_cols) * new_rows, 0u);
+        if (new_cols == cols) {
+            cells.resize(static_cast<size_t>(new_cols) * new_rows, 0u);
+            rows = new_rows;
+            return;
+        }
+
+        scratch.assign(static_cast<size_t>(new_cols) * new_rows, 0u);
         for (uint32_t r = 0; r < rows; ++r) {
             for (uint32_t c = 0; c < cols; ++c) {
-                next[static_cast<size_t>(r) * new_cols + c] = cells[static_cast<size_t>(r) * cols + c];
+                scratch[static_cast<size_t>(r) * new_cols + c] =
+                    cells[static_cast<size_t>(r) * cols + c];
             }
         }
         cols = new_cols;
         rows = new_rows;
-        cells = std::move(next);
+        cells.swap(scratch);
     }
 
-    bool can_place(uint32_t c0, uint32_t r0, uint32_t c_span, uint32_t r_span) const {
+    bool can_place(uint32_t c0, uint32_t r0, uint32_t c_span, uint32_t r_span) const noexcept {
         if (c0 + c_span > cols) return false;
         for (uint32_t r = r0; r < r0 + r_span; ++r) {
             if (r >= rows) continue;
@@ -117,20 +144,25 @@ struct RawGridChild {
 };
 
 void resolve_grid_placements(const FlexStyle& container_style,
+                             std::span<const GridTrackSize> template_columns,
+                             std::span<const GridTrackSize> template_rows,
                              const std::vector<RawGridChild>& children,
                              std::vector<PlacedGridItem>& out_items,
+                             std::vector<uint8_t>& scratch_placed,
+                             std::vector<uint8_t>& scratch_occ_cells,
+                             std::vector<uint8_t>& scratch_occ_next,
                              uint32_t& out_num_cols,
                              uint32_t& out_num_rows) {
-    out_items.assign(children.size(), {});
-    std::vector<uint8_t> placed(children.size(), 0u);
+    out_items.assign(children.size(), PlacedGridItem{});
+    scratch_placed.assign(children.size(), 0u);
 
     const bool col_flow = (container_style.grid_auto_flow == GridAutoFlow::Column ||
                            container_style.grid_auto_flow == GridAutoFlow::ColumnDense);
     const bool dense = (container_style.grid_auto_flow == GridAutoFlow::RowDense ||
                         container_style.grid_auto_flow == GridAutoFlow::ColumnDense);
 
-    uint32_t init_cols = static_cast<uint32_t>(container_style.grid_template_columns.size());
-    uint32_t init_rows = static_cast<uint32_t>(container_style.grid_template_rows.size());
+    uint32_t init_cols = static_cast<uint32_t>(template_columns.size());
+    uint32_t init_rows = static_cast<uint32_t>(template_rows.size());
 
     for (const auto& ch : children) {
         if (ch.col_start >= 0) {
@@ -148,10 +180,8 @@ void resolve_grid_placements(const FlexStyle& container_style,
     if (!col_flow && init_cols == 0) init_cols = 1;
     if (col_flow && init_rows == 0) init_rows = 1;
 
-    GridOccupancy occ;
-    occ.cols = std::max(1u, init_cols);
-    occ.rows = init_rows;
-    occ.cells.assign(static_cast<size_t>(occ.cols) * occ.rows, 0u);
+    GridOccupancyView occ{1, 0, scratch_occ_cells, scratch_occ_next};
+    occ.reset(init_cols, init_rows);
 
     // 1. Place items with definite row AND definite column.
     for (size_t i = 0; i < children.size(); ++i) {
@@ -161,7 +191,7 @@ void resolve_grid_placements(const FlexStyle& container_style,
             uint32_t r0 = static_cast<uint32_t>(ch.row_start);
             occ.occupy(c0, r0, ch.col_span, ch.row_span);
             out_items[i] = {ch.id, c0, r0, ch.col_span, ch.row_span};
-            placed[i] = 1u;
+            scratch_placed[i] = 1u;
         }
     }
 
@@ -170,7 +200,7 @@ void resolve_grid_placements(const FlexStyle& container_style,
         uint32_t locked_row_cursor_col = 0;
         int32_t prev_locked_row = -1;
         for (size_t i = 0; i < children.size(); ++i) {
-            if (placed[i]) continue;
+            if (scratch_placed[i]) continue;
             const auto& ch = children[i];
             if (ch.row_start < 0) continue;
 
@@ -183,7 +213,7 @@ void resolve_grid_placements(const FlexStyle& container_style,
                 if (occ.can_place(c0, r0, ch.col_span, ch.row_span)) {
                     occ.occupy(c0, r0, ch.col_span, ch.row_span);
                     out_items[i] = {ch.id, c0, r0, ch.col_span, ch.row_span};
-                    placed[i] = 1u;
+                    scratch_placed[i] = 1u;
                     locked_row_cursor_col = c0 + ch.col_span;
                     prev_locked_row = ch.row_start;
                     break;
@@ -196,7 +226,7 @@ void resolve_grid_placements(const FlexStyle& container_style,
         uint32_t cursor_r = 0;
         uint32_t cursor_c = 0;
         for (size_t i = 0; i < children.size(); ++i) {
-            if (placed[i]) continue;
+            if (scratch_placed[i]) continue;
             const auto& ch = children[i];
             if (dense) {
                 cursor_r = 0;
@@ -215,7 +245,7 @@ void resolve_grid_placements(const FlexStyle& container_style,
                 }
                 occ.occupy(c0, r0, ch.col_span, ch.row_span);
                 out_items[i] = {ch.id, c0, r0, ch.col_span, ch.row_span};
-                placed[i] = 1u;
+                scratch_placed[i] = 1u;
                 if (!dense) {
                     cursor_r = r0;
                     cursor_c = c0 + ch.col_span;
@@ -236,7 +266,7 @@ void resolve_grid_placements(const FlexStyle& container_style,
                     if (occ.can_place(c0, r0, span_c, ch.row_span)) {
                         occ.occupy(c0, r0, span_c, ch.row_span);
                         out_items[i] = {ch.id, c0, r0, span_c, ch.row_span};
-                        placed[i] = 1u;
+                        scratch_placed[i] = 1u;
                         if (!dense) {
                             cursor_r = r0;
                             cursor_c = c0 + span_c;
@@ -256,7 +286,7 @@ void resolve_grid_placements(const FlexStyle& container_style,
         uint32_t locked_col_cursor_row = 0;
         int32_t prev_locked_col = -1;
         for (size_t i = 0; i < children.size(); ++i) {
-            if (placed[i]) continue;
+            if (scratch_placed[i]) continue;
             const auto& ch = children[i];
             if (ch.col_start < 0) continue;
 
@@ -269,7 +299,7 @@ void resolve_grid_placements(const FlexStyle& container_style,
                 if (occ.can_place(c0, r0, ch.col_span, ch.row_span)) {
                     occ.occupy(c0, r0, ch.col_span, ch.row_span);
                     out_items[i] = {ch.id, c0, r0, ch.col_span, ch.row_span};
-                    placed[i] = 1u;
+                    scratch_placed[i] = 1u;
                     locked_col_cursor_row = r0 + ch.row_span;
                     prev_locked_col = ch.col_start;
                     break;
@@ -282,7 +312,7 @@ void resolve_grid_placements(const FlexStyle& container_style,
         uint32_t cursor_c = 0;
         uint32_t cursor_r = 0;
         for (size_t i = 0; i < children.size(); ++i) {
-            if (placed[i]) continue;
+            if (scratch_placed[i]) continue;
             const auto& ch = children[i];
             if (dense) {
                 cursor_c = 0;
@@ -303,7 +333,7 @@ void resolve_grid_placements(const FlexStyle& container_style,
                     if (occ.can_place(c0, r0, ch.col_span, ch.row_span)) {
                         occ.occupy(c0, r0, ch.col_span, ch.row_span);
                         out_items[i] = {ch.id, c0, r0, ch.col_span, ch.row_span};
-                        placed[i] = 1u;
+                        scratch_placed[i] = 1u;
                         if (!dense) {
                             cursor_c = c0;
                             cursor_r = r0 + ch.row_span;
@@ -331,7 +361,7 @@ void resolve_grid_placements(const FlexStyle& container_style,
                     if (occ.can_place(c0, r0, ch.col_span, span_r)) {
                         occ.occupy(c0, r0, ch.col_span, span_r);
                         out_items[i] = {ch.id, c0, r0, ch.col_span, span_r};
-                        placed[i] = 1u;
+                        scratch_placed[i] = 1u;
                         if (!dense) {
                             cursor_c = c0;
                             cursor_r = r0 + span_r;
@@ -348,9 +378,9 @@ void resolve_grid_placements(const FlexStyle& container_style,
         }
     }
 
-    out_num_cols = std::max(static_cast<uint32_t>(container_style.grid_template_columns.size()),
+    out_num_cols = std::max(static_cast<uint32_t>(template_columns.size()),
                             children.empty() ? 0u : occ.cols);
-    out_num_rows = std::max(static_cast<uint32_t>(container_style.grid_template_rows.size()), occ.rows);
+    out_num_rows = std::max(static_cast<uint32_t>(template_rows.size()), occ.rows);
 }
 
 struct TrackSolveItem {
@@ -369,7 +399,7 @@ struct TrackState {
 };
 
 void compute_grid_tracks(uint32_t num_tracks,
-                         const std::vector<GridTrackSize>& template_tracks,
+                         std::span<const GridTrackSize> template_tracks,
                          GridTrackSize auto_track_def,
                          float avail_extent,
                          bool container_definite,
@@ -377,11 +407,13 @@ void compute_grid_tracks(uint32_t num_tracks,
                          float root_em,
                          bool stretch_auto_tracks,
                          const std::vector<TrackSolveItem>& items,
-                         std::vector<float>& out_sizes) {
+                         std::vector<float>& out_sizes,
+                         std::vector<TrackState>& scratch_tracks,
+                         std::vector<uint8_t>& scratch_frozen) {
     out_sizes.assign(num_tracks, 0.0f);
     if (num_tracks == 0) return;
 
-    std::vector<TrackState> tracks(num_tracks);
+    scratch_tracks.assign(num_tracks, TrackState{});
     bool has_any_fr = false;
 
     auto eval_fixed_base = [&](GridTrackBase tb, bool& is_fixed, float& fixed_val) {
@@ -409,7 +441,7 @@ void compute_grid_tracks(uint32_t num_tracks,
 
     for (uint32_t t = 0; t < num_tracks; ++t) {
         const GridTrackSize def = (t < template_tracks.size()) ? template_tracks[t] : auto_track_def;
-        TrackState& st = tracks[t];
+        TrackState& st = scratch_tracks[t];
 
         switch (def.kind) {
             case GridTrackKind::Px:
@@ -482,7 +514,7 @@ void compute_grid_tracks(uint32_t num_tracks,
     // 1. Single-span item contributions (`span == 1`).
     for (const auto& it : items) {
         if (it.span != 1 || it.start >= num_tracks) continue;
-        TrackState& st = tracks[it.start];
+        TrackState& st = scratch_tracks[it.start];
         if (st.intrinsic_min) {
             st.base = std::max(st.base, std::min(it.natural_extent, st.limit));
         } else if (st.fr > 0.0f && it.min_extent > 0.0f) {
@@ -501,10 +533,10 @@ void compute_grid_tracks(uint32_t num_tracks,
         uint32_t intrinsic_count = 0;
         uint32_t fr_count = 0;
         for (uint32_t t = it.start; t < end_t; ++t) {
-            current_sum += tracks[t].base;
-            if (tracks[t].intrinsic_min && tracks[t].base < tracks[t].limit) {
+            current_sum += scratch_tracks[t].base;
+            if (scratch_tracks[t].intrinsic_min && scratch_tracks[t].base < scratch_tracks[t].limit) {
                 ++intrinsic_count;
-            } else if (!container_definite && tracks[t].fr > 0.0f) {
+            } else if (!container_definite && scratch_tracks[t].fr > 0.0f) {
                 ++fr_count;
             }
         }
@@ -516,15 +548,15 @@ void compute_grid_tracks(uint32_t num_tracks,
         if (intrinsic_count > 0) {
             const float share = deficit / static_cast<float>(intrinsic_count);
             for (uint32_t t = it.start; t < end_t; ++t) {
-                if (tracks[t].intrinsic_min && tracks[t].base < tracks[t].limit) {
-                    tracks[t].base = std::min(tracks[t].limit, tracks[t].base + share);
+                if (scratch_tracks[t].intrinsic_min && scratch_tracks[t].base < scratch_tracks[t].limit) {
+                    scratch_tracks[t].base = std::min(scratch_tracks[t].limit, scratch_tracks[t].base + share);
                 }
             }
         } else if (fr_count > 0) {
             const float share = deficit / static_cast<float>(fr_count);
             for (uint32_t t = it.start; t < end_t; ++t) {
-                if (tracks[t].fr > 0.0f) {
-                    tracks[t].base += share;
+                if (scratch_tracks[t].fr > 0.0f) {
+                    scratch_tracks[t].base += share;
                 }
             }
         }
@@ -537,19 +569,19 @@ void compute_grid_tracks(uint32_t num_tracks,
         // across flexible tracks so a `1fr 2fr` grid measures wide enough for its densest track.
         if (has_any_fr) {
             float max_unit = 0.0f;
-            for (const auto& st : tracks) {
+            for (const auto& st : scratch_tracks) {
                 if (st.fr > 0.0f) {
                     max_unit = std::max(max_unit, st.base / st.fr);
                 }
             }
-            for (auto& st : tracks) {
+            for (auto& st : scratch_tracks) {
                 if (st.fr > 0.0f) {
                     st.base = std::max(st.base, max_unit * st.fr);
                 }
             }
         }
         for (uint32_t t = 0; t < num_tracks; ++t) {
-            out_sizes[t] = tracks[t].base;
+            out_sizes[t] = scratch_tracks[t].base;
         }
         return;
     }
@@ -557,11 +589,11 @@ void compute_grid_tracks(uint32_t num_tracks,
     // 3. Definite container: expand flexible `fr` tracks using iterative CSS Grid `fr` freeze resolution.
     if (has_any_fr) {
         float non_fr_sum = total_gaps;
-        std::vector<uint8_t> frozen(num_tracks, 0u);
+        scratch_frozen.assign(num_tracks, 0u);
         for (uint32_t t = 0; t < num_tracks; ++t) {
-            if (tracks[t].fr <= 0.0f) {
-                non_fr_sum += tracks[t].base;
-                frozen[t] = 1u;
+            if (scratch_tracks[t].fr <= 0.0f) {
+                non_fr_sum += scratch_tracks[t].base;
+                scratch_frozen[t] = 1u;
             }
         }
 
@@ -569,25 +601,25 @@ void compute_grid_tracks(uint32_t num_tracks,
         for (uint32_t iter = 0; iter < num_tracks + 1; ++iter) {
             float fr_sum = 0.0f;
             for (uint32_t t = 0; t < num_tracks; ++t) {
-                if (!frozen[t]) fr_sum += tracks[t].fr;
+                if (!scratch_frozen[t]) fr_sum += scratch_tracks[t].fr;
             }
             if (fr_sum <= 1e-6f) break;
 
             const float unit = avail_for_fr / std::max(1.0f, fr_sum);
             bool any_frozen = false;
             for (uint32_t t = 0; t < num_tracks; ++t) {
-                if (frozen[t]) continue;
-                const float hypothetical = tracks[t].fr * unit;
-                if (hypothetical < tracks[t].base) {
-                    frozen[t] = 1u;
-                    avail_for_fr = std::max(0.0f, avail_for_fr - tracks[t].base);
+                if (scratch_frozen[t]) continue;
+                const float hypothetical = scratch_tracks[t].fr * unit;
+                if (hypothetical < scratch_tracks[t].base) {
+                    scratch_frozen[t] = 1u;
+                    avail_for_fr = std::max(0.0f, avail_for_fr - scratch_tracks[t].base);
                     any_frozen = true;
                 }
             }
             if (!any_frozen) {
                 for (uint32_t t = 0; t < num_tracks; ++t) {
-                    if (!frozen[t]) {
-                        tracks[t].base = std::min(tracks[t].limit, tracks[t].fr * unit);
+                    if (!scratch_frozen[t]) {
+                        scratch_tracks[t].base = std::min(scratch_tracks[t].limit, scratch_tracks[t].fr * unit);
                     }
                 }
                 break;
@@ -597,7 +629,7 @@ void compute_grid_tracks(uint32_t num_tracks,
         // 4. Stretch `Auto` tracks into remaining free space when no `fr` tracks exist and alignment is Stretch.
         float used = total_gaps;
         uint32_t growable = 0;
-        for (const auto& st : tracks) {
+        for (const auto& st : scratch_tracks) {
             used += st.base;
             if (st.auto_grow && st.base < st.limit) ++growable;
         }
@@ -606,7 +638,7 @@ void compute_grid_tracks(uint32_t num_tracks,
             const float share = free_space / static_cast<float>(growable);
             float consumed = 0.0f;
             growable = 0;
-            for (auto& st : tracks) {
+            for (auto& st : scratch_tracks) {
                 if (!st.auto_grow || st.base >= st.limit) continue;
                 const float next = std::min(st.limit, st.base + share);
                 consumed += (next - st.base);
@@ -619,7 +651,7 @@ void compute_grid_tracks(uint32_t num_tracks,
     }
 
     for (uint32_t t = 0; t < num_tracks; ++t) {
-        out_sizes[t] = tracks[t].base;
+        out_sizes[t] = scratch_tracks[t].base;
     }
 }
 
@@ -676,16 +708,178 @@ JustifyContent align_content_to_justify(AlignContent ac) noexcept {
     }
 }
 
+struct FlexChildSlot {
+    LayoutNodeId id = kInvalidLayoutNode;
+    float basis_main = 0.0f;
+    float margin_main = 0.0f;
+    float min_main = 0.0f;
+    float max_main = 0.0f;
+    float grow = 0.0f;
+    float shrink = 1.0f;
+    float final_main = 0.0f;
+    bool frozen = false;
+};
+
+struct FlexLineSlot {
+    size_t start = 0;
+    size_t count = 0;
+    float natural_cross = 0.0f;
+    float final_cross = 0.0f;
+};
+
+struct ScratchDepthGuard {
+    uint32_t& depth;
+    explicit ScratchDepthGuard(uint32_t& d) noexcept : depth(d) { ++depth; }
+    ~ScratchDepthGuard() noexcept { --depth; }
+};
+
 } // namespace
+
+struct LayoutTree::GridScratch {
+    std::vector<RawGridChild> raw_children;
+    std::vector<PlacedGridItem> placed;
+    std::vector<uint8_t> placed_flags;
+    std::vector<uint8_t> occ_cells;
+    std::vector<uint8_t> occ_next;
+    std::vector<TrackSolveItem> col_items;
+    std::vector<float> col_sizes;
+    std::vector<TrackSolveItem> row_items;
+    std::vector<float> row_sizes;
+    std::vector<TrackState> track_states;
+    std::vector<uint8_t> track_frozen;
+    std::vector<float> col_offsets;
+    std::vector<float> row_offsets;
+};
+
+struct LayoutTree::FlexScratch {
+    std::vector<FlexChildSlot> slots;
+    std::vector<FlexLineSlot> lines;
+};
+
+LayoutTree::LayoutTree() = default;
+LayoutTree::~LayoutTree() = default;
+
+LayoutTree::LayoutTree(const LayoutTree& other)
+    : root_font_size_(other.root_font_size_),
+      active_grid_specs_(other.active_grid_specs_),
+      memo_epoch_(other.memo_epoch_),
+      measure_executions_(other.measure_executions_),
+      measure_cache_hits_(other.measure_cache_hits_),
+      nodes_(other.nodes_),
+      grid_specs_(other.grid_specs_.begin(),
+                  other.grid_specs_.begin() + static_cast<std::ptrdiff_t>(other.active_grid_specs_)) {}
+
+LayoutTree& LayoutTree::operator=(const LayoutTree& other) {
+    if (this == &other) return *this;
+    root_font_size_ = other.root_font_size_;
+    active_grid_specs_ = other.active_grid_specs_;
+    memo_epoch_ = other.memo_epoch_;
+    grid_scratch_depth_ = 0;
+    flex_scratch_depth_ = 0;
+    measure_executions_ = other.measure_executions_;
+    measure_cache_hits_ = other.measure_cache_hits_;
+    nodes_ = other.nodes_;
+    grid_specs_.assign(other.grid_specs_.begin(),
+                       other.grid_specs_.begin() + static_cast<std::ptrdiff_t>(other.active_grid_specs_));
+    return *this;
+}
+
+LayoutTree::LayoutTree(LayoutTree&& other) noexcept = default;
+LayoutTree& LayoutTree::operator=(LayoutTree&& other) noexcept = default;
+
+void LayoutTree::invalidate_memo_epoch() noexcept {
+    if (memo_epoch_ == 0xFFFFFFFFu) {
+        memo_epoch_ = 1;
+        for (auto& n : nodes_) {
+            n.memo_epoch = 0;
+        }
+    } else {
+        ++memo_epoch_;
+    }
+}
+
+void LayoutTree::set_root_font_size(float px_val) noexcept {
+    const float next = (px_val > 0.0f) ? px_val : 16.0f;
+    if (!float_bits_equal(next, root_font_size_)) {
+        root_font_size_ = next;
+        invalidate_memo_epoch();
+    }
+}
+
+LayoutTree::GridScratch& LayoutTree::acquire_grid_scratch(uint32_t depth) {
+    while (grid_scratch_.size() <= depth) {
+        grid_scratch_.push_back(std::make_unique<GridScratch>());
+    }
+    return *grid_scratch_[depth];
+}
+
+LayoutTree::FlexScratch& LayoutTree::acquire_flex_scratch(uint32_t depth) {
+    while (flex_scratch_.size() <= depth) {
+        flex_scratch_.push_back(std::make_unique<FlexScratch>());
+    }
+    return *flex_scratch_[depth];
+}
+
+std::span<const GridTrackSize> LayoutTree::grid_columns_for_spec(int32_t spec_id) const noexcept {
+    if (spec_id < 0 || static_cast<uint32_t>(spec_id) >= active_grid_specs_) {
+        return {};
+    }
+    return grid_specs_[static_cast<uint32_t>(spec_id)].columns;
+}
+
+std::span<const GridTrackSize> LayoutTree::grid_rows_for_spec(int32_t spec_id) const noexcept {
+    if (spec_id < 0 || static_cast<uint32_t>(spec_id) >= active_grid_specs_) {
+        return {};
+    }
+    return grid_specs_[static_cast<uint32_t>(spec_id)].rows;
+}
+
+std::span<const GridTrackSize> LayoutTree::grid_template_columns(LayoutNodeId id) const noexcept {
+    if (id >= nodes_.size()) return {};
+    return grid_columns_for_spec(nodes_[id].style.grid_spec_id);
+}
+
+std::span<const GridTrackSize> LayoutTree::grid_template_rows(LayoutNodeId id) const noexcept {
+    if (id >= nodes_.size()) return {};
+    return grid_rows_for_spec(nodes_[id].style.grid_spec_id);
+}
 
 void LayoutTree::clear() {
     nodes_.clear();
+    active_grid_specs_ = 0;
+    grid_scratch_depth_ = 0;
+    flex_scratch_depth_ = 0;
+    measure_executions_ = 0;
+    measure_cache_hits_ = 0;
+    if (memo_epoch_ >= 0x80000000u) {
+        memo_epoch_ = 1;
+    } else {
+        ++memo_epoch_;
+    }
+}
+
+int32_t LayoutTree::add_grid_spec(std::span<const GridTrackSize> columns,
+                                  std::span<const GridTrackSize> rows) {
+    if (columns.empty() && rows.empty()) return -1;
+    const uint32_t idx = active_grid_specs_++;
+    if (idx >= grid_specs_.size()) {
+        grid_specs_.emplace_back();
+    }
+    GridTemplateSpec& spec = grid_specs_[idx];
+    spec.columns.assign(columns.begin(), columns.end());
+    spec.rows.assign(rows.begin(), rows.end());
+    return static_cast<int32_t>(idx);
 }
 
 LayoutNodeId LayoutTree::add_node(const FlexStyle& style, LayoutNodeId parent) {
+    invalidate_memo_epoch();
     LayoutNodeId id = static_cast<LayoutNodeId>(nodes_.size());
     Node n{};
     n.style = style;
+    if (n.style.grid_spec_id < 0 ||
+        static_cast<uint32_t>(n.style.grid_spec_id) >= active_grid_specs_) {
+        n.style.grid_spec_id = -1;
+    }
     n.parent = parent;
     nodes_.push_back(n);
 
@@ -703,12 +897,24 @@ LayoutNodeId LayoutTree::add_node(const FlexStyle& style, LayoutNodeId parent) {
     return id;
 }
 
+LayoutNodeId LayoutTree::add_node(const FlexStyle& style, LayoutNodeId parent,
+                                  std::span<const GridTrackSize> grid_columns,
+                                  std::span<const GridTrackSize> grid_rows) {
+    FlexStyle eff = style;
+    if (!grid_columns.empty() || !grid_rows.empty()) {
+        eff.grid_spec_id = add_grid_spec(grid_columns, grid_rows);
+    }
+    return add_node(eff, parent);
+}
+
 void LayoutTree::compute(LayoutNodeId root, Size viewport, float root_font_size_px) {
     set_root_font_size(root_font_size_px);
     compute(root, viewport);
 }
 
 void LayoutTree::compute(LayoutNodeId root, Size viewport) {
+    measure_executions_ = 0;
+    measure_cache_hits_ = 0;
     if (root == kInvalidLayoutNode || root >= nodes_.size()) return;
     measure_pass(root, viewport.width, viewport.height, true, true);
 
@@ -738,18 +944,24 @@ void LayoutTree::measure_grid(LayoutNodeId id,
                               float inner_avail_w, float inner_avail_h,
                               bool self_def_w, bool self_def_h,
                               float& out_grid_w, float& out_grid_h) {
-    Node& node = nodes_[id];
-    const FlexStyle s = node.style;
+    const uint32_t scratch_slot = grid_scratch_depth_;
+    ScratchDepthGuard depth_guard{grid_scratch_depth_};
+    GridScratch& sc = acquire_grid_scratch(scratch_slot);
+
+    const Node& node = nodes_[id];
+    const FlexStyle& s = node.style;
+    const std::span<const GridTrackSize> tpl_cols = grid_columns_for_spec(s.grid_spec_id);
+    const std::span<const GridTrackSize> tpl_rows = grid_rows_for_spec(s.grid_spec_id);
     const float col_gap = (s.column_gap >= 0.0f) ? s.column_gap : s.gap;
     const float row_gap = (s.row_gap >= 0.0f) ? s.row_gap : s.gap;
 
-    std::vector<RawGridChild> raw_children;
-    raw_children.reserve(node.child_count);
+    sc.raw_children.clear();
+    sc.raw_children.reserve(node.child_count);
     for (LayoutNodeId c = node.first_child; c != kInvalidLayoutNode; c = nodes_[c].next_sibling) {
         measure_pass(c, inner_avail_w, inner_avail_h, self_def_w, self_def_h);
         const FlexStyle& cs = nodes_[c].style;
         if (cs.absolute) continue;
-        raw_children.push_back({
+        sc.raw_children.push_back({
             c,
             cs.grid_column.start,
             cs.grid_row.start,
@@ -758,57 +970,79 @@ void LayoutTree::measure_grid(LayoutNodeId id,
         });
     }
 
-    std::vector<PlacedGridItem> placed;
     uint32_t num_cols = 0;
     uint32_t num_rows = 0;
-    resolve_grid_placements(s, raw_children, placed, num_cols, num_rows);
+    resolve_grid_placements(s, tpl_cols, tpl_rows, sc.raw_children, sc.placed,
+                            sc.placed_flags, sc.occ_cells, sc.occ_next, num_cols, num_rows);
 
-    std::vector<TrackSolveItem> col_items;
-    col_items.reserve(placed.size());
-    for (const auto& p : placed) {
+    sc.col_items.clear();
+    sc.col_items.reserve(sc.placed.size());
+    for (const auto& p : sc.placed) {
         const Node& cn = nodes_[p.id];
         const float mh = cn.style.margin.horizontal();
-        col_items.push_back({p.col, p.col_span, cn.measured_w + mh, cn.style.min_width + mh});
+        sc.col_items.push_back({p.col, p.col_span, cn.measured_w + mh, cn.style.min_width + mh});
     }
 
-    std::vector<float> col_sizes;
-    compute_grid_tracks(num_cols, s.grid_template_columns, s.grid_auto_columns,
+    compute_grid_tracks(num_cols, tpl_cols, s.grid_auto_columns,
                         inner_avail_w, self_def_w, col_gap, root_font_size_,
-                        /*stretch_auto_tracks=*/false, col_items, col_sizes);
+                        /*stretch_auto_tracks=*/false, sc.col_items, sc.col_sizes,
+                        sc.track_states, sc.track_frozen);
 
     // Re-measure children against their resolved column span width so wrapped content yields exact row heights.
-    for (const auto& p : placed) {
+    for (const auto& p : sc.placed) {
         float cell_w = 0.0f;
         const uint32_t end_c = std::min(num_cols, p.col + p.col_span);
-        for (uint32_t c = p.col; c < end_c; ++c) cell_w += col_sizes[c];
+        for (uint32_t c = p.col; c < end_c; ++c) cell_w += sc.col_sizes[c];
         if (end_c > p.col + 1) cell_w += col_gap * static_cast<float>(end_c - p.col - 1);
         const float child_avail_w = std::max(0.0f, cell_w - nodes_[p.id].style.margin.horizontal());
         measure_pass(p.id, child_avail_w, inner_avail_h, true, self_def_h);
     }
 
-    std::vector<TrackSolveItem> row_items;
-    row_items.reserve(placed.size());
-    for (const auto& p : placed) {
+    sc.row_items.clear();
+    sc.row_items.reserve(sc.placed.size());
+    for (const auto& p : sc.placed) {
         const Node& cn = nodes_[p.id];
         const float mv = cn.style.margin.vertical();
-        row_items.push_back({p.row, p.row_span, cn.measured_h + mv, cn.style.min_height + mv});
+        sc.row_items.push_back({p.row, p.row_span, cn.measured_h + mv, cn.style.min_height + mv});
     }
 
-    std::vector<float> row_sizes;
-    compute_grid_tracks(num_rows, s.grid_template_rows, s.grid_auto_rows,
+    compute_grid_tracks(num_rows, tpl_rows, s.grid_auto_rows,
                         inner_avail_h, self_def_h, row_gap, root_font_size_,
-                        /*stretch_auto_tracks=*/false, row_items, row_sizes);
+                        /*stretch_auto_tracks=*/false, sc.row_items, sc.row_sizes,
+                        sc.track_states, sc.track_frozen);
 
     out_grid_w = (num_cols > 1) ? col_gap * static_cast<float>(num_cols - 1) : 0.0f;
-    for (float w : col_sizes) out_grid_w += w;
+    for (float w : sc.col_sizes) out_grid_w += w;
 
     out_grid_h = (num_rows > 1) ? row_gap * static_cast<float>(num_rows - 1) : 0.0f;
-    for (float h : row_sizes) out_grid_h += h;
+    for (float h : sc.row_sizes) out_grid_h += h;
 }
 
 void LayoutTree::measure_pass(LayoutNodeId id, float avail_w, float avail_h, bool definite_w, bool definite_h) {
     Node& node = nodes_[id];
     const FlexStyle& s = node.style;
+
+    const bool is_flex_leaf_no_ar =
+        (node.child_count == 0) && (s.display == DisplayMode::Flex) && !(s.aspect_ratio > 0.0f);
+    const bool indep_w = s.width.is_fixed() || (is_flex_leaf_no_ar && s.width.kind != LengthKind::Percent);
+    const bool indep_h = s.height.is_fixed() || (is_flex_leaf_no_ar && s.height.kind != LengthKind::Percent);
+
+    const float eff_avail_w = indep_w ? 0.0f : normalize_float_zero(avail_w);
+    const float eff_avail_h = indep_h ? 0.0f : normalize_float_zero(avail_h);
+    const bool eff_def_w = indep_w ? true : definite_w;
+    const bool eff_def_h = indep_h ? true : definite_h;
+    const uint8_t eff_flags =
+        static_cast<uint8_t>((eff_def_w ? 0x1u : 0x0u) | (eff_def_h ? 0x2u : 0x0u));
+
+    if (node.memo_epoch == memo_epoch_ &&
+        node.memo_flags == eff_flags &&
+        float_bits_equal(node.memo_avail_w, eff_avail_w) &&
+        float_bits_equal(node.memo_avail_h, eff_avail_h)) {
+        ++measure_cache_hits_;
+        return;
+    }
+
+    ++measure_executions_;
 
     bool self_def_w = is_definite_length(s.width, definite_w);
     bool self_def_h = is_definite_length(s.height, definite_h);
@@ -909,7 +1143,8 @@ void LayoutTree::measure_pass(LayoutNodeId id, float avail_w, float avail_h, boo
         flow_h = is_row ? total_cross : max_line_main;
     }
 
-    const FlexStyle& s_ref = nodes_[id].style;
+    Node& out_node = nodes_[id];
+    const FlexStyle& s_ref = out_node.style;
     float content_w = std::max(s_ref.intrinsic_width, flow_w) + s_ref.padding.horizontal();
     float content_h = std::max(s_ref.intrinsic_height, flow_h) + s_ref.padding.vertical();
 
@@ -928,13 +1163,23 @@ void LayoutTree::measure_pass(LayoutNodeId id, float avail_w, float avail_h, boo
         }
     }
 
-    nodes_[id].measured_w = clamp_size(final_w, s_ref.min_width, s_ref.max_width);
-    nodes_[id].measured_h = clamp_size(final_h, s_ref.min_height, s_ref.max_height);
+    out_node.measured_w = clamp_size(final_w, s_ref.min_width, s_ref.max_width);
+    out_node.measured_h = clamp_size(final_h, s_ref.min_height, s_ref.max_height);
+    out_node.memo_avail_w = eff_avail_w;
+    out_node.memo_avail_h = eff_avail_h;
+    out_node.memo_epoch = memo_epoch_;
+    out_node.memo_flags = eff_flags;
 }
 
 void LayoutTree::arrange_grid(LayoutNodeId id, Rect rect) {
-    Node& node = nodes_[id];
-    const FlexStyle s = node.style;
+    const uint32_t scratch_slot = grid_scratch_depth_;
+    ScratchDepthGuard depth_guard{grid_scratch_depth_};
+    GridScratch& sc = acquire_grid_scratch(scratch_slot);
+
+    const Node& node = nodes_[id];
+    const FlexStyle& s = node.style;
+    const std::span<const GridTrackSize> tpl_cols = grid_columns_for_spec(s.grid_spec_id);
+    const std::span<const GridTrackSize> tpl_rows = grid_rows_for_spec(s.grid_spec_id);
     const float inner_x = rect.x + s.padding.left;
     const float inner_y = rect.y + s.padding.top;
     const float inner_w = std::max(0.0f, rect.w - s.padding.horizontal());
@@ -942,12 +1187,12 @@ void LayoutTree::arrange_grid(LayoutNodeId id, Rect rect) {
     const float col_gap = (s.column_gap >= 0.0f) ? s.column_gap : s.gap;
     const float row_gap = (s.row_gap >= 0.0f) ? s.row_gap : s.gap;
 
-    std::vector<RawGridChild> raw_children;
-    raw_children.reserve(node.child_count);
+    sc.raw_children.clear();
+    sc.raw_children.reserve(node.child_count);
     for (LayoutNodeId c = node.first_child; c != kInvalidLayoutNode; c = nodes_[c].next_sibling) {
         const FlexStyle& cs = nodes_[c].style;
         if (cs.absolute) continue;
-        raw_children.push_back({
+        sc.raw_children.push_back({
             c,
             cs.grid_column.start,
             cs.grid_row.start,
@@ -956,67 +1201,65 @@ void LayoutTree::arrange_grid(LayoutNodeId id, Rect rect) {
         });
     }
 
-    std::vector<PlacedGridItem> placed;
     uint32_t num_cols = 0;
     uint32_t num_rows = 0;
-    resolve_grid_placements(s, raw_children, placed, num_cols, num_rows);
+    resolve_grid_placements(s, tpl_cols, tpl_rows, sc.raw_children, sc.placed,
+                            sc.placed_flags, sc.occ_cells, sc.occ_next, num_cols, num_rows);
 
-    std::vector<TrackSolveItem> col_items;
-    col_items.reserve(placed.size());
-    for (const auto& p : placed) {
+    sc.col_items.clear();
+    sc.col_items.reserve(sc.placed.size());
+    for (const auto& p : sc.placed) {
         const Node& cn = nodes_[p.id];
         const float mh = cn.style.margin.horizontal();
-        col_items.push_back({p.col, p.col_span, cn.measured_w + mh, cn.style.min_width + mh});
+        sc.col_items.push_back({p.col, p.col_span, cn.measured_w + mh, cn.style.min_width + mh});
     }
 
-    std::vector<float> col_sizes;
-    compute_grid_tracks(num_cols, s.grid_template_columns, s.grid_auto_columns,
+    compute_grid_tracks(num_cols, tpl_cols, s.grid_auto_columns,
                         inner_w, !s.overflow_x_scroll, col_gap, root_font_size_,
-                        /*stretch_auto_tracks=*/false, col_items, col_sizes);
+                        /*stretch_auto_tracks=*/false, sc.col_items, sc.col_sizes,
+                        sc.track_states, sc.track_frozen);
 
     // Re-measure children against their resolved column span width before solving rows.
-    for (const auto& p : placed) {
+    for (const auto& p : sc.placed) {
         float cell_w = 0.0f;
         const uint32_t end_c = std::min(num_cols, p.col + p.col_span);
-        for (uint32_t c = p.col; c < end_c; ++c) cell_w += col_sizes[c];
+        for (uint32_t c = p.col; c < end_c; ++c) cell_w += sc.col_sizes[c];
         if (end_c > p.col + 1) cell_w += col_gap * static_cast<float>(end_c - p.col - 1);
         const float child_avail_w = std::max(0.0f, cell_w - nodes_[p.id].style.margin.horizontal());
         measure_pass(p.id, child_avail_w, inner_h, true, !s.overflow_y_scroll);
     }
 
-    std::vector<TrackSolveItem> row_items;
-    row_items.reserve(placed.size());
-    for (const auto& p : placed) {
+    sc.row_items.clear();
+    sc.row_items.reserve(sc.placed.size());
+    for (const auto& p : sc.placed) {
         const Node& cn = nodes_[p.id];
         const float mv = cn.style.margin.vertical();
-        row_items.push_back({p.row, p.row_span, cn.measured_h + mv, cn.style.min_height + mv});
+        sc.row_items.push_back({p.row, p.row_span, cn.measured_h + mv, cn.style.min_height + mv});
     }
 
-    std::vector<float> row_sizes;
     const bool stretch_rows = !s.overflow_y_scroll && (s.align_content == AlignContent::Stretch);
-    compute_grid_tracks(num_rows, s.grid_template_rows, s.grid_auto_rows,
+    compute_grid_tracks(num_rows, tpl_rows, s.grid_auto_rows,
                         inner_h, !s.overflow_y_scroll, row_gap, root_font_size_,
-                        stretch_rows, row_items, row_sizes);
+                        stretch_rows, sc.row_items, sc.row_sizes,
+                        sc.track_states, sc.track_frozen);
 
-    std::vector<float> col_offsets;
     float eff_col_gap = col_gap;
-    compute_track_offsets(col_sizes, inner_w, col_gap, s.justify_content, col_offsets, eff_col_gap);
+    compute_track_offsets(sc.col_sizes, inner_w, col_gap, s.justify_content, sc.col_offsets, eff_col_gap);
 
-    std::vector<float> row_offsets;
     float eff_row_gap = row_gap;
-    compute_track_offsets(row_sizes, inner_h, row_gap, align_content_to_justify(s.align_content),
-                          row_offsets, eff_row_gap);
+    compute_track_offsets(sc.row_sizes, inner_h, row_gap, align_content_to_justify(s.align_content),
+                          sc.row_offsets, eff_row_gap);
 
     float max_rel_right = s.padding.left;
     float max_rel_bottom = s.padding.top;
-    if (!col_sizes.empty()) {
-        max_rel_right = std::max(max_rel_right, s.padding.left + col_offsets.back() + col_sizes.back());
+    if (!sc.col_sizes.empty()) {
+        max_rel_right = std::max(max_rel_right, s.padding.left + sc.col_offsets.back() + sc.col_sizes.back());
     }
-    if (!row_sizes.empty()) {
-        max_rel_bottom = std::max(max_rel_bottom, s.padding.top + row_offsets.back() + row_sizes.back());
+    if (!sc.row_sizes.empty()) {
+        max_rel_bottom = std::max(max_rel_bottom, s.padding.top + sc.row_offsets.back() + sc.row_sizes.back());
     }
 
-    for (const auto& p : placed) {
+    for (const auto& p : sc.placed) {
         const Node& cn = nodes_[p.id];
         const FlexStyle& cs = cn.style;
         if (p.col >= num_cols || p.row >= num_rows) continue;
@@ -1025,15 +1268,15 @@ void LayoutTree::arrange_grid(LayoutNodeId id, Rect rect) {
         const uint32_t end_r = std::min(num_rows, p.row + p.row_span);
 
         float cell_w = 0.0f;
-        for (uint32_t c = p.col; c < end_c; ++c) cell_w += col_sizes[c];
+        for (uint32_t c = p.col; c < end_c; ++c) cell_w += sc.col_sizes[c];
         if (end_c > p.col + 1) cell_w += eff_col_gap * static_cast<float>(end_c - p.col - 1);
 
         float cell_h = 0.0f;
-        for (uint32_t r = p.row; r < end_r; ++r) cell_h += row_sizes[r];
+        for (uint32_t r = p.row; r < end_r; ++r) cell_h += sc.row_sizes[r];
         if (end_r > p.row + 1) cell_h += eff_row_gap * static_cast<float>(end_r - p.row - 1);
 
-        const float cell_x = inner_x + col_offsets[p.col];
-        const float cell_y = inner_y + row_offsets[p.row];
+        const float cell_x = inner_x + sc.col_offsets[p.col];
+        const float cell_y = inner_y + sc.row_offsets[p.row];
 
         const float avail_item_w = std::max(0.0f, cell_w - cs.margin.horizontal());
         const float avail_item_h = std::max(0.0f, cell_h - cs.margin.vertical());
@@ -1171,6 +1414,10 @@ void LayoutTree::arrange_pass(LayoutNodeId id, Rect rect) {
         return;
     }
 
+    const uint32_t flex_slot = flex_scratch_depth_;
+    ScratchDepthGuard depth_guard{flex_scratch_depth_};
+    FlexScratch& fsc = acquire_flex_scratch(flex_slot);
+
     const FlexStyle& s = node.style;
     const bool is_row = (s.direction == FlexDirection::Row);
     const float inner_x = rect.x + s.padding.left;
@@ -1185,19 +1432,8 @@ void LayoutTree::arrange_pass(LayoutNodeId id, Rect rect) {
                                    : (s.column_gap >= 0.0f ? s.column_gap : s.gap);
     const bool scroll_main = (is_row && s.overflow_x_scroll) || (!is_row && s.overflow_y_scroll);
 
-    struct ChildSlot {
-        LayoutNodeId id;
-        float basis_main;
-        float margin_main;
-        float min_main;
-        float max_main;
-        float grow;
-        float shrink;
-        float final_main;
-        bool frozen;
-    };
-
-    std::vector<ChildSlot> slots;
+    auto& slots = fsc.slots;
+    slots.clear();
     slots.reserve(node.child_count);
 
     for (LayoutNodeId c = node.first_child; c != kInvalidLayoutNode; c = nodes_[c].next_sibling) {
@@ -1235,14 +1471,8 @@ void LayoutTree::arrange_pass(LayoutNodeId id, Rect rect) {
         slots.push_back({c, basis, margin_m, min_m, max_m, cs.flex_grow, cs.flex_shrink, basis, false});
     }
 
-    struct FlexLine {
-        size_t start = 0;
-        size_t count = 0;
-        float natural_cross = 0.0f;
-        float final_cross = 0.0f;
-    };
-
-    std::vector<FlexLine> lines;
+    auto& lines = fsc.lines;
+    lines.clear();
     if (!slots.empty()) {
         if (s.flex_wrap == FlexWrap::Wrap && !scroll_main) {
             size_t line_start = 0;
