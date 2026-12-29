@@ -37,7 +37,8 @@ LayoutNodeId Div::request_layout(LayoutNodeId parent, LayoutContext& cx) {
             cold_->effective_corners = Corners::all(std::max(0.0f, *cd.rounded_rem * root_em));
         }
 
-        layout_id_ = cx.tree.add_node(eff_style, parent);
+        layout_id_ = cx.tree.add_node(
+            eff_style, parent, cd.grid_template_columns, cd.grid_template_rows);
     }
 
     child_layout_ids_.clear();

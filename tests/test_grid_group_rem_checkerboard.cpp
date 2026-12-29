@@ -547,3 +547,264 @@ TEST_CASE("Procedural checkerboard background across Software SIMD ISAs, ImageEl
     }
 #endif
 }
+
+TEST_CASE("LayoutTree side-pooled grid templates, depth-isolated scratch reuse and measurement memoization",
+          "[layout][grid][memo][memory]") {
+    STATIC_REQUIRE(std::is_trivially_destructible_v<FlexStyle>);
+    STATIC_REQUIRE(std::is_trivially_copyable_v<FlexStyle>);
+    CHECK(sizeof(FlexStyle) <= 224);
+    CHECK(sizeof(Div) <= 448);
+
+    SECTION("Side-pooled grid_spec_id lifecycle, invalid ID sanitization, copy/move and cross-frame track reuse") {
+        LayoutTree tree;
+        CHECK(tree.grid_spec_count() == 0u);
+        CHECK(tree.add_grid_spec({}, {}) == -1);
+        CHECK(tree.grid_spec_count() == 0u);
+
+        // Forged out-of-range grid_spec_id on FlexStyle must be sanitized to -1 safely
+        FlexStyle forged{};
+        forged.display = DisplayMode::Grid;
+        forged.width = Length::px(200.0f);
+        forged.height = Length::px(60.0f);
+        forged.grid_spec_id = 777;
+        LayoutNodeId forged_root = tree.add_node(forged);
+        CHECK(tree.style(forged_root).grid_spec_id == -1);
+        CHECK(tree.grid_template_columns(forged_root).empty());
+        CHECK(tree.grid_template_rows(forged_root).empty());
+
+        FlexStyle forged_child{};
+        forged_child.width = Length::px(75.0f);
+        forged_child.height = Length::px(25.0f);
+        LayoutNodeId fc = tree.add_node(forged_child, forged_root);
+        tree.compute(forged_root, {200.0f, 60.0f});
+        CHECK_NEAR(tree.bounds(fc).w, 75.0f, 0.01f);
+        CHECK_NEAR(tree.bounds(fc).h, 25.0f, 0.01f);
+
+        // Frame 1: 4 explicit columns (50px each)
+        tree.clear();
+        CHECK(tree.grid_spec_count() == 0u);
+        const GridTrackSize cols4[] = {
+            GridTrackSize::px(50.0f), GridTrackSize::px(50.0f),
+            GridTrackSize::px(50.0f), GridTrackSize::px(50.0f)
+        };
+        const GridTrackSize rows1[] = {GridTrackSize::px(40.0f)};
+        FlexStyle g4{};
+        g4.display = DisplayMode::Grid;
+        g4.width = Length::px(200.0f);
+        g4.height = Length::px(40.0f);
+        LayoutNodeId r4 = tree.add_node(g4, kInvalidLayoutNode, cols4, rows1);
+        REQUIRE(tree.grid_spec_count() == 1u);
+        CHECK(tree.grid_template_columns(r4).size() == 4u);
+        CHECK(tree.grid_template_rows(r4).size() == 1u);
+
+        LayoutNodeId items4[4]{};
+        for (int i = 0; i < 4; ++i) {
+            items4[i] = tree.add_node(FlexStyle{}, r4);
+        }
+        tree.compute(r4, {200.0f, 40.0f});
+        CHECK_NEAR(tree.bounds(items4[3]).x, 150.0f, 0.01f);
+        CHECK_NEAR(tree.bounds(items4[3]).w, 50.0f, 0.01f);
+
+        // Copy and move semantics preserve side-pooled grid specs and computed bounds
+        LayoutTree copied = tree;
+        CHECK(copied.grid_spec_count() == 1u);
+        CHECK(copied.grid_template_columns(r4).size() == 4u);
+        copied.compute(r4, {200.0f, 40.0f});
+        CHECK_NEAR(copied.bounds(items4[2]).x, 100.0f, 0.01f);
+
+        LayoutTree moved = std::move(copied);
+        CHECK(moved.grid_spec_count() == 1u);
+        CHECK_NEAR(moved.bounds(items4[3]).x, 150.0f, 0.01f);
+
+        // Frame 2 on the same LayoutTree: reuse pooled slot 0 with 2 columns (1fr, 3fr) and 0 explicit rows
+        tree.clear();
+        CHECK(tree.grid_spec_count() == 0u);
+        const GridTrackSize cols2[] = {1_fr, 3_fr};
+        LayoutNodeId r2 = tree.add_node(g4, kInvalidLayoutNode, cols2, {});
+        REQUIRE(tree.grid_spec_count() == 1u);
+        CHECK(tree.grid_template_columns(r2).size() == 2u);
+        CHECK(tree.grid_template_rows(r2).empty());
+
+        LayoutNodeId c0 = tree.add_node(FlexStyle{}, r2);
+        LayoutNodeId c1 = tree.add_node(FlexStyle{}, r2);
+        tree.compute(r2, {200.0f, 40.0f});
+        CHECK_NEAR(tree.bounds(c0).w, 50.0f, 0.01f);
+        CHECK_NEAR(tree.bounds(c1).x, 50.0f, 0.01f);
+        CHECK_NEAR(tree.bounds(c1).w, 150.0f, 0.01f);
+    }
+
+    SECTION("3-level nested Grid + ColumnDense dynamic column growth + FlexWrap scratch isolation") {
+        SoftwareBackend backend(nullptr);
+        HeadlessWindow win(backend.gpu());
+
+        Rect outer_left_r{}, mid_col_dense_r{}, inner_dense_c2_r{}, wrap_chip3_r{}, outer_right_r{};
+
+        // Level 0 Grid: 100px | 1fr (380px) | 120px inside 620px (col_gap = 10 -> 100 + 10 + 380 + 10 + 120 = 620)
+        // Level 1 Grid inside middle cell: ColumnDense with 2 rows of 30px and auto_cols 60px, gap 5px,
+        //   containing a 2-row item + 3 single cells (grows columns dynamically during occupancy!)
+        //   plus a Level 2 RowDense 2-col Grid (width 180px) and a FlexWrap row.
+        auto ui = div()
+            .size(620.0f, 300.0f)
+            .col_gap(10.0f)
+            .grid_cols({GridTrackSize::px(100.0f), 1_fr, GridTrackSize::px(120.0f)})
+            .grid_rows({1_fr})
+            .children(
+                div().on_layout([&](Rect b, float) { outer_left_r = b; }),
+                div()
+                    .flex_col()
+                    .gap(10.0f)
+                    .children(
+                        // Level 1 Grid (ColumnDense with dynamic column expansion)
+                        div()
+                            .self_start()
+                            .grid_rows({GridTrackSize::px(30.0f), GridTrackSize::px(30.0f)})
+                            .grid_auto_cols(GridTrackSize::px(60.0f))
+                            .grid_flow_col_dense()
+                            .gap(5.0f)
+                            .on_layout([&](Rect b, float) { mid_col_dense_r = b; })
+                            .children(
+                                div(),
+                                div().row_span(2),
+                                div(),
+                                // Level 2 nested Grid inside Level 1 Grid cell!
+                                div()
+                                    .grid_cols(2)
+                                    .grid_auto_rows(GridTrackSize::px(14.0f))
+                                    .grid_flow_row_dense()
+                                    .gap(2.0f)
+                                    .children(
+                                        div(),
+                                        div().col_span(2),
+                                        div().on_layout([&](Rect b, float) { inner_dense_c2_r = b; })
+                                    )
+                            ),
+                        // FlexWrap container inside the middle Grid column (380px wide -> 3x120px + 2x10px = 380px on line 0; 4th wraps!)
+                        div()
+                            .w_full()
+                            .flex_row()
+                            .flex_wrap()
+                            .col_gap(10.0f)
+                            .row_gap(6.0f)
+                            .children(
+                                div().size(120.0f, 20.0f),
+                                div().size(120.0f, 20.0f),
+                                div().size(120.0f, 20.0f),
+                                div().size(120.0f, 20.0f)
+                                    .on_layout([&](Rect b, float) { wrap_chip3_r = b; })
+                            )
+                    ),
+                div().on_layout([&](Rect b, float) { outer_right_r = b; })
+            );
+
+        RenderedTree rt;
+        // Run multiple frames reusing the same LayoutTree to exercise pooled scratch vectors
+        for (int frame = 0; frame < 3; ++frame) {
+            run_ui_frame(ui, win, backend, {620.0f, 300.0f}, {}, rt);
+        }
+
+        CHECK_NEAR(outer_left_r.x, 0.0f, 0.01f);
+        CHECK_NEAR(outer_left_r.w, 100.0f, 0.01f);
+        CHECK_NEAR(outer_right_r.x, 500.0f, 0.01f);
+        CHECK_NEAR(outer_right_r.w, 120.0f, 0.01f);
+
+        // Level 1 ColumnDense grid: 3 columns of 60px + 2*5px gap = 190px wide, 2 rows of 30px + 5px gap = 65px tall
+        CHECK_NEAR(mid_col_dense_r.x, 110.0f, 0.01f);
+        CHECK_NEAR(mid_col_dense_r.w, 190.0f, 0.01f);
+        CHECK_NEAR(mid_col_dense_r.h, 65.0f, 0.01f);
+
+        // Level 2 RowDense grid sits at col 2 (x = 110 + 60 + 5 + 60 + 5 = 240), row 0 (y = 0), width = 60px:
+        // Its 2 columns are (60 - 2) / 2 = 29px each; 3rd child backfills (row 0, col 1) -> x = 240 + 29 + 2 = 271!
+        CHECK_NEAR(inner_dense_c2_r.x, 271.0f, 0.01f);
+        CHECK_NEAR(inner_dense_c2_r.y, 0.0f, 0.01f);
+        CHECK_NEAR(inner_dense_c2_r.w, 29.0f, 0.01f);
+        CHECK_NEAR(inner_dense_c2_r.h, 14.0f, 0.01f);
+
+        // 4th 120px chip wraps onto line 1 below the 65px Level-1 grid + 10px flex gap + 20px line-0 + 6px row_gap = 101px
+        CHECK_NEAR(wrap_chip3_r.x, 110.0f, 0.01f);
+        CHECK_NEAR(wrap_chip3_r.y, 101.0f, 0.01f);
+    }
+
+    SECTION("Per-node measurement memoization hits and invalidation on viewport resize, root_font_size and add_node") {
+        LayoutTree tree;
+        const GridTrackSize cols[] = {GridTrackSize::px(140.0f), 1_fr};
+
+        FlexStyle root_s{};
+        root_s.display = DisplayMode::Grid;
+        root_s.width = Length::percent(100.0f);
+        root_s.height = Length::percent(100.0f);
+        root_s.align_content = AlignContent::Start;
+        root_s.column_gap = 20.0f;
+        root_s.row_gap = 10.0f;
+        LayoutNodeId root = tree.add_node(root_s, kInvalidLayoutNode, cols, {});
+
+        // Fixed-width sidebar with 4 rem-sized items
+        FlexStyle side_s{};
+        side_s.direction = FlexDirection::Column;
+        side_s.width = Length::px(140.0f);
+        side_s.gap = 4.0f;
+        LayoutNodeId sidebar = tree.add_node(side_s, root);
+        LayoutNodeId rem_badge = kInvalidLayoutNode;
+        for (int i = 0; i < 4; ++i) {
+            FlexStyle item_s{};
+            item_s.width = Length::rem(5.0f);  // 80px at 16px root, 120px at 24px root
+            item_s.height = Length::rem(1.5f); // 24px at 16px root, 36px at 24px root
+            LayoutNodeId id = tree.add_node(item_s, sidebar);
+            if (i == 0) rem_badge = id;
+        }
+
+        // Right column (1fr): top-aligned FlexWrap container with 6 fixed 90x24 chips
+        FlexStyle wrap_s{};
+        wrap_s.direction = FlexDirection::Row;
+        wrap_s.flex_wrap = FlexWrap::Wrap;
+        wrap_s.align_self = AlignSelf::Start;
+        wrap_s.column_gap = 10.0f;
+        wrap_s.row_gap = 8.0f;
+        LayoutNodeId wrap = tree.add_node(wrap_s, root);
+        std::vector<LayoutNodeId> chips;
+        for (int i = 0; i < 6; ++i) {
+            FlexStyle cs{};
+            cs.width = Length::px(90.0f);
+            cs.height = Length::px(24.0f);
+            chips.push_back(tree.add_node(cs, wrap));
+        }
+
+        // At viewport 500x400: col 0 = 140, gap = 20 -> col 1 = 340px.
+        // 3 chips fit per row (90*3 + 10*2 = 290 <= 340; 4th would need 390 > 340) -> 2 rows: 24 + 8 + 24 = 56px!
+        tree.compute(root, {500.0f, 400.0f});
+        CHECK(tree.measure_cache_hits() > 0u);
+        CHECK_NEAR(tree.bounds(rem_badge).w, 80.0f, 0.01f);
+        CHECK_NEAR(tree.bounds(rem_badge).h, 24.0f, 0.01f);
+        CHECK_NEAR(tree.bounds(wrap).x, 160.0f, 0.01f);
+        CHECK_NEAR(tree.bounds(wrap).w, 340.0f, 0.01f);
+        CHECK_NEAR(tree.bounds(chips[3]).x, 160.0f, 0.01f);
+        CHECK_NEAR(tree.bounds(chips[3]).y, 32.0f, 0.01f);
+
+        // Narrow viewport to 360x400 WITHOUT calling clear():
+        // Fixed 140px sidebar subtree hits memo directly, while col 1 shrinks to 200px (2 chips/row -> 3 rows = 88px)!
+        tree.compute(root, {360.0f, 400.0f});
+        CHECK(tree.measure_cache_hits() >= 6u);
+        CHECK_NEAR(tree.bounds(wrap).w, 200.0f, 0.01f);
+        CHECK_NEAR(tree.bounds(chips[2]).x, 160.0f, 0.01f);
+        CHECK_NEAR(tree.bounds(chips[2]).y, 32.0f, 0.01f);
+        CHECK_NEAR(tree.bounds(chips[4]).x, 160.0f, 0.01f);
+        CHECK_NEAR(tree.bounds(chips[4]).y, 64.0f, 0.01f);
+
+        // Changing root_font_size to 24px WITHOUT clear() must invalidate memoized rem measurements
+        tree.set_root_font_size(24.0f);
+        tree.compute(root, {360.0f, 400.0f});
+        CHECK_NEAR(tree.bounds(rem_badge).w, 120.0f, 0.01f);
+        CHECK_NEAR(tree.bounds(rem_badge).h, 36.0f, 0.01f);
+
+        // Appending a new chip via add_node WITHOUT clear() must invalidate memoized wrap height
+        for (int i = 0; i < 2; ++i) {
+            FlexStyle cs{};
+            cs.width = Length::px(90.0f);
+            cs.height = Length::px(24.0f);
+            chips.push_back(tree.add_node(cs, wrap));
+        }
+        tree.compute(root, {360.0f, 400.0f});
+        // 8 chips at 2 per row -> 4th row starts at chip[6] (y = 3 * 32 = 96px)
+        CHECK_NEAR(tree.bounds(chips[6]).x, 160.0f, 0.01f);
+        CHECK_NEAR(tree.bounds(chips[6]).y, 96.0f, 0.01f);
+    }
+}

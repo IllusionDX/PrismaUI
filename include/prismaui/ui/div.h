@@ -229,27 +229,27 @@ public:
     PUI_DIV_METHOD(grid, (), { style_.display = DisplayMode::Grid; })
     PUI_DIV_METHOD(grid_cols, (uint32_t equal_fr_count), {
         style_.display = DisplayMode::Grid;
-        style_.grid_template_columns.assign(static_cast<size_t>(equal_fr_count), GridTrackSize::fr(1.0f));
+        ensure_cold().grid_template_columns.assign(static_cast<size_t>(equal_fr_count), GridTrackSize::fr(1.0f));
     })
     PUI_DIV_METHOD(grid_cols, (std::initializer_list<GridTrackSize> tracks), {
         style_.display = DisplayMode::Grid;
-        style_.grid_template_columns.assign(tracks.begin(), tracks.end());
+        ensure_cold().grid_template_columns.assign(tracks.begin(), tracks.end());
     })
     PUI_DIV_METHOD(grid_cols, (std::vector<GridTrackSize> tracks), {
         style_.display = DisplayMode::Grid;
-        style_.grid_template_columns = std::move(tracks);
+        ensure_cold().grid_template_columns = std::move(tracks);
     })
     PUI_DIV_METHOD(grid_rows, (uint32_t equal_fr_count), {
         style_.display = DisplayMode::Grid;
-        style_.grid_template_rows.assign(static_cast<size_t>(equal_fr_count), GridTrackSize::fr(1.0f));
+        ensure_cold().grid_template_rows.assign(static_cast<size_t>(equal_fr_count), GridTrackSize::fr(1.0f));
     })
     PUI_DIV_METHOD(grid_rows, (std::initializer_list<GridTrackSize> tracks), {
         style_.display = DisplayMode::Grid;
-        style_.grid_template_rows.assign(tracks.begin(), tracks.end());
+        ensure_cold().grid_template_rows.assign(tracks.begin(), tracks.end());
     })
     PUI_DIV_METHOD(grid_rows, (std::vector<GridTrackSize> tracks), {
         style_.display = DisplayMode::Grid;
-        style_.grid_template_rows = std::move(tracks);
+        ensure_cold().grid_template_rows = std::move(tracks);
     })
     PUI_DIV_METHOD(grid_auto_cols, (GridTrackSize track), { style_.grid_auto_columns = track; })
     PUI_DIV_METHOD(grid_auto_rows, (GridTrackSize track), { style_.grid_auto_rows = track; })
@@ -739,6 +739,9 @@ private:
         uint32_t margin_rem_mask = 0;
         std::optional<float> rounded_rem{};
         Corners effective_corners{};
+
+        std::vector<GridTrackSize> grid_template_columns{};
+        std::vector<GridTrackSize> grid_template_rows{};
 
         StyleRef hover_style{};
         std::vector<GroupHoverRule> group_hover_rules{};
