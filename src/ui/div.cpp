@@ -4,36 +4,42 @@
 namespace prismaui {
 
 LayoutNodeId Div::request_layout(LayoutNodeId parent, LayoutContext& cx) {
-    const float root_em = (cx.root_font_size > 0.0f) ? cx.root_font_size : cx.tree.root_font_size();
-    FlexStyle eff_style = style_;
+    if (!cold_) {
+        layout_id_ = cx.tree.add_node(style_, parent);
+    } else {
+        const float root_em = (cx.root_font_size > 0.0f) ? cx.root_font_size : cx.tree.root_font_size();
+        FlexStyle eff_style = style_;
+        const DivColdData& cd = *cold_;
 
-    if (min_w_rem_.has_value()) eff_style.min_width = *min_w_rem_ * root_em;
-    if (min_h_rem_.has_value()) eff_style.min_height = *min_h_rem_ * root_em;
-    if (max_w_rem_.has_value()) eff_style.max_width = *max_w_rem_ * root_em;
-    if (max_h_rem_.has_value()) eff_style.max_height = *max_h_rem_ * root_em;
+        if (cd.min_w_rem.has_value()) eff_style.min_width = *cd.min_w_rem * root_em;
+        if (cd.min_h_rem.has_value()) eff_style.min_height = *cd.min_h_rem * root_em;
+        if (cd.max_w_rem.has_value()) eff_style.max_width = *cd.max_w_rem * root_em;
+        if (cd.max_h_rem.has_value()) eff_style.max_height = *cd.max_h_rem * root_em;
 
-    if (gap_rem_.has_value())     eff_style.gap = *gap_rem_ * root_em;
-    if (row_gap_rem_.has_value()) eff_style.row_gap = *row_gap_rem_ * root_em;
-    if (col_gap_rem_.has_value()) eff_style.column_gap = *col_gap_rem_ * root_em;
+        if (cd.gap_rem.has_value())     eff_style.gap = *cd.gap_rem * root_em;
+        if (cd.row_gap_rem.has_value()) eff_style.row_gap = *cd.row_gap_rem * root_em;
+        if (cd.col_gap_rem.has_value()) eff_style.column_gap = *cd.col_gap_rem * root_em;
 
-    if (pad_rem_mask_ != 0) {
-        if (pad_rem_mask_ & 0x1u) eff_style.padding.left = pad_rem_.left * root_em;
-        if (pad_rem_mask_ & 0x2u) eff_style.padding.top = pad_rem_.top * root_em;
-        if (pad_rem_mask_ & 0x4u) eff_style.padding.right = pad_rem_.right * root_em;
-        if (pad_rem_mask_ & 0x8u) eff_style.padding.bottom = pad_rem_.bottom * root_em;
+        if (cd.pad_rem_mask != 0) {
+            if (cd.pad_rem_mask & 0x1u) eff_style.padding.left = cd.pad_rem.left * root_em;
+            if (cd.pad_rem_mask & 0x2u) eff_style.padding.top = cd.pad_rem.top * root_em;
+            if (cd.pad_rem_mask & 0x4u) eff_style.padding.right = cd.pad_rem.right * root_em;
+            if (cd.pad_rem_mask & 0x8u) eff_style.padding.bottom = cd.pad_rem.bottom * root_em;
+        }
+        if (cd.margin_rem_mask != 0) {
+            if (cd.margin_rem_mask & 0x1u) eff_style.margin.left = cd.margin_rem.left * root_em;
+            if (cd.margin_rem_mask & 0x2u) eff_style.margin.top = cd.margin_rem.top * root_em;
+            if (cd.margin_rem_mask & 0x4u) eff_style.margin.right = cd.margin_rem.right * root_em;
+            if (cd.margin_rem_mask & 0x8u) eff_style.margin.bottom = cd.margin_rem.bottom * root_em;
+        }
+
+        if (cd.rounded_rem.has_value()) {
+            cold_->effective_corners = Corners::all(std::max(0.0f, *cd.rounded_rem * root_em));
+        }
+
+        layout_id_ = cx.tree.add_node(eff_style, parent);
     }
-    if (margin_rem_mask_ != 0) {
-        if (margin_rem_mask_ & 0x1u) eff_style.margin.left = margin_rem_.left * root_em;
-        if (margin_rem_mask_ & 0x2u) eff_style.margin.top = margin_rem_.top * root_em;
-        if (margin_rem_mask_ & 0x4u) eff_style.margin.right = margin_rem_.right * root_em;
-        if (margin_rem_mask_ & 0x8u) eff_style.margin.bottom = margin_rem_.bottom * root_em;
-    }
 
-    effective_corners_ = rounded_rem_.has_value()
-        ? Corners::all(std::max(0.0f, *rounded_rem_ * root_em))
-        : corners_;
-
-    layout_id_ = cx.tree.add_node(eff_style, parent);
     child_layout_ids_.clear();
     child_layout_ids_.reserve(children_.size());
     for (auto& ch : children_) {
@@ -43,59 +49,63 @@ LayoutNodeId Div::request_layout(LayoutNodeId parent, LayoutContext& cx) {
 }
 
 void Div::prepaint(Rect bounds, Window& window, PrepaintContext& cx) {
-    if (on_layout_) {
-        on_layout_(bounds, cx.tree.content_height(layout_id_));
-    }
-    if (on_layout_2d_) {
-        on_layout_2d_(bounds, cx.tree.content_size(layout_id_));
+    const DivColdData* cd = cold_.get();
+    if (cd) {
+        if (cd->on_layout) {
+            cd->on_layout(bounds, cx.tree.content_height(layout_id_));
+        }
+        if (cd->on_layout_2d) {
+            cd->on_layout_2d(bounds, cx.tree.content_size(layout_id_));
+        }
     }
 
     Rect visible = cx.clip_rect.empty() ? bounds : bounds.intersect(cx.clip_rect);
     is_hovered_ = !visible.empty() && visible.contains(cx.mouse_pos);
 
-    const bool has_handlers =
-        (group_name_id_ != 0) ||
-        (cursor_ != CursorKind::Default) ||
-        tab_stop_ || focusable_ || (role_ != Role::None) || (window_control_ != WindowControlArea::None) ||
-        !aria_label_.empty() || !key_context_.empty() ||
-        hover_style_.any() ||
-        drag_over_style_.any() ||
-        static_cast<bool>(on_click_) ||
-        static_cast<bool>(on_key_capture_) ||
-        static_cast<bool>(on_key_) ||
-        static_cast<bool>(on_text_input_) ||
-        static_cast<bool>(on_ime_composition_) ||
-        (text_input_handler_ != nullptr) ||
-        static_cast<bool>(on_focus_) ||
-        static_cast<bool>(on_blur_) ||
-        static_cast<bool>(on_dismiss_) ||
-        static_cast<bool>(on_mouse_down_capture_) ||
-        static_cast<bool>(on_mouse_down_) ||
-        static_cast<bool>(on_mouse_move_) ||
-        static_cast<bool>(on_mouse_up_) ||
-        static_cast<bool>(on_mouse_wheel_capture_) ||
-        static_cast<bool>(on_mouse_wheel_) ||
-        static_cast<bool>(on_pointer_) ||
-        static_cast<bool>(on_mouse_enter_) ||
-        static_cast<bool>(on_mouse_leave_) ||
-        static_cast<bool>(on_drag_) ||
-        static_cast<bool>(on_drag_over_) ||
-        static_cast<bool>(on_drop_) ||
-        explicit_behavior_;
+    const bool has_handlers = (cd != nullptr) && (
+        (cd->group_name_id != 0) ||
+        (cd->cursor != CursorKind::Default) ||
+        cd->tab_stop || cd->focusable || (cd->role != Role::None) || (cd->window_control != WindowControlArea::None) ||
+        !cd->aria_label.empty() || !cd->key_context.empty() ||
+        cd->hover_style.any() ||
+        cd->drag_over_style.any() ||
+        static_cast<bool>(cd->on_click) ||
+        static_cast<bool>(cd->on_key_capture) ||
+        static_cast<bool>(cd->on_key) ||
+        static_cast<bool>(cd->on_text_input) ||
+        static_cast<bool>(cd->on_ime_composition) ||
+        (cd->text_input_handler != nullptr) ||
+        static_cast<bool>(cd->on_focus) ||
+        static_cast<bool>(cd->on_blur) ||
+        static_cast<bool>(cd->on_dismiss) ||
+        static_cast<bool>(cd->on_mouse_down_capture) ||
+        static_cast<bool>(cd->on_mouse_down) ||
+        static_cast<bool>(cd->on_mouse_move) ||
+        static_cast<bool>(cd->on_mouse_up) ||
+        static_cast<bool>(cd->on_mouse_wheel_capture) ||
+        static_cast<bool>(cd->on_mouse_wheel) ||
+        static_cast<bool>(cd->on_pointer) ||
+        static_cast<bool>(cd->on_mouse_enter) ||
+        static_cast<bool>(cd->on_mouse_leave) ||
+        static_cast<bool>(cd->on_drag) ||
+        static_cast<bool>(cd->on_drag_over) ||
+        static_cast<bool>(cd->on_drop) ||
+        cd->explicit_behavior);
 
     const bool should_emit_hitbox = (id_ != 0) || has_handlers;
     effective_id_ = id_;
     if (should_emit_hitbox && effective_id_ == 0) {
         effective_id_ = cx.hitboxes.allocate_auto_id();
-    } else if (effective_id_ == 0 && transition_mode_ != TransitionMode::None && any_group_hover_rules()) {
+    } else if (effective_id_ == 0 && cd != nullptr &&
+               cd->transition_mode != TransitionMode::None && any_group_hover_rules()) {
         effective_id_ = cx.hitboxes.allocate_auto_id();
     }
 
     is_focused_ = (effective_id_ != 0 && effective_id_ == cx.focused_id && cx.focus_visible);
 
     PrepaintContext child_cx = cx;
-    if (!key_context_.empty()) {
-        child_cx.context_stack.push_back(key_context_);
+    if (cd && !cd->key_context.empty()) {
+        child_cx.context_stack.push_back(cd->key_context);
     }
 
     if (should_emit_hitbox && !visible.empty()) {
@@ -103,52 +113,56 @@ void Div::prepaint(Rect bounds, Window& window, PrepaintContext& cx) {
         hb.id = effective_id_;
         hb.parent_id = cx.parent_hitbox_id;
         hb.bounds = visible;
-        hb.cursor = cursor_;
-        if (explicit_behavior_) {
-            hb.behavior = hitbox_behavior_;
-        } else if (style_.absolute && (static_cast<bool>(on_dismiss_) || static_cast<bool>(on_mouse_down_))) {
-            hb.behavior = HitboxBehavior::BlockMouse;
+        if (cd) {
+            hb.cursor = cd->cursor;
+            if (cd->explicit_behavior) {
+                hb.behavior = cd->hitbox_behavior;
+            } else if (style_.absolute && (static_cast<bool>(cd->on_dismiss) || static_cast<bool>(cd->on_mouse_down))) {
+                hb.behavior = HitboxBehavior::BlockMouse;
+            } else {
+                hb.behavior = HitboxBehavior::Normal;
+            }
+            hb.role = cd->role;
+            hb.window_control = cd->window_control;
+            hb.aria_label = cd->aria_label;
+            hb.key_context = cd->key_context;
+            hb.tab_index = cd->tab_index;
+            hb.tab_stop = cd->tab_stop && (cd->tab_index >= 0);
+            hb.focusable = cd->focusable || cd->tab_stop;
+            hb.on_mouse_down_capture = cd->on_mouse_down_capture;
+            hb.on_mouse_down = cd->on_mouse_down;
+            hb.on_mouse_move = cd->on_mouse_move;
+            hb.on_mouse_up = cd->on_mouse_up;
+            hb.on_mouse_wheel_capture = cd->on_mouse_wheel_capture;
+            hb.on_mouse_wheel = cd->on_mouse_wheel;
+            hb.on_pointer = cd->on_pointer;
+            hb.on_click = cd->on_click;
+            hb.on_key_capture = cd->on_key_capture;
+            hb.on_key = cd->on_key;
+            hb.on_text_input = cd->on_text_input;
+            hb.on_ime_composition = cd->on_ime_composition;
+            hb.text_input_handler = cd->text_input_handler;
+            if (cd->text_input_handler != nullptr && effective_id_ != 0) {
+                window.register_text_input_handler(effective_id_, cd->text_input_handler);
+            }
+            hb.on_focus = cd->on_focus;
+            hb.on_blur = cd->on_blur;
+            hb.on_dismiss = cd->on_dismiss;
+            hb.on_mouse_enter = cd->on_mouse_enter;
+            hb.on_mouse_leave = cd->on_mouse_leave;
+            hb.on_drag = cd->on_drag;
+            hb.on_drag_over = cd->on_drag_over;
+            hb.on_drop = cd->on_drop;
         } else {
             hb.behavior = HitboxBehavior::Normal;
         }
-        hb.role = role_;
-        hb.window_control = window_control_;
-        hb.aria_label = aria_label_;
-        hb.key_context = key_context_;
         hb.key_context_chain = child_cx.context_stack;
-        hb.tab_index = tab_index_;
-        hb.tab_stop = tab_stop_ && (tab_index_ >= 0);
-        hb.focusable = focusable_ || tab_stop_;
-        hb.on_mouse_down_capture = on_mouse_down_capture_;
-        hb.on_mouse_down = on_mouse_down_;
-        hb.on_mouse_move = on_mouse_move_;
-        hb.on_mouse_up = on_mouse_up_;
-        hb.on_mouse_wheel_capture = on_mouse_wheel_capture_;
-        hb.on_mouse_wheel = on_mouse_wheel_;
-        hb.on_pointer = on_pointer_;
-        hb.on_click = on_click_;
-        hb.on_key_capture = on_key_capture_;
-        hb.on_key = on_key_;
-        hb.on_text_input = on_text_input_;
-        hb.on_ime_composition = on_ime_composition_;
-        hb.text_input_handler = text_input_handler_;
-        if (text_input_handler_ != nullptr && effective_id_ != 0) {
-            window.register_text_input_handler(effective_id_, text_input_handler_);
-        }
-        hb.on_focus = on_focus_;
-        hb.on_blur = on_blur_;
-        hb.on_dismiss = on_dismiss_;
-        hb.on_mouse_enter = on_mouse_enter_;
-        hb.on_mouse_leave = on_mouse_leave_;
-        hb.on_drag = on_drag_;
-        hb.on_drag_over = on_drag_over_;
-        hb.on_drop = on_drop_;
         cx.hitboxes.insert(std::move(hb));
         child_cx.parent_hitbox_id = effective_id_;
     }
 
-    if (group_name_id_ != 0 && effective_id_ != 0) {
-        child_cx.group_stack.push_back({group_name_id_, effective_id_});
+    if (cd && cd->group_name_id != 0 && effective_id_ != 0) {
+        child_cx.group_stack.push_back({cd->group_name_id, effective_id_});
     }
 
     if (clip_children_) {
@@ -167,7 +181,8 @@ void Div::prepaint(Rect bounds, Window& window, PrepaintContext& cx) {
 }
 
 void Div::paint(Rect bounds, Scene& scene, PaintContext& cx) {
-    const Corners eff_corners = rounded_rem_.has_value() ? effective_corners_ : corners_;
+    const DivColdData* cd = cold_.get();
+    const Corners eff_corners = (cd && cd->rounded_rem.has_value()) ? cd->effective_corners : corners_;
     const bool hovered = (cx.hitboxes && effective_id_ != 0)
                              ? cx.hitboxes->is_hovered(effective_id_)
                              : is_hovered_;
@@ -178,125 +193,126 @@ void Div::paint(Rect bounds, Scene& scene, PaintContext& cx) {
     Color target_bg_end = (gradient_ != GradientDirection::None) ? bg_end_ : bg_;
     Color target_border = border_color_;
     float target_opacity = opacity_;
-
-    // Apply ancestor `group_hover` overrides first, followed by direct element `hover` overrides.
-    for (const auto& rule : group_hover_rules_) {
-        if (!cx.is_group_hovered(rule.group_name_id)) continue;
-        if (rule.style.has_bg) {
-            target_bg = rule.style.bg_color;
-            target_bg_end = rule.style.bg_color;
-            eff_gradient = GradientDirection::None;
-        }
-        if (rule.style.has_border) {
-            target_border = rule.style.border_col;
-        }
-        if (rule.style.has_opacity) {
-            target_opacity = rule.style.opacity_val;
-        }
-    }
-
-    if (hovered) {
-        if (hover_style_.has_bg) {
-            target_bg = hover_style_.bg_color;
-            target_bg_end = hover_style_.bg_color;
-            eff_gradient = GradientDirection::None;
-        }
-        if (hover_style_.has_border) {
-            target_border = hover_style_.border_col;
-        }
-        if (hover_style_.has_opacity) {
-            target_opacity = hover_style_.opacity_val;
-        }
-    }
-
     float effective_bw = border_width_;
-    Edges effective_bws = border_widths_;
+    Edges effective_bws = cd ? cd->border_widths : Edges{};
 
-    if (drag_targeted) {
-        if (drag_over_style_.has_bg) {
-            target_bg = drag_over_style_.bg_color;
-            target_bg_end = drag_over_style_.bg_color;
-            eff_gradient = GradientDirection::None;
+    if (cd) {
+        // Apply ancestor `group_hover` overrides first, followed by direct element `hover` overrides.
+        for (const auto& rule : cd->group_hover_rules) {
+            if (!cx.is_group_hovered(rule.group_name_id)) continue;
+            if (rule.style.has_bg) {
+                target_bg = rule.style.bg_color;
+                target_bg_end = rule.style.bg_color;
+                eff_gradient = GradientDirection::None;
+            }
+            if (rule.style.has_border) {
+                target_border = rule.style.border_col;
+            }
+            if (rule.style.has_opacity) {
+                target_opacity = rule.style.opacity_val;
+            }
         }
-        if (drag_over_style_.has_border) {
-            target_border = drag_over_style_.border_col;
+
+        if (hovered) {
+            if (cd->hover_style.has_bg) {
+                target_bg = cd->hover_style.bg_color;
+                target_bg_end = cd->hover_style.bg_color;
+                eff_gradient = GradientDirection::None;
+            }
+            if (cd->hover_style.has_border) {
+                target_border = cd->hover_style.border_col;
+            }
+            if (cd->hover_style.has_opacity) {
+                target_opacity = cd->hover_style.opacity_val;
+            }
+        }
+
+        if (drag_targeted) {
+            if (cd->drag_over_style.has_bg) {
+                target_bg = cd->drag_over_style.bg_color;
+                target_bg_end = cd->drag_over_style.bg_color;
+                eff_gradient = GradientDirection::None;
+            }
+            if (cd->drag_over_style.has_border) {
+                target_border = cd->drag_over_style.border_col;
+                effective_bw = std::max(effective_bw, 2.0f);
+                effective_bws = {};
+            }
+        }
+
+        if (is_focused_ && (cd->tab_stop || cd->focusable)) {
+            target_border = rgb(0x6BA4FF);
             effective_bw = std::max(effective_bw, 2.0f);
             effective_bws = {};
         }
-    }
 
-    if (is_focused_ && (tab_stop_ || focusable_)) {
-        target_border = rgb(0x6BA4FF);
-        effective_bw = std::max(effective_bw, 2.0f);
-        effective_bws = {};
-    }
-
-    if (transition_mode_ != TransitionMode::None && effective_id_ != 0 && cx.transitions) {
-        const uint64_t kBgKey = effective_id_ * 0x9E3779B97F4A7C15ull ^ 1ull;
-        const uint64_t kEndKey = effective_id_ * 0x9E3779B97F4A7C15ull ^ 2ull;
-        const uint64_t kBorderKey = effective_id_ * 0x9E3779B97F4A7C15ull ^ 3ull;
-        const uint64_t kOpacityKey = effective_id_ * 0x9E3779B97F4A7C15ull ^ 4ull;
-        auto step_col = [&](uint64_t key, Color col) -> Color {
-            if (transition_mode_ == TransitionMode::ExpDamp && transition_speed_ > 0.0f) {
-                return cx.transitions->damp_color(key, col, transition_speed_, cx.dt);
+        if (cd->transition_mode != TransitionMode::None && effective_id_ != 0 && cx.transitions) {
+            const uint64_t kBgKey = effective_id_ * 0x9E3779B97F4A7C15ull ^ 1ull;
+            const uint64_t kEndKey = effective_id_ * 0x9E3779B97F4A7C15ull ^ 2ull;
+            const uint64_t kBorderKey = effective_id_ * 0x9E3779B97F4A7C15ull ^ 3ull;
+            const uint64_t kOpacityKey = effective_id_ * 0x9E3779B97F4A7C15ull ^ 4ull;
+            auto step_col = [&](uint64_t key, Color col) -> Color {
+                if (cd->transition_mode == TransitionMode::ExpDamp && cd->transition_speed > 0.0f) {
+                    return cx.transitions->damp_color(key, col, cd->transition_speed, cx.dt);
+                }
+                if (cd->transition_mode == TransitionMode::EasingTween) {
+                    return cx.transitions->tween_color(key, col, cd->transition_duration, cd->transition_curve, cx.dt);
+                }
+                if (cd->transition_mode == TransitionMode::Spring) {
+                    return cx.transitions->spring_color(key, col, cd->transition_spring_cfg, cx.dt);
+                }
+                return col;
+            };
+            target_bg = step_col(kBgKey, target_bg);
+            if (eff_gradient != GradientDirection::None && !drag_targeted) {
+                target_bg_end = step_col(kEndKey, target_bg_end);
+            } else {
+                target_bg_end = target_bg;
             }
-            if (transition_mode_ == TransitionMode::EasingTween) {
-                return cx.transitions->tween_color(key, col, transition_duration_, transition_curve_, cx.dt);
+            if (effective_bw > 0.0f || effective_bws.any_positive()) {
+                target_border = step_col(kBorderKey, target_border);
             }
-            if (transition_mode_ == TransitionMode::Spring) {
-                return cx.transitions->spring_color(key, col, transition_spring_cfg_, cx.dt);
+            if (cd->transition_mode == TransitionMode::ExpDamp && cd->transition_speed > 0.0f) {
+                target_opacity = std::clamp(cx.transitions->damp_float(kOpacityKey, target_opacity, cd->transition_speed, cx.dt), 0.0f, 1.0f);
+            } else if (cd->transition_mode == TransitionMode::EasingTween) {
+                target_opacity = std::clamp(cx.transitions->tween_float(kOpacityKey, target_opacity, cd->transition_duration, cd->transition_curve, cx.dt), 0.0f, 1.0f);
+            } else if (cd->transition_mode == TransitionMode::Spring) {
+                target_opacity = std::clamp(cx.transitions->spring_float(kOpacityKey, target_opacity, cd->transition_spring_cfg, cx.dt), 0.0f, 1.0f);
             }
-            return col;
-        };
-        target_bg = step_col(kBgKey, target_bg);
-        if (eff_gradient != GradientDirection::None && !drag_targeted) {
-            target_bg_end = step_col(kEndKey, target_bg_end);
-        } else {
-            target_bg_end = target_bg;
-        }
-        if (effective_bw > 0.0f || effective_bws.any_positive()) {
-            target_border = step_col(kBorderKey, target_border);
-        }
-        if (transition_mode_ == TransitionMode::ExpDamp && transition_speed_ > 0.0f) {
-            target_opacity = std::clamp(cx.transitions->damp_float(kOpacityKey, target_opacity, transition_speed_, cx.dt), 0.0f, 1.0f);
-        } else if (transition_mode_ == TransitionMode::EasingTween) {
-            target_opacity = std::clamp(cx.transitions->tween_float(kOpacityKey, target_opacity, transition_duration_, transition_curve_, cx.dt), 0.0f, 1.0f);
-        } else if (transition_mode_ == TransitionMode::Spring) {
-            target_opacity = std::clamp(cx.transitions->spring_float(kOpacityKey, target_opacity, transition_spring_cfg_, cx.dt), 0.0f, 1.0f);
         }
     }
 
-    const bool pushed_xf = has_transform_ || has_rotation_;
+    const bool pushed_xf = cd && (cd->has_transform || cd->has_rotation);
     if (pushed_xf) {
-        Affine2D xf = has_transform_ ? local_transform_ : Affine2D::identity();
-        if (has_rotation_) {
+        Affine2D xf = cd->has_transform ? cd->local_transform : Affine2D::identity();
+        if (cd->has_rotation) {
             const Vec2 center{bounds.x + bounds.w * 0.5f, bounds.y + bounds.h * 0.5f};
-            xf = xf.then(Affine2D::rotation_around(rotation_rad_, center));
+            xf = xf.then(Affine2D::rotation_around(cd->rotation_rad, center));
         }
         scene.push_transform(xf);
     }
 
-    const bool pushed_layer = use_compositing_layer_ && (layer_opacity_ < 1.0f);
+    const bool pushed_layer = cd && cd->use_compositing_layer && (cd->layer_opacity < 1.0f);
     if (pushed_layer) {
-        scene.push_layer(layer_opacity_, bounds);
+        scene.push_layer(cd->layer_opacity, bounds);
     }
 
     target_bg = target_bg.mul_alpha(target_opacity);
     target_bg_end = target_bg_end.mul_alpha(target_opacity);
     target_border = target_border.mul_alpha(target_opacity);
 
-    if (shadow_.is_visible() && !shadow_.inset) {
+    if (cd && cd->shadow.is_visible() && !cd->shadow.inset) {
         ShadowPrimitive sp{};
         sp.bounds = bounds;
         sp.corner_radii = eff_corners;
-        sp.shadow = shadow_;
+        sp.shadow = cd->shadow;
         sp.shadow.color = sp.shadow.color.mul_alpha(target_opacity);
         scene.paint_shadow(sp);
     }
 
     const bool has_any_border = (effective_bw > 0.0f || effective_bws.any_positive()) && !target_border.is_transparent();
     const bool has_any_bg = !target_bg.is_transparent() || !target_bg_end.is_transparent();
-    const bool has_any_inset = (shadow_.is_visible() && shadow_.inset) || inset_shadow_.is_visible();
+    const bool has_any_inset = cd && ((cd->shadow.is_visible() && cd->shadow.inset) || cd->inset_shadow.is_visible());
 
     if (!has_any_inset) {
         if (has_any_bg || has_any_border) {
@@ -345,19 +361,19 @@ void Div::paint(Rect bounds, Scene& scene, PaintContext& cx) {
         };
 
         if (!pad_box.empty()) {
-            if (shadow_.is_visible() && shadow_.inset) {
+            if (cd->shadow.is_visible() && cd->shadow.inset) {
                 ShadowPrimitive sp{};
                 sp.bounds = pad_box;
                 sp.corner_radii = pad_corners;
-                sp.shadow = shadow_;
+                sp.shadow = cd->shadow;
                 sp.shadow.color = sp.shadow.color.mul_alpha(target_opacity);
                 scene.paint_shadow(sp);
             }
-            if (inset_shadow_.is_visible()) {
+            if (cd->inset_shadow.is_visible()) {
                 ShadowPrimitive sp{};
                 sp.bounds = pad_box;
                 sp.corner_radii = pad_corners;
-                sp.shadow = inset_shadow_;
+                sp.shadow = cd->inset_shadow;
                 sp.shadow.inset = true;
                 sp.shadow.color = sp.shadow.color.mul_alpha(target_opacity);
                 scene.paint_shadow(sp);
@@ -384,8 +400,8 @@ void Div::paint(Rect bounds, Scene& scene, PaintContext& cx) {
 
     PaintContext child_cx = cx;
     child_cx.offset = cx.offset - scroll_offset_;
-    if (group_name_id_ != 0 && effective_id_ != 0) {
-        child_cx.group_stack.push_back({group_name_id_, effective_id_});
+    if (cd && cd->group_name_id != 0 && effective_id_ != 0) {
+        child_cx.group_stack.push_back({cd->group_name_id, effective_id_});
     }
 
     for (size_t i = 0; i < children_.size(); ++i) {

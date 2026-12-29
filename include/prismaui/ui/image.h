@@ -25,13 +25,7 @@ public:
         ExternalTexture = 3
     };
 
-    ImageElement(std::string key, std::span<const uint8_t> encoded_bytes, ImageFormat fmt = ImageFormat::Auto)
-        : source_kind_(SourceKind::EncodedBytes)
-        , key_(std::move(key))
-        , bytes_(encoded_bytes.begin(), encoded_bytes.end())
-        , fmt_(fmt) {
-        style_.flex_shrink = 0.0f;
-    }
+    ImageElement(std::string key, std::span<const uint8_t> encoded_bytes, ImageFormat fmt = ImageFormat::Auto);
 
     struct FileTag {};
     ImageElement(FileTag, std::string file_path, ImageFormat fmt = ImageFormat::Auto)
@@ -41,15 +35,7 @@ public:
         style_.flex_shrink = 0.0f;
     }
 
-    ImageElement(std::string key, int width, int height, std::span<const uint8_t> rgba8)
-        : source_kind_(SourceKind::RawRgba8)
-        , key_(std::move(key))
-        , bytes_(rgba8.begin(), rgba8.end())
-        , fmt_(ImageFormat::RawRgba8)
-        , raw_w_(width)
-        , raw_h_(height) {
-        style_.flex_shrink = 0.0f;
-    }
+    ImageElement(std::string key, int width, int height, std::span<const uint8_t> rgba8);
 
     ImageElement(TextureHandle texture, int intrinsic_w = 0, int intrinsic_h = 0)
         : source_kind_(SourceKind::ExternalTexture)
@@ -138,8 +124,15 @@ public:
 
 #undef PUI_IMG_METHOD
 
+    bool payload_elided() const noexcept { return payload_elided_; }
+    size_t retained_payload_bytes() const noexcept { return bytes_.size(); }
+
     ElementPtr into_any() && {
-        return make_heap_element<ImageElement>(std::move(*this));
+        return make_element<ImageElement>(std::move(*this));
+    }
+
+    ElementPtr into_any_in(FrameArena& arena) && {
+        return make_arena_element<ImageElement>(arena, std::move(*this));
     }
 
     LayoutNodeId request_layout(LayoutNodeId parent, LayoutContext& cx) override;
@@ -152,7 +145,9 @@ private:
     SourceKind source_kind_ = SourceKind::EncodedBytes;
     std::string key_;
     std::vector<uint8_t> bytes_;
+    ImageCache* pinned_cache_ = nullptr;
     ImageFormat fmt_ = ImageFormat::Auto;
+    bool payload_elided_ = false;
     TextureHandle external_tex_{};
     int raw_w_ = 0;
     int raw_h_ = 0;

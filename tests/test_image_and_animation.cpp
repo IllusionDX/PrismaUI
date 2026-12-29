@@ -485,3 +485,136 @@ TEST_CASE("CubicBezier timing curves and analytical damped SpringAnimation regim
         }
     }
 }
+
+TEST_CASE("ImageElement steady-state zero-copy cache-hit fast path, rvalue lifetime safety and frame pinning",
+          "[ui][image][memory]") {
+    REQUIRE(has_image_codecs());
+
+    SoftwareBackend backend;
+    backend.resize(120, 60);
+    HeadlessWindow win(backend.gpu());
+
+    auto make_ephemeral_png = []() {
+        return std::vector<uint8_t>(std::begin(kTestPng8x4), std::end(kTestPng8x4));
+    };
+    auto make_ephemeral_rgba = []() {
+        std::vector<uint8_t> px(4u * 4u * 4u, 0);
+        for (size_t i = 0; i < 16; ++i) {
+            px[i * 4 + 0] = 0x10;
+            px[i * 4 + 1] = 0x80;
+            px[i * 4 + 2] = 0xF0;
+            px[i * 4 + 3] = 0xFF;
+        }
+        return px;
+    };
+
+    bool frame1_png_elided = true;
+    size_t frame1_png_bytes = 0;
+    bool frame1_rgba_elided = true;
+
+    // Frame 1 (cold cache): temporary rvalue buffers must be copied safely before paint().
+    win.frame_arena().reset();
+    win.image_cache()->begin_frame();
+    {
+        ElementPtr root;
+        {
+            detail::ScopedBuildContext scope(&win.frame_arena(), win.image_cache(), true);
+            auto png_el = img("fast-png-key", make_ephemeral_png()).fit_fill().size(40.0f, 20.0f);
+            auto rgba_el = img_rgba8("fast-rgba-key", 4, 4, make_ephemeral_rgba()).fit_fill().size(20.0f, 20.0f);
+            frame1_png_elided = png_el.payload_elided();
+            frame1_png_bytes = png_el.retained_payload_bytes();
+            frame1_rgba_elided = rgba_el.payload_elided();
+            root = div().flex_row().size(120.0f, 60.0f)
+                       .child(std::move(png_el))
+                       .child(std::move(rgba_el))
+                       .into_any();
+        }
+        CHECK(!frame1_png_elided);
+        CHECK(frame1_png_bytes == sizeof(kTestPng8x4));
+        CHECK(!frame1_rgba_elided);
+
+        LayoutTree lt;
+        LayoutContext lcx{lt, nullptr, 1.0f, win.image_cache(), 16.0f};
+        LayoutNodeId rid = root->request_layout(kInvalidLayoutNode, lcx);
+        lt.compute(rid, {120.0f, 60.0f});
+
+        Scene sc;
+        sc.clear({0, 0, 120, 60});
+        PaintContext pcx{lt, backend.gpu(), 1.0f, {}, 0.016f, nullptr, nullptr, {}, nullptr, nullptr, 0, nullptr, win.image_cache()};
+        root->paint(lt.bounds(rid), sc, pcx);
+        backend.invalidate_all();
+        backend.render(sc, rgb(0x000000), 1.0f);
+    }
+    CHECK(win.image_cache()->decode_count() == 1);
+    CHECK(win.image_cache()->upload_count() == 2);
+    CHECK(backend.pixel_bgra(5, 5) == 0xFFFF0000u);
+    CHECK(backend.pixel_bgra(45, 5) == 0xFF1080F0u);
+
+    // Frame 2 (warm cache): payload vector copies are completely elided (0 bytes retained) with identical pixels.
+    win.frame_arena().reset();
+    win.image_cache()->begin_frame();
+    {
+        ElementPtr root;
+        {
+            detail::ScopedBuildContext scope(&win.frame_arena(), win.image_cache(), true);
+            auto png_el = img("fast-png-key", make_ephemeral_png()); // Auto intrinsic size (8x4) from pinned cache hit!
+            auto rgba_el = img_rgba8("fast-rgba-key", 4, 4, make_ephemeral_rgba()).fit_fill().size(20.0f, 20.0f);
+            CHECK(png_el.payload_elided());
+            CHECK(png_el.retained_payload_bytes() == 0);
+            CHECK(rgba_el.payload_elided());
+            CHECK(rgba_el.retained_payload_bytes() == 0);
+            root = div().flex_row().items_start().size(120.0f, 60.0f)
+                       .child(std::move(png_el))
+                       .child(std::move(rgba_el))
+                       .into_any();
+        }
+        LayoutTree lt;
+        LayoutContext lcx{lt, nullptr, 1.0f, win.image_cache(), 16.0f};
+        LayoutNodeId rid = root->request_layout(kInvalidLayoutNode, lcx);
+        lt.compute(rid, {120.0f, 60.0f});
+
+        Scene sc;
+        sc.clear({0, 0, 120, 60});
+        PaintContext pcx{lt, backend.gpu(), 1.0f, {}, 0.016f, nullptr, nullptr, {}, nullptr, nullptr, 0, nullptr, win.image_cache()};
+        root->paint(lt.bounds(rid), sc, pcx);
+        backend.invalidate_all();
+        backend.render(sc, rgb(0x000000), 1.0f);
+    }
+    CHECK(win.image_cache()->decode_count() == 1);
+    CHECK(win.image_cache()->upload_count() == 2);
+    CHECK(backend.pixel_bgra(1, 1) == 0xFFFF0000u);
+    CHECK(backend.pixel_bgra(12, 5) == 0xFF1080F0u);
+
+    // Frame 3 (tight LRU budget): a cold sibling image painted earlier in the same frame must NOT evict
+    // an already-pinned warm texture whose payload copy was elided for this frame.
+    win.image_cache()->set_max_bytes(4096);
+    win.frame_arena().reset();
+    win.image_cache()->begin_frame();
+    {
+        std::vector<uint8_t> big_rgba(32u * 32u * 4u, 0xFF); // 4,096 bytes -> fills entire cache budget
+        ElementPtr root;
+        {
+            detail::ScopedBuildContext scope(&win.frame_arena(), win.image_cache(), true);
+            auto cold_big = img_rgba8("cold-big-32", 32, 32, big_rgba).size(20.0f, 20.0f);
+            auto warm_pinned = img("fast-png-key", make_ephemeral_png()).fit_fill().size(40.0f, 20.0f);
+            CHECK(!cold_big.payload_elided());
+            CHECK(warm_pinned.payload_elided());
+            root = div().flex_row().size(120.0f, 60.0f)
+                       .child(std::move(cold_big))
+                       .child(std::move(warm_pinned))
+                       .into_any();
+        }
+        LayoutTree lt;
+        LayoutContext lcx{lt, nullptr, 1.0f, win.image_cache(), 16.0f};
+        LayoutNodeId rid = root->request_layout(kInvalidLayoutNode, lcx);
+        lt.compute(rid, {120.0f, 60.0f});
+
+        Scene sc;
+        sc.clear({0, 0, 120, 60});
+        PaintContext pcx{lt, backend.gpu(), 1.0f, {}, 0.016f, nullptr, nullptr, {}, nullptr, nullptr, 0, nullptr, win.image_cache()};
+        root->paint(lt.bounds(rid), sc, pcx);
+        backend.invalidate_all();
+        backend.render(sc, rgb(0x000000), 1.0f);
+        CHECK(backend.pixel_bgra(25, 5) == 0xFFFF0000u);
+    }
+}

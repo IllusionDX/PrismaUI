@@ -24,6 +24,32 @@ public:
     FrameArena(const FrameArena&) = delete;
     FrameArena& operator=(const FrameArena&) = delete;
 
+    FrameArena(FrameArena&& other) noexcept
+        : block_size_(other.block_size_)
+        , current_block_(other.current_block_)
+        , dtor_tail_(other.dtor_tail_)
+        , active_destructors_(other.active_destructors_)
+        , blocks_(std::move(other.blocks_)) {
+        other.current_block_ = 0;
+        other.dtor_tail_ = nullptr;
+        other.active_destructors_ = 0;
+    }
+
+    FrameArena& operator=(FrameArena&& other) noexcept {
+        if (this != &other) {
+            reset();
+            block_size_ = other.block_size_;
+            current_block_ = other.current_block_;
+            dtor_tail_ = other.dtor_tail_;
+            active_destructors_ = other.active_destructors_;
+            blocks_ = std::move(other.blocks_);
+            other.current_block_ = 0;
+            other.dtor_tail_ = nullptr;
+            other.active_destructors_ = 0;
+        }
+        return *this;
+    }
+
     void* allocate(size_t bytes, size_t alignment = alignof(std::max_align_t)) {
         if (bytes == 0) bytes = 1;
         if (alignment == 0) alignment = alignof(std::max_align_t);

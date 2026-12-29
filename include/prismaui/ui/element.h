@@ -194,6 +194,41 @@ struct ElementDeleter {
 
 using ElementPtr = std::unique_ptr<Element, ElementDeleter>;
 
+namespace detail {
+
+// Stack-scoped thread-local declarative build context bound exclusively while building a transient
+// frame tree, an isolated `RetainedView` subtree arena, or a `VirtualList` row slice arena.
+struct ActiveBuildContext {
+    FrameArena* arena = nullptr;
+    ImageCache* images = nullptr;
+    bool transient_frame = false;
+};
+
+inline ActiveBuildContext& current_build_context() noexcept {
+    thread_local ActiveBuildContext ctx{};
+    return ctx;
+}
+
+class ScopedBuildContext {
+public:
+    ScopedBuildContext(FrameArena* arena, ImageCache* images, bool transient_frame) noexcept
+        : prev_(current_build_context()) {
+        current_build_context() = {arena, images, transient_frame};
+    }
+
+    ~ScopedBuildContext() noexcept {
+        current_build_context() = prev_;
+    }
+
+    ScopedBuildContext(const ScopedBuildContext&) = delete;
+    ScopedBuildContext& operator=(const ScopedBuildContext&) = delete;
+
+private:
+    ActiveBuildContext prev_{};
+};
+
+} // namespace detail
+
 template <typename TElement, typename... Args>
 ElementPtr make_heap_element(Args&&... args) {
     return ElementPtr(new TElement(std::forward<Args>(args)...), ElementDeleter{false});
@@ -203,6 +238,14 @@ template <typename TElement, typename... Args>
 ElementPtr make_arena_element(FrameArena& arena, Args&&... args) {
     TElement* raw = arena.create<TElement>(std::forward<Args>(args)...);
     return ElementPtr(raw, ElementDeleter{true});
+}
+
+template <typename TElement, typename... Args>
+ElementPtr make_element(Args&&... args) {
+    if (FrameArena* arena = detail::current_build_context().arena) {
+        return make_arena_element<TElement>(*arena, std::forward<Args>(args)...);
+    }
+    return make_heap_element<TElement>(std::forward<Args>(args)...);
 }
 
 } // namespace prismaui

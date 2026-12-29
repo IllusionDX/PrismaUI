@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **Default Scoped `FrameArena` Element Allocation & Subtree Isolation (`FrameArena`, `Element`, `UiSurface`, `RetainedView`, `VirtualList`)**: Routed declarative `Div::child(...)`, `deferred(...)`, `anchored(...)`, and `.into_any()` element allocations to the active `FrameArena` by default during frame builds while giving `ViewRegistry::ViewRecord` and `VirtualList` dedicated pointer-stable arenas so cached retained subtrees and virtualized rows never reference transient per-frame storage.
+- **`Div` Hot/Cold Memory Footprint Split (`Div`, `DivColdData`)**: Separated rare interaction callbacks, accessibility metadata, `rem` overrides, shadows, 2D transforms, and transitions into lazily allocated `DivColdData`, shrinking `Div` by ~74% (`1,752 B` to `456 B` on x86_64 Linux and >80% on MSVC) and skipping `FlexStyle` copies on pure layout/visual containers.
+- **Steady-State Zero-Copy `ImageElement` & Heterogeneous `ImageCache` Lookup (`ImageElement`, `ImageCache`)**: Elided per-frame encoded/RGBA8 `std::vector<uint8_t>` allocations and copies on transient frame `ImageCache` hits with current-frame eviction pinning, while preserving owned payload copies on cold misses, temporary rvalues, and retained subtrees, and upgraded `ImageCache` maps/sets to allocation-free `std::string_view` heterogeneous lookup.
+
 ### Added
 - **Contribution & `CHANGELOG.md` `[Unreleased]` Policy (`CONTRIBUTING.md`, `AGENTS.md`, `CI`)**: Added `CONTRIBUTING.md`, documented mandatory `## [Unreleased]` changelog entries without premature version bumps in `AGENTS.md`, and added an automated pull-request CI check enforcing `CHANGELOG.md` `[Unreleased]` updates.
 

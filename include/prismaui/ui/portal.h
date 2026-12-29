@@ -51,7 +51,7 @@ public:
     }
 
     ElementPtr into_any() && {
-        return ElementPtr(new DeferredElement(std::move(*this)), ElementDeleter{false});
+        return make_element<DeferredElement>(std::move(*this));
     }
 
     ElementPtr into_any_in(FrameArena& arena) && {
@@ -218,7 +218,7 @@ template <typename TElement,
           std::enable_if_t<std::is_base_of_v<Element, std::decay_t<TElement>>, int> = 0>
 inline DeferredElement deferred(TElement&& child, int priority = 1) {
     return DeferredElement(
-        ElementPtr(new std::decay_t<TElement>(std::forward<TElement>(child)), ElementDeleter{false}),
+        make_element<std::decay_t<TElement>>(std::forward<TElement>(child)),
         priority);
 }
 
@@ -231,7 +231,7 @@ template <typename TElement,
 inline DeferredElement anchored(Vec2 screen_pos, TElement&& child, int priority = 1) {
     return DeferredElement(
         screen_pos,
-        ElementPtr(new std::decay_t<TElement>(std::forward<TElement>(child)), ElementDeleter{false}),
+        make_element<std::decay_t<TElement>>(std::forward<TElement>(child)),
         priority);
 }
 

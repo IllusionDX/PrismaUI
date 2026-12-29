@@ -167,6 +167,8 @@ struct UiSurface::Impl final : public Window {
 
     ~Impl() override {
         invalidate_async_context();
+        view_registry_.clear();
+        frame_arena_.reset();
         if (plat) {
             for (auto& kv : child_viewports) {
                 if (kv.second.handle) {
@@ -1311,9 +1313,14 @@ struct UiSurface::Impl final : public Window {
         ++child_viewport_frame_gen;
         state_store_.begin_frame();
         if (glyph_cache) glyph_cache->begin_frame();
+        if (image_cache_ptr) image_cache_ptr->begin_frame();
 
         {
-            ElementPtr root = render_fn(*this);
+            ElementPtr root;
+            {
+                detail::ScopedBuildContext build_scope(&frame_arena_, image_cache_ptr.get(), true);
+                root = render_fn(*this);
+            }
             if (!root) {
                 state_store_.end_frame();
                 return;

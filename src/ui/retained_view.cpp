@@ -89,8 +89,13 @@ namespace {
 
 void ensure_subtree_built(ViewRegistry::ViewRecord& rec, Window& window) {
     if ((rec.dirty_flags & ViewDirty_Subtree) != 0 || !rec.cached_root) {
+        rec.cached_root.reset();
+        rec.subtree_arena.reset();
         window.state_store().push_touch_recorder(&rec.owned_state_ids);
-        rec.cached_root = rec.instance->render(window);
+        {
+            detail::ScopedBuildContext subtree_scope(&rec.subtree_arena, window.image_cache(), false);
+            rec.cached_root = rec.instance->render(window);
+        }
         window.state_store().pop_touch_recorder(&rec.owned_state_ids);
 
         ++rec.render_count;

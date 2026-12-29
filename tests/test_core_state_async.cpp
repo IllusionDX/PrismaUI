@@ -553,3 +553,168 @@ TEST_CASE("Async executors, RAII Task cancellation, WeakEntity, Subscription and
     }
 }
 
+namespace {
+
+class ArenaIsolatedRetainedPanel final : public RetainedView {
+public:
+    int* clicks = nullptr;
+    float scroll_y = 0.0f;
+
+    explicit ArenaIsolatedRetainedPanel(int* click_counter) : clicks(click_counter) {}
+
+    ElementPtr render(Window&) override {
+        return div()
+            .flex_col()
+            .size_full()
+            .bg(rgb(0x20242C))
+            .child(
+                div()
+                    .id("retained-action-btn")
+                    .w(80.0f)
+                    .h(24.0f)
+                    .bg(rgb(0x3B82F6))
+                    .hover_bg(rgb(0x60A5FA))
+                    .cursor_pointer()
+                    .on_click([c = clicks](const ClickEvent&, Window&) {
+                        if (c) ++(*c);
+                    })
+                    .child("Apply")
+            )
+            .child(
+                virtual_list(200, 20.0f, scroll_y, [](size_t idx, Window&) -> ElementPtr {
+                    return div()
+                        .w_full()
+                        .h(20.0f)
+                        .bg((idx % 2 == 0) ? rgb(0x283040) : rgb(0x1C222D))
+                        .child("Row")
+                        .into_any();
+                }).flex_1()
+            )
+            .into_any();
+    }
+};
+
+} // namespace
+
+TEST_CASE("Div hot/cold split footprint, default FrameArena routing and RetainedView/VirtualList lifetime isolation",
+          "[core][arena][memory]") {
+    CHECK(sizeof(Div) <= 512);
+
+    // Pure layout/visual Divs keep cold data unallocated, while callbacks/effects allocate it lazily.
+    {
+        Div plain = div().flex_row().w(240.0f).h(48.0f).gap(8.0f).p(6.0f)
+                         .bg_gradient_v(rgb(0x222226), rgb(0x18181C))
+                         .rounded(6.0f)
+                         .overflow_y_scroll()
+                         .scroll_y(12.0f)
+                         .child("Header");
+        CHECK(!plain.has_cold_data());
+
+        auto guard = std::make_shared<int>(99);
+        {
+            SoftwareBackend tmp_backend;
+            HeadlessWindow tmp_win(tmp_backend.gpu());
+            detail::ScopedBuildContext scope(&tmp_win.frame_arena(), tmp_win.image_cache(), true);
+            Div discarded = div().w(40.0f).h(20.0f).on_click([guard](const ClickEvent&, Window&) {});
+            CHECK(discarded.has_cold_data());
+            CHECK(guard.use_count() == 2);
+        }
+        // Discarding a stack Div with cold callbacks inside an active arena scope must release captures immediately.
+        CHECK(guard.use_count() == 1);
+    }
+
+    // Standalone out-of-frame element construction falls back to heap ownership automatically.
+    SoftwareBackend backend;
+    backend.resize(200, 120);
+    HeadlessWindow win(backend.gpu());
+    win.frame_arena().reset();
+    {
+        ElementPtr heap_tree = div().w(100.0f).h(40.0f).child(text("Standalone")).into_any();
+        REQUIRE(heap_tree != nullptr);
+        CHECK(!heap_tree.get_deleter().arena_allocated);
+        CHECK(win.frame_arena().bytes_used() == 0);
+    }
+
+    // Multi-frame simulation: transient outer elements use win.frame_arena(), while RetainedView and its
+    // inner VirtualList survive outer frame_arena_.reset() across paint-only, hover/click, and subtree rebuilds.
+    int click_count = 0;
+    auto panel_handle = win.create_view<ArenaIsolatedRetainedPanel>(&click_count);
+
+    auto run_simulated_frame = [&](Vec2 mouse_pos) {
+        win.frame_arena().reset();
+        win.state_store().begin_frame();
+        if (win.image_cache()) win.image_cache()->begin_frame();
+
+        ElementPtr root;
+        {
+            detail::ScopedBuildContext scope(&win.frame_arena(), win.image_cache(), true);
+            root = div()
+                .flex_row()
+                .size(200.0f, 120.0f)
+                .bg(rgb(0x101216))
+                .child(div().w(40.0f).h_full().bg(rgb(0xCC3344)))
+                .child(win.retained_view(panel_handle).flex_1().h_full())
+                .child(deferred(div().w(24.0f).h(16.0f).bg(rgb(0x22CC88))))
+                .into_any();
+        }
+        REQUIRE(root != nullptr);
+        CHECK(root.get_deleter().arena_allocated);
+        CHECK(win.frame_arena().bytes_used() >= sizeof(Div) * 2);
+
+        LayoutTree layout;
+        LayoutContext lcx{layout, nullptr, 1.0f, win.image_cache(), win.root_font_size()};
+        LayoutNodeId rid = root->request_layout(kInvalidLayoutNode, lcx);
+        layout.compute(rid, {200.0f, 120.0f});
+
+        HitboxRegistry hb;
+        DeferredOverlayQueue dq;
+        Rect vp{0.0f, 0.0f, 200.0f, 120.0f};
+        PrepaintContext pcx{layout, hb, mouse_pos, 0, 0, false, vp, {}, nullptr, 1.0f, 0, {}, &dq, vp};
+        root->prepaint(layout.bounds(rid), win, pcx);
+        pcx.flush_deferred(win);
+        hb.resolve_hover(mouse_pos, 0);
+
+        Scene sc;
+        sc.clear(vp);
+        PaintContext paint_cx{layout, backend.gpu(), 1.0f, mouse_pos, 0.016f, nullptr, nullptr, {}, &hb, &dq, 0, nullptr, win.image_cache()};
+        root->paint(layout.bounds(rid), sc, paint_cx);
+        paint_cx.flush_deferred(sc);
+        backend.invalidate_all();
+        backend.render(sc, rgb(0x101216), 1.0f);
+        win.state_store().end_frame();
+        return hb;
+    };
+
+    // Frame 1: initial build of transient tree + RetainedView + inner VirtualList.
+    (void)run_simulated_frame({5.0f, 5.0f});
+    auto* panel = win.get_view(panel_handle);
+    REQUIRE(panel != nullptr);
+    CHECK(panel->render_count() == 1);
+    CHECK(panel->paint_count() == 1);
+    CHECK(backend.pixel_bgra(60, 10) == 0xFF3B82F6u);
+
+    // Frame 2: outer frame_arena_ resets completely; invalidate_paint() re-runs RetainedView::paint() and
+    // VirtualList::paint() WITHOUT rebuilding or prepainting the retained subtree.
+    panel->invalidate_paint();
+    (void)run_simulated_frame({5.0f, 5.0f});
+    CHECK(panel->render_count() == 1);
+    CHECK(panel->paint_count() == 2);
+    CHECK(backend.pixel_bgra(60, 10) == 0xFF3B82F6u);
+
+    // Frame 3: outer frame_arena_ resets again; mouse hovers the retained button and clicks it.
+    HitboxRegistry hb3 = run_simulated_frame({60.0f, 10.0f});
+    CHECK(panel->render_count() == 1);
+    CHECK(backend.pixel_bgra(60, 10) == 0xFF60A5FAu);
+    const Hitbox* top = hb3.top_hit({60.0f, 10.0f});
+    REQUIRE(top != nullptr);
+    REQUIRE(static_cast<bool>(top->on_click));
+    ClickEvent ce{{60.0f, 10.0f}, {}, false, 1};
+    top->on_click(ce, win);
+    CHECK(click_count == 1);
+
+    // Frame 4: invalidate_subtree() cleanly resets subtree_arena and rebuilds at a new scroll offset.
+    panel->scroll_y = 60.0f;
+    panel->invalidate_subtree();
+    (void)run_simulated_frame({5.0f, 5.0f});
+    CHECK(panel->render_count() == 2);
+}

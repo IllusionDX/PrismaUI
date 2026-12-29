@@ -110,7 +110,7 @@ public:
     const TextLayout& last_layout() const noexcept { return cached_layout_; }
 
     ElementPtr into_any() && {
-        return ElementPtr(new StyledText(std::move(*this)), ElementDeleter{false});
+        return make_element<StyledText>(std::move(*this));
     }
 
     ElementPtr into_any_in(FrameArena& arena) && {
@@ -305,7 +305,7 @@ public:
     const TextLayout& last_layout() const noexcept { return styled_.last_layout(); }
 
     ElementPtr into_any() && {
-        return ElementPtr(new InteractiveText(std::move(*this)), ElementDeleter{false});
+        return make_element<InteractiveText>(std::move(*this));
     }
 
     ElementPtr into_any_in(FrameArena& arena) && {

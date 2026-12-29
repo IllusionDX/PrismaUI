@@ -31,7 +31,7 @@ public:
 #undef PUI_ICON_METHOD
 
     ElementPtr into_any() && {
-        return std::make_unique<IconElement>(std::move(*this));
+        return make_element<IconElement>(std::move(*this));
     }
 
     LayoutNodeId request_layout(LayoutNodeId parent, LayoutContext& cx) override {
