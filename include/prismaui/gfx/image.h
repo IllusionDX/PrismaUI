@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <list>
 #include <span>
 #include <string>
@@ -128,6 +129,9 @@ public:
     ImageCache(const ImageCache&) = delete;
     ImageCache& operator=(const ImageCache&) = delete;
 
+    // Advances the frame generation so textures pinned during the previous transient frame become eligible for LRU eviction.
+    void begin_frame() noexcept { ++frame_gen_; }
+
     // Synchronously resolves (or decodes, uploads, and caches) encoded PNG/JPEG/WebP bytes.
     ImageCacheView resolve_bytes(std::string_view key,
                                  std::span<const uint8_t> encoded_bytes,
@@ -163,6 +167,10 @@ public:
     // Look up a cached entry without triggering decode (promotes LRU order on hit).
     ImageCacheView find(std::string_view key);
 
+    // Checks whether `key` is currently `Ready` (with optional exact pixel dimensions for `RawRgba8`),
+    // promotes its LRU order, and pins it for the active frame so sibling uploads do not evict it before `paint()`.
+    ImageCacheView pin_ready(std::string_view key, int expected_width = 0, int expected_height = 0);
+
     // Probes intrinsic dimensions (returns cached dimensions on hit, else lightweight header probe).
     ImageInfo probe_bytes(std::string_view key,
                           std::span<const uint8_t> encoded_bytes,
@@ -183,6 +191,19 @@ public:
     uint64_t eviction_count() const noexcept { return eviction_count_; }
 
 private:
+    struct TransparentStringHash {
+        using is_transparent = void;
+        size_t operator()(std::string_view sv) const noexcept {
+            return std::hash<std::string_view>{}(sv);
+        }
+        size_t operator()(const std::string& s) const noexcept {
+            return std::hash<std::string_view>{}(s);
+        }
+        size_t operator()(const char* s) const noexcept {
+            return std::hash<std::string_view>{}(s ? std::string_view(s) : std::string_view{});
+        }
+    };
+
     struct CacheEntry {
         TextureHandle texture{};
         int width = 0;
@@ -190,6 +211,7 @@ private:
         size_t byte_size = 0;
         ImageFormat format = ImageFormat::Auto;
         bool has_alpha = false;
+        uint64_t pinned_frame_gen = 0;
         std::list<std::string>::iterator lru_it;
     };
 
@@ -204,16 +226,17 @@ private:
     size_t max_bytes_ = kDefaultMaxBytes;
     size_t resident_bytes_ = 0;
     uint32_t observed_epoch_ = 0;
+    uint64_t frame_gen_ = 1;
     uint64_t decode_count_ = 0;
     uint64_t upload_count_ = 0;
     uint64_t eviction_count_ = 0;
 
     // Front = most recently used, back = least recently used.
     std::list<std::string> lru_keys_;
-    std::unordered_map<std::string, CacheEntry> entries_;
-    std::unordered_map<std::string, ImageInfo> probed_infos_;
-    std::unordered_set<std::string> in_flight_;
-    std::unordered_set<std::string> failed_keys_;
+    std::unordered_map<std::string, CacheEntry, TransparentStringHash, std::equal_to<>> entries_;
+    std::unordered_map<std::string, ImageInfo, TransparentStringHash, std::equal_to<>> probed_infos_;
+    std::unordered_set<std::string, TransparentStringHash, std::equal_to<>> in_flight_;
+    std::unordered_set<std::string, TransparentStringHash, std::equal_to<>> failed_keys_;
 };
 
 } // namespace prismaui

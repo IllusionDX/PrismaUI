@@ -45,7 +45,7 @@ public:
 #undef PUI_VEC_METHOD
 
     ElementPtr into_any() && {
-        return make_heap_element<VectorElement>(std::move(*this));
+        return make_element<VectorElement>(std::move(*this));
     }
 
     LayoutNodeId request_layout(LayoutNodeId parent, LayoutContext& cx) override {

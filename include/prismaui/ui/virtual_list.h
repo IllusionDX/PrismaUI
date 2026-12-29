@@ -95,7 +95,7 @@ public:
     float total_extent() const noexcept { return total_extent_; }
 
     ElementPtr into_any() && {
-        return ElementPtr(new VirtualList(std::move(*this)), ElementDeleter{false});
+        return make_element<VirtualList>(std::move(*this));
     }
 
     ElementPtr into_any_in(FrameArena& arena) && {
@@ -109,6 +109,7 @@ public:
 
     void prepaint(Rect bounds, Window& window, PrepaintContext& cx) override {
         mounted_.clear();
+        item_arena_.reset();
         slice_tree_.clear();
 
         const bool is_row = (axis_ == FlexDirection::Row);
@@ -200,7 +201,11 @@ public:
         LayoutContext slice_lcx{slice_tree_, cx.glyphs, cx.dpi_scale, window.image_cache(), window.root_font_size()};
 
         for (size_t idx = first_idx; idx < end_idx; ++idx) {
-            ElementPtr item_elem = builder_(idx, window);
+            ElementPtr item_elem;
+            {
+                detail::ScopedBuildContext item_scope(&item_arena_, window.image_cache(), false);
+                item_elem = builder_(idx, window);
+            }
             if (!item_elem) continue;
 
             float item_pos_main = 0.0f;
@@ -312,6 +317,7 @@ private:
     LayoutNodeId layout_id_ = kInvalidLayoutNode;
     LayoutTree slice_tree_{};
     float total_extent_ = 0.0f;
+    FrameArena item_arena_{8 * 1024};
     std::vector<MountedItem> mounted_;
 };
 

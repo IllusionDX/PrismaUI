@@ -83,7 +83,6 @@ public:
         border_color_ = props.border_color;
         border_width_ = props.border_width;
         corners_ = props.radius;
-        effective_corners_ = props.radius;
         opacity_ = props.opacity;
         clip_children_ = props.clip;
     }
@@ -98,82 +97,92 @@ public:
     PUI_DIV_METHOD(id, (uint64_t stable_id), { id_ = stable_id; })
     PUI_DIV_METHOD(id, (std::string_view stable_name), { id_ = element_id(stable_name); })
     PUI_DIV_METHOD(group, (std::string_view group_name = "default"), {
-        group_name_id_ = element_id(group_name);
+        ensure_cold().group_name_id = element_id(group_name);
     })
     PUI_DIV_METHOD(track_focus, (FocusHandle handle), {
         if (handle.valid()) {
             id_ = handle.id;
-            focusable_ = true;
-            tab_index_ = handle.index;
-            tab_stop_ = handle.stop && (handle.index >= 0);
+            auto& c = ensure_cold();
+            c.focusable = true;
+            c.tab_index = handle.index;
+            c.tab_stop = handle.stop && (handle.index >= 0);
         }
     })
     PUI_DIV_METHOD(track_focus, (FocusHandle handle, bool explicit_tab_stop), {
         if (handle.valid()) {
             id_ = handle.id;
-            focusable_ = true;
-            tab_index_ = handle.index;
-            tab_stop_ = explicit_tab_stop && (handle.index >= 0);
+            auto& c = ensure_cold();
+            c.focusable = true;
+            c.tab_index = handle.index;
+            c.tab_stop = explicit_tab_stop && (handle.index >= 0);
         }
     })
-    PUI_DIV_METHOD(role, (Role r), { role_ = r; })
-    PUI_DIV_METHOD(window_control, (WindowControlArea area), { window_control_ = area; })
-    PUI_DIV_METHOD(aria_label, (std::string label), { aria_label_ = std::move(label); })
-    PUI_DIV_METHOD(key_context, (KeyContext ctx), { key_context_ = std::move(ctx); })
+    PUI_DIV_METHOD(role, (Role r), { ensure_cold().role = r; })
+    PUI_DIV_METHOD(window_control, (WindowControlArea area), { ensure_cold().window_control = area; })
+    PUI_DIV_METHOD(aria_label, (std::string label), { ensure_cold().aria_label = std::move(label); })
+    PUI_DIV_METHOD(key_context, (KeyContext ctx), { ensure_cold().key_context = std::move(ctx); })
     PUI_DIV_METHOD(tab_stop, (bool focusable = true), {
-        tab_stop_ = focusable && (tab_index_ >= 0);
-        if (focusable) focusable_ = true;
+        auto& c = ensure_cold();
+        c.tab_stop = focusable && (c.tab_index >= 0);
+        if (focusable) c.focusable = true;
     })
     PUI_DIV_METHOD(tab_index, (int32_t idx), {
-        tab_index_ = idx;
-        focusable_ = true;
-        tab_stop_ = (idx >= 0);
+        auto& c = ensure_cold();
+        c.tab_index = idx;
+        c.focusable = true;
+        c.tab_stop = (idx >= 0);
     })
     PUI_DIV_METHOD(block_mouse, (bool block = true), {
-        explicit_behavior_ = true;
-        hitbox_behavior_ = block ? HitboxBehavior::BlockMouse : HitboxBehavior::Normal;
+        auto& c = ensure_cold();
+        c.explicit_behavior = true;
+        c.hitbox_behavior = block ? HitboxBehavior::BlockMouse : HitboxBehavior::Normal;
     })
     PUI_DIV_METHOD(passthrough, (bool pass = true), {
-        explicit_behavior_ = true;
-        hitbox_behavior_ = pass ? HitboxBehavior::Passthrough : HitboxBehavior::Normal;
+        auto& c = ensure_cold();
+        c.explicit_behavior = true;
+        c.hitbox_behavior = pass ? HitboxBehavior::Passthrough : HitboxBehavior::Normal;
     })
 
-    PUI_DIV_METHOD(cursor, (CursorKind c), { cursor_ = c; })
-    PUI_DIV_METHOD(cursor_pointer, (), { cursor_ = CursorKind::Hand; })
-    PUI_DIV_METHOD(cursor_ew_resize, (), { cursor_ = CursorKind::ResizeEW; })
-    PUI_DIV_METHOD(cursor_ns_resize, (), { cursor_ = CursorKind::ResizeNS; })
-    PUI_DIV_METHOD(cursor_crosshair, (), { cursor_ = CursorKind::Crosshair; })
+    PUI_DIV_METHOD(cursor, (CursorKind c), {
+        if (c != CursorKind::Default || cold_) ensure_cold().cursor = c;
+    })
+    PUI_DIV_METHOD(cursor_pointer, (), { ensure_cold().cursor = CursorKind::Hand; })
+    PUI_DIV_METHOD(cursor_ew_resize, (), { ensure_cold().cursor = CursorKind::ResizeEW; })
+    PUI_DIV_METHOD(cursor_ns_resize, (), { ensure_cold().cursor = CursorKind::ResizeNS; })
+    PUI_DIV_METHOD(cursor_crosshair, (), { ensure_cold().cursor = CursorKind::Crosshair; })
 
     // Capture-phase handlers (outermost -> target)
-    PUI_DIV_METHOD(on_mouse_down_capture, (MouseDownHandler h), { on_mouse_down_capture_ = std::move(h); })
-    PUI_DIV_METHOD(on_mouse_wheel_capture, (MouseWheelHandler h), { on_mouse_wheel_capture_ = std::move(h); })
-    PUI_DIV_METHOD(on_key_capture, (KeyHandler h), { on_key_capture_ = std::move(h); })
+    PUI_DIV_METHOD(on_mouse_down_capture, (MouseDownHandler h), { ensure_cold().on_mouse_down_capture = std::move(h); })
+    PUI_DIV_METHOD(on_mouse_wheel_capture, (MouseWheelHandler h), { ensure_cold().on_mouse_wheel_capture = std::move(h); })
+    PUI_DIV_METHOD(on_key_capture, (KeyHandler h), { ensure_cold().on_key_capture = std::move(h); })
 
     // Bubble-phase & direct handlers (target -> outermost)
-    PUI_DIV_METHOD(on_mouse_down, (MouseDownHandler h), { on_mouse_down_ = std::move(h); })
-    PUI_DIV_METHOD(on_mouse_move, (MouseMoveHandler h), { on_mouse_move_ = std::move(h); })
-    PUI_DIV_METHOD(on_mouse_up, (MouseUpHandler h), { on_mouse_up_ = std::move(h); })
-    PUI_DIV_METHOD(on_mouse_wheel, (MouseWheelHandler h), { on_mouse_wheel_ = std::move(h); })
-    PUI_DIV_METHOD(on_pointer, (PointerHandler h), { on_pointer_ = std::move(h); })
-    PUI_DIV_METHOD(on_click, (ClickHandler h), { on_click_ = std::move(h); })
-    PUI_DIV_METHOD(on_key, (KeyHandler h), { on_key_ = std::move(h); })
-    PUI_DIV_METHOD(on_text_input, (TextInputCallback h), { on_text_input_ = std::move(h); })
-    PUI_DIV_METHOD(on_ime_composition, (ImeCompositionHandler h), { on_ime_composition_ = std::move(h); })
-    PUI_DIV_METHOD(text_input_handler, (TextInputHandler* h), { text_input_handler_ = h; })
-    PUI_DIV_METHOD(on_focus, (FocusHandler h), { on_focus_ = std::move(h); })
-    PUI_DIV_METHOD(on_blur, (FocusHandler h), { on_blur_ = std::move(h); })
-    PUI_DIV_METHOD(on_dismiss, (std::function<void()> h), { on_dismiss_ = std::move(h); })
-    PUI_DIV_METHOD(on_mouse_enter, (std::function<void()> h), { on_mouse_enter_ = std::move(h); })
-    PUI_DIV_METHOD(on_mouse_leave, (std::function<void()> h), { on_mouse_leave_ = std::move(h); })
-    PUI_DIV_METHOD(on_layout, (std::function<void(Rect bounds, float content_height)> h), { on_layout_ = std::move(h); })
-    PUI_DIV_METHOD(on_layout_2d, (std::function<void(Rect bounds, Size content_size)> h), { on_layout_2d_ = std::move(h); })
+    PUI_DIV_METHOD(on_mouse_down, (MouseDownHandler h), { ensure_cold().on_mouse_down = std::move(h); })
+    PUI_DIV_METHOD(on_mouse_move, (MouseMoveHandler h), { ensure_cold().on_mouse_move = std::move(h); })
+    PUI_DIV_METHOD(on_mouse_up, (MouseUpHandler h), { ensure_cold().on_mouse_up = std::move(h); })
+    PUI_DIV_METHOD(on_mouse_wheel, (MouseWheelHandler h), { ensure_cold().on_mouse_wheel = std::move(h); })
+    PUI_DIV_METHOD(on_pointer, (PointerHandler h), { ensure_cold().on_pointer = std::move(h); })
+    PUI_DIV_METHOD(on_click, (ClickHandler h), { ensure_cold().on_click = std::move(h); })
+    PUI_DIV_METHOD(on_key, (KeyHandler h), { ensure_cold().on_key = std::move(h); })
+    PUI_DIV_METHOD(on_text_input, (TextInputCallback h), { ensure_cold().on_text_input = std::move(h); })
+    PUI_DIV_METHOD(on_ime_composition, (ImeCompositionHandler h), { ensure_cold().on_ime_composition = std::move(h); })
+    PUI_DIV_METHOD(text_input_handler, (TextInputHandler* h), {
+        if (h != nullptr || cold_) ensure_cold().text_input_handler = h;
+    })
+    PUI_DIV_METHOD(on_focus, (FocusHandler h), { ensure_cold().on_focus = std::move(h); })
+    PUI_DIV_METHOD(on_blur, (FocusHandler h), { ensure_cold().on_blur = std::move(h); })
+    PUI_DIV_METHOD(on_dismiss, (std::function<void()> h), { ensure_cold().on_dismiss = std::move(h); })
+    PUI_DIV_METHOD(on_mouse_enter, (std::function<void()> h), { ensure_cold().on_mouse_enter = std::move(h); })
+    PUI_DIV_METHOD(on_mouse_leave, (std::function<void()> h), { ensure_cold().on_mouse_leave = std::move(h); })
+    PUI_DIV_METHOD(on_layout, (std::function<void(Rect bounds, float content_height)> h), { ensure_cold().on_layout = std::move(h); })
+    PUI_DIV_METHOD(on_layout_2d, (std::function<void(Rect bounds, Size content_size)> h), { ensure_cold().on_layout_2d = std::move(h); })
 
     // Typed internal Drag & Drop
-    PUI_DIV_METHOD(on_drag, (DragStartHandler h), { on_drag_ = std::move(h); })
-    PUI_DIV_METHOD(on_drag_over, (DragOverHandler h), { on_drag_over_ = std::move(h); })
-    PUI_DIV_METHOD(on_drop, (DropHandler h), { on_drop_ = std::move(h); })
-    PUI_DIV_METHOD(drag_over_bg, (Color c), { drag_over_style_.bg(c); })
-    PUI_DIV_METHOD(drag_over_border, (Color c), { drag_over_style_.border_color(c); })
+    PUI_DIV_METHOD(on_drag, (DragStartHandler h), { ensure_cold().on_drag = std::move(h); })
+    PUI_DIV_METHOD(on_drag_over, (DragOverHandler h), { ensure_cold().on_drag_over = std::move(h); })
+    PUI_DIV_METHOD(on_drop, (DropHandler h), { ensure_cold().on_drop = std::move(h); })
+    PUI_DIV_METHOD(drag_over_bg, (Color c), { ensure_cold().drag_over_style.bg(c); })
+    PUI_DIV_METHOD(drag_over_border, (Color c), { ensure_cold().drag_over_style.border_color(c); })
 
     // ---- Positioning ----
     PUI_DIV_METHOD(absolute, (), { style_.absolute = true; })
@@ -315,68 +324,68 @@ public:
     PUI_DIV_METHOD(w_full, (), { style_.width = Length::percent(100.0f); })
     PUI_DIV_METHOD(h_full, (), { style_.height = Length::percent(100.0f); })
     PUI_DIV_METHOD(size_full, (), { style_.width = Length::percent(100.0f); style_.height = Length::percent(100.0f); })
-    PUI_DIV_METHOD(min_w, (float px_val), { style_.min_width = px_val; min_w_rem_.reset(); })
-    PUI_DIV_METHOD(min_h, (float px_val), { style_.min_height = px_val; min_h_rem_.reset(); })
-    PUI_DIV_METHOD(max_w, (float px_val), { style_.max_width = px_val; max_w_rem_.reset(); })
-    PUI_DIV_METHOD(max_h, (float px_val), { style_.max_height = px_val; max_h_rem_.reset(); })
-    PUI_DIV_METHOD(min_w_rem, (float r), { min_w_rem_ = r; })
-    PUI_DIV_METHOD(min_h_rem, (float r), { min_h_rem_ = r; })
-    PUI_DIV_METHOD(max_w_rem, (float r), { max_w_rem_ = r; })
-    PUI_DIV_METHOD(max_h_rem, (float r), { max_h_rem_ = r; })
+    PUI_DIV_METHOD(min_w, (float px_val), { style_.min_width = px_val; if (cold_) cold_->min_w_rem.reset(); })
+    PUI_DIV_METHOD(min_h, (float px_val), { style_.min_height = px_val; if (cold_) cold_->min_h_rem.reset(); })
+    PUI_DIV_METHOD(max_w, (float px_val), { style_.max_width = px_val; if (cold_) cold_->max_w_rem.reset(); })
+    PUI_DIV_METHOD(max_h, (float px_val), { style_.max_height = px_val; if (cold_) cold_->max_h_rem.reset(); })
+    PUI_DIV_METHOD(min_w_rem, (float r), { ensure_cold().min_w_rem = r; })
+    PUI_DIV_METHOD(min_h_rem, (float r), { ensure_cold().min_h_rem = r; })
+    PUI_DIV_METHOD(max_w_rem, (float r), { ensure_cold().max_w_rem = r; })
+    PUI_DIV_METHOD(max_h_rem, (float r), { ensure_cold().max_h_rem = r; })
     PUI_DIV_METHOD(aspect_ratio, (float ratio), { style_.aspect_ratio = ratio; })
 
     // ---- Spacing (px & rem) ----
-    PUI_DIV_METHOD(gap, (float px_val), { style_.gap = px_val; gap_rem_.reset(); })
-    PUI_DIV_METHOD(row_gap, (float px_val), { style_.row_gap = px_val; row_gap_rem_.reset(); })
-    PUI_DIV_METHOD(col_gap, (float px_val), { style_.column_gap = px_val; col_gap_rem_.reset(); })
-    PUI_DIV_METHOD(gap_rem, (float r), { gap_rem_ = r; })
-    PUI_DIV_METHOD(row_gap_rem, (float r), { row_gap_rem_ = r; })
-    PUI_DIV_METHOD(col_gap_rem, (float r), { col_gap_rem_ = r; })
-    PUI_DIV_METHOD(gap_1, (), { style_.gap = 4.0f; gap_rem_.reset(); })
-    PUI_DIV_METHOD(gap_2, (), { style_.gap = 8.0f; gap_rem_.reset(); })
-    PUI_DIV_METHOD(gap_3, (), { style_.gap = 12.0f; gap_rem_.reset(); })
-    PUI_DIV_METHOD(gap_4, (), { style_.gap = 16.0f; gap_rem_.reset(); })
+    PUI_DIV_METHOD(gap, (float px_val), { style_.gap = px_val; if (cold_) cold_->gap_rem.reset(); })
+    PUI_DIV_METHOD(row_gap, (float px_val), { style_.row_gap = px_val; if (cold_) cold_->row_gap_rem.reset(); })
+    PUI_DIV_METHOD(col_gap, (float px_val), { style_.column_gap = px_val; if (cold_) cold_->col_gap_rem.reset(); })
+    PUI_DIV_METHOD(gap_rem, (float r), { ensure_cold().gap_rem = r; })
+    PUI_DIV_METHOD(row_gap_rem, (float r), { ensure_cold().row_gap_rem = r; })
+    PUI_DIV_METHOD(col_gap_rem, (float r), { ensure_cold().col_gap_rem = r; })
+    PUI_DIV_METHOD(gap_1, (), { style_.gap = 4.0f; if (cold_) cold_->gap_rem.reset(); })
+    PUI_DIV_METHOD(gap_2, (), { style_.gap = 8.0f; if (cold_) cold_->gap_rem.reset(); })
+    PUI_DIV_METHOD(gap_3, (), { style_.gap = 12.0f; if (cold_) cold_->gap_rem.reset(); })
+    PUI_DIV_METHOD(gap_4, (), { style_.gap = 16.0f; if (cold_) cold_->gap_rem.reset(); })
 
-    PUI_DIV_METHOD(p, (float px_val), { style_.padding = Edges::all(px_val); pad_rem_mask_ = 0; })
-    PUI_DIV_METHOD(p_1, (), { style_.padding = Edges::all(4.0f); pad_rem_mask_ = 0; })
-    PUI_DIV_METHOD(p_2, (), { style_.padding = Edges::all(8.0f); pad_rem_mask_ = 0; })
-    PUI_DIV_METHOD(p_3, (), { style_.padding = Edges::all(12.0f); pad_rem_mask_ = 0; })
-    PUI_DIV_METHOD(p_4, (), { style_.padding = Edges::all(16.0f); pad_rem_mask_ = 0; })
-    PUI_DIV_METHOD(px, (float h_px), { style_.padding.left = h_px; style_.padding.right = h_px; pad_rem_mask_ &= ~0x5u; })
-    PUI_DIV_METHOD(py, (float v_px), { style_.padding.top = v_px; style_.padding.bottom = v_px; pad_rem_mask_ &= ~0xAu; })
-    PUI_DIV_METHOD(px_2, (), { style_.padding.left = 8.0f; style_.padding.right = 8.0f; pad_rem_mask_ &= ~0x5u; })
-    PUI_DIV_METHOD(px_3, (), { style_.padding.left = 12.0f; style_.padding.right = 12.0f; pad_rem_mask_ &= ~0x5u; })
-    PUI_DIV_METHOD(px_4, (), { style_.padding.left = 16.0f; style_.padding.right = 16.0f; pad_rem_mask_ &= ~0x5u; })
-    PUI_DIV_METHOD(px_5, (), { style_.padding.left = 20.0f; style_.padding.right = 20.0f; pad_rem_mask_ &= ~0x5u; })
-    PUI_DIV_METHOD(py_1, (), { style_.padding.top = 4.0f; style_.padding.bottom = 4.0f; pad_rem_mask_ &= ~0xAu; })
-    PUI_DIV_METHOD(py_2, (), { style_.padding.top = 8.0f; style_.padding.bottom = 8.0f; pad_rem_mask_ &= ~0xAu; })
-    PUI_DIV_METHOD(py_3, (), { style_.padding.top = 12.0f; style_.padding.bottom = 12.0f; pad_rem_mask_ &= ~0xAu; })
-    PUI_DIV_METHOD(pt, (float px_val), { style_.padding.top = px_val; pad_rem_mask_ &= ~0x2u; })
-    PUI_DIV_METHOD(pr, (float px_val), { style_.padding.right = px_val; pad_rem_mask_ &= ~0x4u; })
-    PUI_DIV_METHOD(pb, (float px_val), { style_.padding.bottom = px_val; pad_rem_mask_ &= ~0x8u; })
-    PUI_DIV_METHOD(pl, (float px_val), { style_.padding.left = px_val; pad_rem_mask_ &= ~0x1u; })
-    PUI_DIV_METHOD(p_rem, (float r), { pad_rem_ = Edges::all(r); pad_rem_mask_ = 0xFu; })
-    PUI_DIV_METHOD(px_rem, (float r), { pad_rem_.left = r; pad_rem_.right = r; pad_rem_mask_ |= 0x5u; })
-    PUI_DIV_METHOD(py_rem, (float r), { pad_rem_.top = r; pad_rem_.bottom = r; pad_rem_mask_ |= 0xAu; })
-    PUI_DIV_METHOD(pt_rem, (float r), { pad_rem_.top = r; pad_rem_mask_ |= 0x2u; })
-    PUI_DIV_METHOD(pr_rem, (float r), { pad_rem_.right = r; pad_rem_mask_ |= 0x4u; })
-    PUI_DIV_METHOD(pb_rem, (float r), { pad_rem_.bottom = r; pad_rem_mask_ |= 0x8u; })
-    PUI_DIV_METHOD(pl_rem, (float r), { pad_rem_.left = r; pad_rem_mask_ |= 0x1u; })
+    PUI_DIV_METHOD(p, (float px_val), { style_.padding = Edges::all(px_val); if (cold_) cold_->pad_rem_mask = 0; })
+    PUI_DIV_METHOD(p_1, (), { style_.padding = Edges::all(4.0f); if (cold_) cold_->pad_rem_mask = 0; })
+    PUI_DIV_METHOD(p_2, (), { style_.padding = Edges::all(8.0f); if (cold_) cold_->pad_rem_mask = 0; })
+    PUI_DIV_METHOD(p_3, (), { style_.padding = Edges::all(12.0f); if (cold_) cold_->pad_rem_mask = 0; })
+    PUI_DIV_METHOD(p_4, (), { style_.padding = Edges::all(16.0f); if (cold_) cold_->pad_rem_mask = 0; })
+    PUI_DIV_METHOD(px, (float h_px), { style_.padding.left = h_px; style_.padding.right = h_px; if (cold_) cold_->pad_rem_mask &= ~0x5u; })
+    PUI_DIV_METHOD(py, (float v_px), { style_.padding.top = v_px; style_.padding.bottom = v_px; if (cold_) cold_->pad_rem_mask &= ~0xAu; })
+    PUI_DIV_METHOD(px_2, (), { style_.padding.left = 8.0f; style_.padding.right = 8.0f; if (cold_) cold_->pad_rem_mask &= ~0x5u; })
+    PUI_DIV_METHOD(px_3, (), { style_.padding.left = 12.0f; style_.padding.right = 12.0f; if (cold_) cold_->pad_rem_mask &= ~0x5u; })
+    PUI_DIV_METHOD(px_4, (), { style_.padding.left = 16.0f; style_.padding.right = 16.0f; if (cold_) cold_->pad_rem_mask &= ~0x5u; })
+    PUI_DIV_METHOD(px_5, (), { style_.padding.left = 20.0f; style_.padding.right = 20.0f; if (cold_) cold_->pad_rem_mask &= ~0x5u; })
+    PUI_DIV_METHOD(py_1, (), { style_.padding.top = 4.0f; style_.padding.bottom = 4.0f; if (cold_) cold_->pad_rem_mask &= ~0xAu; })
+    PUI_DIV_METHOD(py_2, (), { style_.padding.top = 8.0f; style_.padding.bottom = 8.0f; if (cold_) cold_->pad_rem_mask &= ~0xAu; })
+    PUI_DIV_METHOD(py_3, (), { style_.padding.top = 12.0f; style_.padding.bottom = 12.0f; if (cold_) cold_->pad_rem_mask &= ~0xAu; })
+    PUI_DIV_METHOD(pt, (float px_val), { style_.padding.top = px_val; if (cold_) cold_->pad_rem_mask &= ~0x2u; })
+    PUI_DIV_METHOD(pr, (float px_val), { style_.padding.right = px_val; if (cold_) cold_->pad_rem_mask &= ~0x4u; })
+    PUI_DIV_METHOD(pb, (float px_val), { style_.padding.bottom = px_val; if (cold_) cold_->pad_rem_mask &= ~0x8u; })
+    PUI_DIV_METHOD(pl, (float px_val), { style_.padding.left = px_val; if (cold_) cold_->pad_rem_mask &= ~0x1u; })
+    PUI_DIV_METHOD(p_rem, (float r), { auto& c = ensure_cold(); c.pad_rem = Edges::all(r); c.pad_rem_mask = 0xFu; })
+    PUI_DIV_METHOD(px_rem, (float r), { auto& c = ensure_cold(); c.pad_rem.left = r; c.pad_rem.right = r; c.pad_rem_mask |= 0x5u; })
+    PUI_DIV_METHOD(py_rem, (float r), { auto& c = ensure_cold(); c.pad_rem.top = r; c.pad_rem.bottom = r; c.pad_rem_mask |= 0xAu; })
+    PUI_DIV_METHOD(pt_rem, (float r), { auto& c = ensure_cold(); c.pad_rem.top = r; c.pad_rem_mask |= 0x2u; })
+    PUI_DIV_METHOD(pr_rem, (float r), { auto& c = ensure_cold(); c.pad_rem.right = r; c.pad_rem_mask |= 0x4u; })
+    PUI_DIV_METHOD(pb_rem, (float r), { auto& c = ensure_cold(); c.pad_rem.bottom = r; c.pad_rem_mask |= 0x8u; })
+    PUI_DIV_METHOD(pl_rem, (float r), { auto& c = ensure_cold(); c.pad_rem.left = r; c.pad_rem_mask |= 0x1u; })
 
-    PUI_DIV_METHOD(m, (float px_val), { style_.margin = Edges::all(px_val); margin_rem_mask_ = 0; })
-    PUI_DIV_METHOD(mx, (float h_px), { style_.margin.left = h_px; style_.margin.right = h_px; margin_rem_mask_ &= ~0x5u; })
-    PUI_DIV_METHOD(my, (float v_px), { style_.margin.top = v_px; style_.margin.bottom = v_px; margin_rem_mask_ &= ~0xAu; })
-    PUI_DIV_METHOD(mt, (float px_val), { style_.margin.top = px_val; margin_rem_mask_ &= ~0x2u; })
-    PUI_DIV_METHOD(mr, (float px_val), { style_.margin.right = px_val; margin_rem_mask_ &= ~0x4u; })
-    PUI_DIV_METHOD(mb, (float px_val), { style_.margin.bottom = px_val; margin_rem_mask_ &= ~0x8u; })
-    PUI_DIV_METHOD(ml, (float px_val), { style_.margin.left = px_val; margin_rem_mask_ &= ~0x1u; })
-    PUI_DIV_METHOD(m_rem, (float r), { margin_rem_ = Edges::all(r); margin_rem_mask_ = 0xFu; })
-    PUI_DIV_METHOD(mx_rem, (float r), { margin_rem_.left = r; margin_rem_.right = r; margin_rem_mask_ |= 0x5u; })
-    PUI_DIV_METHOD(my_rem, (float r), { margin_rem_.top = r; margin_rem_.bottom = r; margin_rem_mask_ |= 0xAu; })
-    PUI_DIV_METHOD(mt_rem, (float r), { margin_rem_.top = r; margin_rem_mask_ |= 0x2u; })
-    PUI_DIV_METHOD(mr_rem, (float r), { margin_rem_.right = r; margin_rem_mask_ |= 0x4u; })
-    PUI_DIV_METHOD(mb_rem, (float r), { margin_rem_.bottom = r; margin_rem_mask_ |= 0x8u; })
-    PUI_DIV_METHOD(ml_rem, (float r), { margin_rem_.left = r; margin_rem_mask_ |= 0x1u; })
+    PUI_DIV_METHOD(m, (float px_val), { style_.margin = Edges::all(px_val); if (cold_) cold_->margin_rem_mask = 0; })
+    PUI_DIV_METHOD(mx, (float h_px), { style_.margin.left = h_px; style_.margin.right = h_px; if (cold_) cold_->margin_rem_mask &= ~0x5u; })
+    PUI_DIV_METHOD(my, (float v_px), { style_.margin.top = v_px; style_.margin.bottom = v_px; if (cold_) cold_->margin_rem_mask &= ~0xAu; })
+    PUI_DIV_METHOD(mt, (float px_val), { style_.margin.top = px_val; if (cold_) cold_->margin_rem_mask &= ~0x2u; })
+    PUI_DIV_METHOD(mr, (float px_val), { style_.margin.right = px_val; if (cold_) cold_->margin_rem_mask &= ~0x4u; })
+    PUI_DIV_METHOD(mb, (float px_val), { style_.margin.bottom = px_val; if (cold_) cold_->margin_rem_mask &= ~0x8u; })
+    PUI_DIV_METHOD(ml, (float px_val), { style_.margin.left = px_val; if (cold_) cold_->margin_rem_mask &= ~0x1u; })
+    PUI_DIV_METHOD(m_rem, (float r), { auto& c = ensure_cold(); c.margin_rem = Edges::all(r); c.margin_rem_mask = 0xFu; })
+    PUI_DIV_METHOD(mx_rem, (float r), { auto& c = ensure_cold(); c.margin_rem.left = r; c.margin_rem.right = r; c.margin_rem_mask |= 0x5u; })
+    PUI_DIV_METHOD(my_rem, (float r), { auto& c = ensure_cold(); c.margin_rem.top = r; c.margin_rem.bottom = r; c.margin_rem_mask |= 0xAu; })
+    PUI_DIV_METHOD(mt_rem, (float r), { auto& c = ensure_cold(); c.margin_rem.top = r; c.margin_rem_mask |= 0x2u; })
+    PUI_DIV_METHOD(mr_rem, (float r), { auto& c = ensure_cold(); c.margin_rem.right = r; c.margin_rem_mask |= 0x4u; })
+    PUI_DIV_METHOD(mb_rem, (float r), { auto& c = ensure_cold(); c.margin_rem.bottom = r; c.margin_rem_mask |= 0x8u; })
+    PUI_DIV_METHOD(ml_rem, (float r), { auto& c = ensure_cold(); c.margin_rem.left = r; c.margin_rem_mask |= 0x1u; })
 
     // ---- Backgrounds, gradients, procedural checkerboard, text inheritance & hover / group_hover ----
     PUI_DIV_METHOD(bg, (Color c), { bg_ = c; gradient_ = GradientDirection::None; })
@@ -420,9 +429,9 @@ public:
         pattern_size_ = std::max(1.0f, cell_size_dip);
         pattern_offset_ = phase_offset_dip;
     })
-    PUI_DIV_METHOD(hover_bg, (Color c), { hover_style_.bg(c); })
-    PUI_DIV_METHOD(hover_border, (Color c), { hover_style_.border_color(c); })
-    PUI_DIV_METHOD(hover, (const std::function<void(StyleRef&)>& fn), { if (fn) fn(hover_style_); })
+    PUI_DIV_METHOD(hover_bg, (Color c), { ensure_cold().hover_style.bg(c); })
+    PUI_DIV_METHOD(hover_border, (Color c), { ensure_cold().hover_style.border_color(c); })
+    PUI_DIV_METHOD(hover, (const std::function<void(StyleRef&)>& fn), { if (fn) fn(ensure_cold().hover_style); })
 
     PUI_DIV_METHOD(group_hover, (const std::function<void(StyleRef&)>& fn), {
         if (fn) fn(ensure_group_hover_rule(element_id("default")));
@@ -449,58 +458,58 @@ public:
         ensure_group_hover_rule(element_id(group_name)).opacity(a);
     })
 
-    PUI_DIV_METHOD(font_family, (std::string fam), { text_family_ = std::move(fam); })
-    PUI_DIV_METHOD(text_color, (Color c), { text_color_ = c; has_text_color_ = true; })
-    PUI_DIV_METHOD(text_size, (float px_val), { text_size_ = px_val; has_text_size_rem_ = false; })
-    PUI_DIV_METHOD(text_size_rem, (float rem_val), { text_size_rem_ = rem_val; has_text_size_rem_ = true; })
-    PUI_DIV_METHOD(font_bold, (bool b = true), { text_bold_ = b; text_weight_ = b ? 700u : 400u; })
-    PUI_DIV_METHOD(font_weight, (uint16_t w), { text_weight_ = w; text_bold_ = (w >= 600u); })
-    PUI_DIV_METHOD(font_italic, (bool it = true), { text_italic_ = it; })
-    PUI_DIV_METHOD(letter_spacing, (float dip), { text_letter_spacing_ = dip; })
-    PUI_DIV_METHOD(tabular_nums, (bool enabled = true), { text_tabular_nums_ = enabled; })
+    PUI_DIV_METHOD(font_family, (std::string fam), { ensure_cold().text_family = std::move(fam); })
+    PUI_DIV_METHOD(text_color, (Color c), { auto& cd = ensure_cold(); cd.text_color = c; cd.has_text_color = true; })
+    PUI_DIV_METHOD(text_size, (float px_val), { auto& cd = ensure_cold(); cd.text_size = px_val; cd.has_text_size_rem = false; })
+    PUI_DIV_METHOD(text_size_rem, (float rem_val), { auto& cd = ensure_cold(); cd.text_size_rem = rem_val; cd.has_text_size_rem = true; })
+    PUI_DIV_METHOD(font_bold, (bool b = true), { auto& cd = ensure_cold(); cd.text_bold = b; cd.text_weight = b ? 700u : 400u; })
+    PUI_DIV_METHOD(font_weight, (uint16_t w), { auto& cd = ensure_cold(); cd.text_weight = w; cd.text_bold = (w >= 600u); })
+    PUI_DIV_METHOD(font_italic, (bool it = true), { ensure_cold().text_italic = it; })
+    PUI_DIV_METHOD(letter_spacing, (float dip), { ensure_cold().text_letter_spacing = dip; })
+    PUI_DIV_METHOD(tabular_nums, (bool enabled = true), { ensure_cold().text_tabular_nums = enabled; })
 
     // ---- Borders (uniform & per-side) + independent corner radii ----
     PUI_DIV_METHOD(border, (float width, Color c), { border_width_ = width; border_color_ = c; })
     PUI_DIV_METHOD(border_1, (Color c), { border_width_ = 1.0f; border_color_ = c; })
     PUI_DIV_METHOD(border_2, (Color c), { border_width_ = 2.0f; border_color_ = c; })
-    PUI_DIV_METHOD(border_widths, (Edges widths, Color c), { border_widths_ = widths; border_color_ = c; })
-    PUI_DIV_METHOD(border_t, (float width, Color c), { border_widths_.top = width; border_color_ = c; })
-    PUI_DIV_METHOD(border_r, (float width, Color c), { border_widths_.right = width; border_color_ = c; })
-    PUI_DIV_METHOD(border_b, (float width, Color c), { border_widths_.bottom = width; border_color_ = c; })
-    PUI_DIV_METHOD(border_l, (float width, Color c), { border_widths_.left = width; border_color_ = c; })
+    PUI_DIV_METHOD(border_widths, (Edges widths, Color c), { ensure_cold().border_widths = widths; border_color_ = c; })
+    PUI_DIV_METHOD(border_t, (float width, Color c), { ensure_cold().border_widths.top = width; border_color_ = c; })
+    PUI_DIV_METHOD(border_r, (float width, Color c), { ensure_cold().border_widths.right = width; border_color_ = c; })
+    PUI_DIV_METHOD(border_b, (float width, Color c), { ensure_cold().border_widths.bottom = width; border_color_ = c; })
+    PUI_DIV_METHOD(border_l, (float width, Color c), { ensure_cold().border_widths.left = width; border_color_ = c; })
 
-    PUI_DIV_METHOD(rounded, (float radius), { corners_ = Corners::all(radius); rounded_rem_.reset(); })
-    PUI_DIV_METHOD(rounded_rem, (float rem_val), { rounded_rem_ = rem_val; })
-    PUI_DIV_METHOD(rounded_none, (), { corners_ = Corners::all(0.0f); rounded_rem_.reset(); })
-    PUI_DIV_METHOD(rounded_sm, (), { corners_ = Corners::all(3.0f); rounded_rem_.reset(); })
-    PUI_DIV_METHOD(rounded_md, (), { corners_ = Corners::all(6.0f); rounded_rem_.reset(); })
-    PUI_DIV_METHOD(rounded_lg, (), { corners_ = Corners::all(8.0f); rounded_rem_.reset(); })
-    PUI_DIV_METHOD(rounded_xl, (), { corners_ = Corners::all(12.0f); rounded_rem_.reset(); })
-    PUI_DIV_METHOD(rounded_full, (), { corners_ = Corners::all(9999.0f); rounded_rem_.reset(); })
-    PUI_DIV_METHOD(rounded_t, (float r), { corners_.tl = r; corners_.tr = r; rounded_rem_.reset(); })
-    PUI_DIV_METHOD(rounded_b, (float r), { corners_.bl = r; corners_.br = r; rounded_rem_.reset(); })
-    PUI_DIV_METHOD(rounded_l, (float r), { corners_.tl = r; corners_.bl = r; rounded_rem_.reset(); })
-    PUI_DIV_METHOD(rounded_r, (float r), { corners_.tr = r; corners_.br = r; rounded_rem_.reset(); })
+    PUI_DIV_METHOD(rounded, (float radius), { corners_ = Corners::all(radius); if (cold_) cold_->rounded_rem.reset(); })
+    PUI_DIV_METHOD(rounded_rem, (float rem_val), { ensure_cold().rounded_rem = rem_val; })
+    PUI_DIV_METHOD(rounded_none, (), { corners_ = Corners::all(0.0f); if (cold_) cold_->rounded_rem.reset(); })
+    PUI_DIV_METHOD(rounded_sm, (), { corners_ = Corners::all(3.0f); if (cold_) cold_->rounded_rem.reset(); })
+    PUI_DIV_METHOD(rounded_md, (), { corners_ = Corners::all(6.0f); if (cold_) cold_->rounded_rem.reset(); })
+    PUI_DIV_METHOD(rounded_lg, (), { corners_ = Corners::all(8.0f); if (cold_) cold_->rounded_rem.reset(); })
+    PUI_DIV_METHOD(rounded_xl, (), { corners_ = Corners::all(12.0f); if (cold_) cold_->rounded_rem.reset(); })
+    PUI_DIV_METHOD(rounded_full, (), { corners_ = Corners::all(9999.0f); if (cold_) cold_->rounded_rem.reset(); })
+    PUI_DIV_METHOD(rounded_t, (float r), { corners_.tl = r; corners_.tr = r; if (cold_) cold_->rounded_rem.reset(); })
+    PUI_DIV_METHOD(rounded_b, (float r), { corners_.bl = r; corners_.br = r; if (cold_) cold_->rounded_rem.reset(); })
+    PUI_DIV_METHOD(rounded_l, (float r), { corners_.tl = r; corners_.bl = r; if (cold_) cold_->rounded_rem.reset(); })
+    PUI_DIV_METHOD(rounded_r, (float r), { corners_.tr = r; corners_.br = r; if (cold_) cold_->rounded_rem.reset(); })
     PUI_DIV_METHOD(rounded_corners, (float tl, float tr, float br, float bl), {
         corners_ = {tl, tr, br, bl};
-        rounded_rem_.reset();
+        if (cold_) cold_->rounded_rem.reset();
     })
 
     // ---- Analytical SDF outer & inset shadows ----
-    PUI_DIV_METHOD(shadow, (ShadowSpec s), { shadow_ = s; })
-    PUI_DIV_METHOD(shadow_sm, (), { shadow_ = {{0.0f, 1.0f}, 3.0f, 0.0f, {0, 0, 0, 0.35f}, false}; })
-    PUI_DIV_METHOD(shadow_md, (), { shadow_ = {{0.0f, 4.0f}, 10.0f, -1.0f, {0, 0, 0, 0.42f}, false}; })
-    PUI_DIV_METHOD(shadow_lg, (), { shadow_ = {{0.0f, 8.0f}, 20.0f, -2.0f, {0, 0, 0, 0.48f}, false}; })
-    PUI_DIV_METHOD(shadow_xl, (), { shadow_ = {{0.0f, 14.0f}, 32.0f, -4.0f, {0, 0, 0, 0.55f}, false}; })
+    PUI_DIV_METHOD(shadow, (ShadowSpec s), { ensure_cold().shadow = s; })
+    PUI_DIV_METHOD(shadow_sm, (), { ensure_cold().shadow = {{0.0f, 1.0f}, 3.0f, 0.0f, {0, 0, 0, 0.35f}, false}; })
+    PUI_DIV_METHOD(shadow_md, (), { ensure_cold().shadow = {{0.0f, 4.0f}, 10.0f, -1.0f, {0, 0, 0, 0.42f}, false}; })
+    PUI_DIV_METHOD(shadow_lg, (), { ensure_cold().shadow = {{0.0f, 8.0f}, 20.0f, -2.0f, {0, 0, 0, 0.48f}, false}; })
+    PUI_DIV_METHOD(shadow_xl, (), { ensure_cold().shadow = {{0.0f, 14.0f}, 32.0f, -4.0f, {0, 0, 0, 0.55f}, false}; })
     PUI_DIV_METHOD(shadow_inset, (Vec2 offset, float blur, float spread, Color color), {
-        inset_shadow_ = {offset, blur, spread, color, true};
+        ensure_cold().inset_shadow = {offset, blur, spread, color, true};
     })
 
     // ---- Opacity, isolated group-opacity compositing layers, 2D affine transforms, clipping & transitions ----
     PUI_DIV_METHOD(opacity, (float a), { opacity_ = a; })
-    PUI_DIV_METHOD(layer_opacity, (float a), { layer_opacity_ = a; use_compositing_layer_ = true; })
-    PUI_DIV_METHOD(transform, (Affine2D xf), { local_transform_ = xf; has_transform_ = !xf.is_identity(); })
-    PUI_DIV_METHOD(rotate, (float radians), { rotation_rad_ = radians; has_rotation_ = (radians != 0.0f); })
+    PUI_DIV_METHOD(layer_opacity, (float a), { auto& c = ensure_cold(); c.layer_opacity = a; c.use_compositing_layer = true; })
+    PUI_DIV_METHOD(transform, (Affine2D xf), { auto& c = ensure_cold(); c.local_transform = xf; c.has_transform = !xf.is_identity(); })
+    PUI_DIV_METHOD(rotate, (float radians), { auto& c = ensure_cold(); c.rotation_rad = radians; c.has_rotation = (radians != 0.0f); })
     PUI_DIV_METHOD(clip, (), { clip_children_ = true; })
     PUI_DIV_METHOD(overflow_hidden, (), { clip_children_ = true; })
     PUI_DIV_METHOD(overflow_x_scroll, (), { style_.overflow_x_scroll = true; clip_children_ = true; })
@@ -515,30 +524,36 @@ public:
     PUI_DIV_METHOD(scroll_y, (float y), { scroll_offset_.y = y; })
     PUI_DIV_METHOD(snap_pixels, (bool enabled = true), { snap_to_pixel_ = enabled; })
     PUI_DIV_METHOD(transition, (float speed = 18.0f), {
-        transition_mode_ = TransitionMode::ExpDamp;
-        transition_speed_ = speed;
+        auto& c = ensure_cold();
+        c.transition_mode = TransitionMode::ExpDamp;
+        c.transition_speed = speed;
     })
     PUI_DIV_METHOD(transition_fast, (), {
-        transition_mode_ = TransitionMode::ExpDamp;
-        transition_speed_ = 28.0f;
+        auto& c = ensure_cold();
+        c.transition_mode = TransitionMode::ExpDamp;
+        c.transition_speed = 28.0f;
     })
     PUI_DIV_METHOD(transition_slow, (), {
-        transition_mode_ = TransitionMode::ExpDamp;
-        transition_speed_ = 10.0f;
+        auto& c = ensure_cold();
+        c.transition_mode = TransitionMode::ExpDamp;
+        c.transition_speed = 10.0f;
     })
     PUI_DIV_METHOD(transition_ease, (float duration_sec, EasingCurve curve = EasingCurve::ease_out()), {
-        transition_mode_ = TransitionMode::EasingTween;
-        transition_duration_ = duration_sec;
-        transition_curve_ = curve;
+        auto& c = ensure_cold();
+        c.transition_mode = TransitionMode::EasingTween;
+        c.transition_duration = duration_sec;
+        c.transition_curve = curve;
     })
     PUI_DIV_METHOD(transition_bezier, (float duration_sec, CubicBezier bezier), {
-        transition_mode_ = TransitionMode::EasingTween;
-        transition_duration_ = duration_sec;
-        transition_curve_ = EasingCurve(bezier);
+        auto& c = ensure_cold();
+        c.transition_mode = TransitionMode::EasingTween;
+        c.transition_duration = duration_sec;
+        c.transition_curve = EasingCurve(bezier);
     })
     PUI_DIV_METHOD(transition_spring, (SpringConfig cfg = SpringConfig::snappy()), {
-        transition_mode_ = TransitionMode::Spring;
-        transition_spring_cfg_ = cfg;
+        auto& c = ensure_cold();
+        c.transition_mode = TransitionMode::Spring;
+        c.transition_spring_cfg = cfg;
     })
 
 #undef PUI_DIV_METHOD
@@ -547,7 +562,7 @@ public:
     Div& draggable(std::string type_tag, T payload_val, std::string label = {},
                    Color accent = rgb(0x3B82F6)) & {
         DragPayload proto = DragPayload::make(std::move(type_tag), std::move(payload_val), std::move(label), accent);
-        on_drag_ = [p = std::move(proto)](const DragStartEvent&, Window&) -> std::optional<DragPayload> {
+        ensure_cold().on_drag = [p = std::move(proto)](const DragStartEvent&, Window&) -> std::optional<DragPayload> {
             return p;
         };
         return *this;
@@ -566,7 +581,7 @@ public:
                          ExternalDragCompleteHandler on_complete = {}) & {
         DragPayload proto = DragPayload::make_files(
             std::move(file_paths), std::move(label), allow_move, std::move(on_complete));
-        on_drag_ = [p = std::move(proto)](const DragStartEvent&, Window&) -> std::optional<DragPayload> {
+        ensure_cold().on_drag = [p = std::move(proto)](const DragStartEvent&, Window&) -> std::optional<DragPayload> {
             return p;
         };
         return *this;
@@ -582,8 +597,8 @@ public:
 
     Div& on_drag_files(std::function<FileDragOptions(const DragStartEvent&, Window&)> generator,
                        ExternalDragCompleteHandler on_complete = {}) & {
-        on_drag_ = [gen = std::move(generator), done = std::move(on_complete)](
-                       const DragStartEvent& ev, Window& win) -> std::optional<DragPayload> {
+        ensure_cold().on_drag = [gen = std::move(generator), done = std::move(on_complete)](
+                                    const DragStartEvent& ev, Window& win) -> std::optional<DragPayload> {
             if (!gen) return std::nullopt;
             FileDragOptions opts = gen(ev, win);
             if (!opts.valid()) return std::nullopt;
@@ -601,14 +616,14 @@ public:
     template <typename TElement,
               std::enable_if_t<std::is_base_of_v<Element, std::decay_t<TElement>>, int> = 0>
     Div& child(TElement&& elem) & {
-        children_.push_back(ElementPtr(new std::decay_t<TElement>(std::forward<TElement>(elem)), ElementDeleter{false}));
+        children_.push_back(make_element<std::decay_t<TElement>>(std::forward<TElement>(elem)));
         return *this;
     }
 
     template <typename TElement,
               std::enable_if_t<std::is_base_of_v<Element, std::decay_t<TElement>>, int> = 0>
     Div&& child(TElement&& elem) && {
-        children_.push_back(ElementPtr(new std::decay_t<TElement>(std::forward<TElement>(elem)), ElementDeleter{false}));
+        children_.push_back(make_element<std::decay_t<TElement>>(std::forward<TElement>(elem)));
         return std::move(*this);
     }
 
@@ -638,16 +653,7 @@ public:
     }
 
     Div& child(std::string_view label) & {
-        auto t = text(std::string(label))
-                     .weight(text_weight_)
-                     .italic(text_italic_)
-                     .letter_spacing(text_letter_spacing_)
-                     .tabular_nums(text_tabular_nums_);
-        if (has_text_size_rem_) t.size_rem(text_size_rem_);
-        else                    t.size(text_size_);
-        if (!text_family_.empty()) t.family(text_family_);
-        if (has_text_color_) t.color(text_color_);
-        children_.push_back(std::move(t).into_any());
+        children_.push_back(build_label_element(label).into_any());
         return *this;
     }
 
@@ -657,16 +663,7 @@ public:
     }
 
     Div& child_in(FrameArena& arena, std::string_view label) & {
-        auto t = text(std::string(label))
-                     .weight(text_weight_)
-                     .italic(text_italic_)
-                     .letter_spacing(text_letter_spacing_)
-                     .tabular_nums(text_tabular_nums_);
-        if (has_text_size_rem_) t.size_rem(text_size_rem_);
-        else                    t.size(text_size_);
-        if (!text_family_.empty()) t.family(text_family_);
-        if (has_text_color_) t.color(text_color_);
-        children_.push_back(make_arena_element<TextElement>(arena, std::move(t)));
+        children_.push_back(make_arena_element<TextElement>(arena, build_label_element(label)));
         return *this;
     }
 
@@ -687,8 +684,10 @@ public:
         return std::move(*this);
     }
 
+    bool has_cold_data() const noexcept { return cold_ != nullptr; }
+
     ElementPtr into_any() && {
-        return ElementPtr(new Div(std::move(*this)), ElementDeleter{false});
+        return make_element<Div>(std::move(*this));
     }
 
     ElementPtr into_any_in(FrameArena& arena) && {
@@ -700,21 +699,136 @@ public:
     void paint(Rect bounds, Scene& scene, PaintContext& cx) override;
 
 private:
+    enum class TransitionMode : uint8_t {
+        None = 0,
+        ExpDamp = 1,
+        EasingTween = 2,
+        Spring = 3
+    };
+
     struct GroupHoverRule {
         uint64_t group_name_id = 0;
         StyleRef style{};
     };
 
+    // Lazily allocated payload for event callbacks, accessibility metadata, rare `rem` overrides,
+    // shadows, 2D transforms, and transitions so pure layout/box `Div` nodes stay compact.
+    struct DivColdData {
+        uint64_t group_name_id = 0;
+        Role role = Role::None;
+        WindowControlArea window_control = WindowControlArea::None;
+        std::string aria_label;
+        KeyContext key_context;
+        int32_t tab_index = 0;
+        bool tab_stop = false;
+        bool focusable = false;
+        bool explicit_behavior = false;
+        HitboxBehavior hitbox_behavior = HitboxBehavior::Normal;
+        CursorKind cursor = CursorKind::Default;
+
+        std::optional<float> min_w_rem{};
+        std::optional<float> min_h_rem{};
+        std::optional<float> max_w_rem{};
+        std::optional<float> max_h_rem{};
+        std::optional<float> gap_rem{};
+        std::optional<float> row_gap_rem{};
+        std::optional<float> col_gap_rem{};
+        Edges pad_rem{};
+        uint32_t pad_rem_mask = 0;
+        Edges margin_rem{};
+        uint32_t margin_rem_mask = 0;
+        std::optional<float> rounded_rem{};
+        Corners effective_corners{};
+
+        StyleRef hover_style{};
+        std::vector<GroupHoverRule> group_hover_rules{};
+        StyleRef drag_over_style{};
+
+        std::string text_family;
+        Color text_color = rgb(0xEDEDEF);
+        bool has_text_color = false;
+        float text_size = 13.0f;
+        float text_size_rem = 1.0f;
+        bool has_text_size_rem = false;
+        bool text_bold = false;
+        uint16_t text_weight = 400;
+        bool text_italic = false;
+        float text_letter_spacing = 0.0f;
+        bool text_tabular_nums = false;
+
+        Edges border_widths{};
+        ShadowSpec shadow{};
+        ShadowSpec inset_shadow{};
+        float layer_opacity = 1.0f;
+        bool use_compositing_layer = false;
+        Affine2D local_transform = Affine2D::identity();
+        bool has_transform = false;
+        float rotation_rad = 0.0f;
+        bool has_rotation = false;
+        TransitionMode transition_mode = TransitionMode::None;
+        float transition_speed = 0.0f;
+        float transition_duration = 0.2f;
+        EasingCurve transition_curve = EasingCurve::ease_out();
+        SpringConfig transition_spring_cfg = SpringConfig::snappy();
+
+        MouseDownHandler on_mouse_down_capture;
+        MouseDownHandler on_mouse_down;
+        MouseMoveHandler on_mouse_move;
+        MouseUpHandler on_mouse_up;
+        MouseWheelHandler on_mouse_wheel_capture;
+        MouseWheelHandler on_mouse_wheel;
+        PointerHandler on_pointer;
+        ClickHandler on_click;
+        KeyHandler on_key_capture;
+        KeyHandler on_key;
+        TextInputCallback on_text_input;
+        ImeCompositionHandler on_ime_composition;
+        TextInputHandler* text_input_handler = nullptr;
+        FocusHandler on_focus;
+        FocusHandler on_blur;
+        std::function<void()> on_dismiss;
+        std::function<void()> on_mouse_enter;
+        std::function<void()> on_mouse_leave;
+        std::function<void(Rect, float)> on_layout;
+        std::function<void(Rect, Size)> on_layout_2d;
+        DragStartHandler on_drag;
+        DragOverHandler on_drag_over;
+        DropHandler on_drop;
+    };
+
+    DivColdData& ensure_cold() {
+        if (!cold_) cold_ = std::make_unique<DivColdData>();
+        return *cold_;
+    }
+
+    TextElement build_label_element(std::string_view label) const {
+        if (!cold_) {
+            return text(std::string(label)).size(13.0f);
+        }
+        auto t = text(std::string(label))
+                     .weight(cold_->text_weight)
+                     .italic(cold_->text_italic)
+                     .letter_spacing(cold_->text_letter_spacing)
+                     .tabular_nums(cold_->text_tabular_nums);
+        if (cold_->has_text_size_rem) t.size_rem(cold_->text_size_rem);
+        else                          t.size(cold_->text_size);
+        if (!cold_->text_family.empty()) t.family(cold_->text_family);
+        if (cold_->has_text_color) t.color(cold_->text_color);
+        return t;
+    }
+
     StyleRef& ensure_group_hover_rule(uint64_t group_name_id) {
-        for (auto& r : group_hover_rules_) {
+        auto& rules = ensure_cold().group_hover_rules;
+        for (auto& r : rules) {
             if (r.group_name_id == group_name_id) return r.style;
         }
-        group_hover_rules_.push_back({group_name_id, {}});
-        return group_hover_rules_.back().style;
+        rules.push_back({group_name_id, {}});
+        return rules.back().style;
     }
 
     bool any_group_hover_rules() const noexcept {
-        for (const auto& r : group_hover_rules_) {
+        if (!cold_) return false;
+        for (const auto& r : cold_->group_hover_rules) {
             if (r.style.any()) return true;
         }
         return false;
@@ -722,111 +836,27 @@ private:
 
     uint64_t id_ = 0;
     uint64_t effective_id_ = 0;
-    uint64_t group_name_id_ = 0;
-    Role role_ = Role::None;
-    WindowControlArea window_control_ = WindowControlArea::None;
-    std::string aria_label_;
-    KeyContext key_context_;
-    int32_t tab_index_ = 0;
-    bool tab_stop_ = false;
-    bool focusable_ = false;
-    bool explicit_behavior_ = false;
-    HitboxBehavior hitbox_behavior_ = HitboxBehavior::Normal;
-
     FlexStyle style_{};
-    std::optional<float> min_w_rem_{};
-    std::optional<float> min_h_rem_{};
-    std::optional<float> max_w_rem_{};
-    std::optional<float> max_h_rem_{};
-    std::optional<float> gap_rem_{};
-    std::optional<float> row_gap_rem_{};
-    std::optional<float> col_gap_rem_{};
-    Edges pad_rem_{};
-    uint32_t pad_rem_mask_ = 0;
-    Edges margin_rem_{};
-    uint32_t margin_rem_mask_ = 0;
-    std::optional<float> rounded_rem_{};
 
     Color bg_ = Color::transparent();
     Color bg_end_ = Color::transparent();
-    GradientDirection gradient_ = GradientDirection::None;
+    Color border_color_ = Color::transparent();
+    Corners corners_{};
+    float border_width_ = 0.0f;
+    float opacity_ = 1.0f;
     float pattern_size_ = 8.0f;
     Vec2 pattern_offset_{};
-    StyleRef hover_style_{};
-    std::vector<GroupHoverRule> group_hover_rules_{};
-    StyleRef drag_over_style_{};
+    Vec2 scroll_offset_{};
+    LayoutNodeId layout_id_ = kInvalidLayoutNode;
+    GradientDirection gradient_ = GradientDirection::None;
+    bool clip_children_ = false;
+    bool snap_to_pixel_ = true;
     bool is_hovered_ = false;
     bool is_focused_ = false;
 
-    std::string text_family_;
-    Color text_color_ = rgb(0xEDEDEF);
-    bool has_text_color_ = false;
-    float text_size_ = 13.0f;
-    float text_size_rem_ = 1.0f;
-    bool has_text_size_rem_ = false;
-    bool text_bold_ = false;
-    uint16_t text_weight_ = 400;
-    bool text_italic_ = false;
-    float text_letter_spacing_ = 0.0f;
-    bool text_tabular_nums_ = false;
-
-    Color border_color_ = Color::transparent();
-    float border_width_ = 0.0f;
-    Edges border_widths_{};
-    Corners corners_{};
-    Corners effective_corners_{};
-    ShadowSpec shadow_{};
-    ShadowSpec inset_shadow_{};
-    float opacity_ = 1.0f;
-    float layer_opacity_ = 1.0f;
-    bool use_compositing_layer_ = false;
-    Affine2D local_transform_ = Affine2D::identity();
-    bool has_transform_ = false;
-    float rotation_rad_ = 0.0f;
-    bool has_rotation_ = false;
-    enum class TransitionMode : uint8_t {
-        None = 0,
-        ExpDamp = 1,
-        EasingTween = 2,
-        Spring = 3
-    };
-    TransitionMode transition_mode_ = TransitionMode::None;
-    float transition_speed_ = 0.0f;
-    float transition_duration_ = 0.2f;
-    EasingCurve transition_curve_ = EasingCurve::ease_out();
-    SpringConfig transition_spring_cfg_ = SpringConfig::snappy();
-    bool clip_children_ = false;
-    Vec2 scroll_offset_{};
-    bool snap_to_pixel_ = true;
-    CursorKind cursor_ = CursorKind::Default;
-
-    MouseDownHandler on_mouse_down_capture_;
-    MouseDownHandler on_mouse_down_;
-    MouseMoveHandler on_mouse_move_;
-    MouseUpHandler on_mouse_up_;
-    MouseWheelHandler on_mouse_wheel_capture_;
-    MouseWheelHandler on_mouse_wheel_;
-    PointerHandler on_pointer_;
-    ClickHandler on_click_;
-    KeyHandler on_key_capture_;
-    KeyHandler on_key_;
-    TextInputCallback on_text_input_;
-    ImeCompositionHandler on_ime_composition_;
-    TextInputHandler* text_input_handler_ = nullptr;
-    FocusHandler on_focus_;
-    FocusHandler on_blur_;
-    std::function<void()> on_dismiss_;
-    std::function<void()> on_mouse_enter_;
-    std::function<void()> on_mouse_leave_;
-    std::function<void(Rect, float)> on_layout_;
-    std::function<void(Rect, Size)> on_layout_2d_;
-    DragStartHandler on_drag_;
-    DragOverHandler on_drag_over_;
-    DropHandler on_drop_;
-
-    LayoutNodeId layout_id_ = kInvalidLayoutNode;
     std::vector<LayoutNodeId> child_layout_ids_;
     std::vector<ElementPtr> children_;
+    std::unique_ptr<DivColdData> cold_;
 };
 
 inline Div div() { return Div{}; }

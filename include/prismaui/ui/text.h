@@ -49,7 +49,7 @@ public:
     const TextLayout& last_layout() const noexcept { return cached_layout_; }
 
     ElementPtr into_any() && {
-        return ElementPtr(new TextElement(std::move(*this)), ElementDeleter{false});
+        return make_element<TextElement>(std::move(*this));
     }
 
     ElementPtr into_any_in(FrameArena& arena) && {

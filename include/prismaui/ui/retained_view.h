@@ -79,6 +79,7 @@ public:
         uint8_t dirty_flags = ViewDirty_Subtree | ViewDirty_Paint;
 
         std::shared_ptr<RetainedView> instance;
+        FrameArena subtree_arena{16 * 1024};
         ElementPtr cached_root;
         std::vector<uint64_t> owned_state_ids;
         SubscriptionGroup owned_subscriptions;
@@ -228,7 +229,7 @@ public:
 #undef PUI_RVIEW_METHOD
 
     ElementPtr into_any() && {
-        return make_heap_element<RetainedViewElement>(std::move(*this));
+        return make_element<RetainedViewElement>(std::move(*this));
     }
 
     LayoutNodeId request_layout(LayoutNodeId parent, LayoutContext& cx) override;

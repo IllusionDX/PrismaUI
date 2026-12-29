@@ -39,7 +39,7 @@ namespace prismaui::test_support {
 class HeadlessWindow : public Window {
 public:
     explicit HeadlessWindow(GpuContext& gpu) : gpu_(gpu) {}
-    ~HeadlessWindow() override { invalidate_async_context(); }
+    ~HeadlessWindow() override { invalidate_async_context(); view_registry_.clear(); frame_arena_.reset(); }
     Size viewport_size() const override { return {800, 600}; }
     float dpi_scale() const override { return 1.0f; }
     GpuContext& gpu() override { return gpu_; }

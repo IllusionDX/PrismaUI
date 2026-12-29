@@ -398,8 +398,19 @@ void ImageCache::touch(CacheEntry& entry) {
 void ImageCache::evict_to_budget(size_t incoming_bytes) {
     while (!entries_.empty() &&
            (resident_bytes_ + incoming_bytes > max_bytes_)) {
-        const std::string& victim_key = lru_keys_.back();
-        auto it = entries_.find(victim_key);
+        auto victim_rit = lru_keys_.rbegin();
+        while (victim_rit != lru_keys_.rend()) {
+            auto eit = entries_.find(*victim_rit);
+            if (eit == entries_.end() || eit->second.pinned_frame_gen != frame_gen_) {
+                break;
+            }
+            ++victim_rit;
+        }
+        if (victim_rit == lru_keys_.rend()) {
+            break;
+        }
+        auto lru_it = std::prev(victim_rit.base());
+        auto it = entries_.find(*lru_it);
         if (it != entries_.end()) {
             if (it->second.texture.valid()) {
                 gpu_.destroy_texture(it->second.texture);
@@ -412,7 +423,7 @@ void ImageCache::evict_to_budget(size_t incoming_bytes) {
             entries_.erase(it);
             ++eviction_count_;
         }
-        lru_keys_.pop_back();
+        lru_keys_.erase(lru_it);
     }
 }
 
@@ -437,12 +448,11 @@ void ImageCache::clear() {
 
 bool ImageCache::invalidate(std::string_view key) {
     check_device_epoch();
-    const std::string k(key);
-    probed_infos_.erase(k);
-    failed_keys_.erase(k);
-    in_flight_.erase(k);
+    if (auto pit = probed_infos_.find(key); pit != probed_infos_.end()) probed_infos_.erase(pit);
+    if (auto fit = failed_keys_.find(key); fit != failed_keys_.end()) failed_keys_.erase(fit);
+    if (auto iit = in_flight_.find(key); iit != in_flight_.end()) in_flight_.erase(iit);
 
-    auto it = entries_.find(k);
+    auto it = entries_.find(key);
     if (it == entries_.end()) return false;
     if (it->second.texture.valid()) {
         gpu_.destroy_texture(it->second.texture);
@@ -459,19 +469,35 @@ bool ImageCache::invalidate(std::string_view key) {
 
 ImageCacheView ImageCache::find(std::string_view key) {
     check_device_epoch();
-    const std::string k(key);
-    auto it = entries_.find(k);
+    auto it = entries_.find(key);
     if (it != entries_.end()) {
         touch(it->second);
         return {it->second.texture, it->second.width, it->second.height, ImageLoadState::Ready};
     }
-    if (in_flight_.count(k) > 0) {
+    if (in_flight_.contains(key)) {
         return {{}, 0, 0, ImageLoadState::Loading};
     }
-    if (failed_keys_.count(k) > 0) {
+    if (failed_keys_.contains(key)) {
         return {{}, 0, 0, ImageLoadState::Failed};
     }
     return {};
+}
+
+ImageCacheView ImageCache::pin_ready(std::string_view key, int expected_width, int expected_height) {
+    check_device_epoch();
+    auto it = entries_.find(key);
+    if (it == entries_.end() || !it->second.texture.valid()) {
+        return {};
+    }
+    if (expected_width > 0 && it->second.width != expected_width) {
+        return {};
+    }
+    if (expected_height > 0 && it->second.height != expected_height) {
+        return {};
+    }
+    touch(it->second);
+    it->second.pinned_frame_gen = frame_gen_;
+    return {it->second.texture, it->second.width, it->second.height, ImageLoadState::Ready};
 }
 
 ImageCacheView ImageCache::insert_rgba8(std::string key,
@@ -548,7 +574,7 @@ ImageCacheView ImageCache::resolve_rgba8(std::string_view key,
                                          int width,
                                          int height,
                                          std::span<const uint8_t> rgba8) {
-    if (auto hit = find(key); hit.ready()) return hit;
+    if (auto hit = find(key); hit.ready() && hit.width == width && hit.height == height) return hit;
     return insert_rgba8(std::string(key), width, height, rgba8, ImageFormat::RawRgba8, true);
 }
 
@@ -652,16 +678,15 @@ ImageInfo ImageCache::probe_bytes(std::string_view key,
                                   std::span<const uint8_t> encoded_bytes,
                                   ImageFormat fmt) {
     check_device_epoch();
-    const std::string k(key);
-    if (auto it = entries_.find(k); it != entries_.end()) {
+    if (auto it = entries_.find(key); it != entries_.end()) {
         return {it->second.width, it->second.height, it->second.format, it->second.has_alpha};
     }
-    if (auto pit = probed_infos_.find(k); pit != probed_infos_.end()) {
+    if (auto pit = probed_infos_.find(key); pit != probed_infos_.end()) {
         return pit->second;
     }
     auto res = probe_image(encoded_bytes, fmt);
     if (res.ok()) {
-        probed_infos_[k] = res.value();
+        probed_infos_.emplace(std::string(key), res.value());
         return res.value();
     }
     return {};
@@ -669,16 +694,15 @@ ImageInfo ImageCache::probe_bytes(std::string_view key,
 
 ImageInfo ImageCache::probe_file(std::string_view file_path, ImageFormat fmt) {
     check_device_epoch();
-    const std::string k(file_path);
-    if (auto it = entries_.find(k); it != entries_.end()) {
+    if (auto it = entries_.find(file_path); it != entries_.end()) {
         return {it->second.width, it->second.height, it->second.format, it->second.has_alpha};
     }
-    if (auto pit = probed_infos_.find(k); pit != probed_infos_.end()) {
+    if (auto pit = probed_infos_.find(file_path); pit != probed_infos_.end()) {
         return pit->second;
     }
     auto res = probe_image_file(file_path, fmt);
     if (res.ok()) {
-        probed_infos_[k] = res.value();
+        probed_infos_.emplace(std::string(file_path), res.value());
         return res.value();
     }
     return {};

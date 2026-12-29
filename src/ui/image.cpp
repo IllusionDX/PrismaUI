@@ -4,11 +4,52 @@
 
 namespace prismaui {
 
+ImageElement::ImageElement(std::string key, std::span<const uint8_t> encoded_bytes, ImageFormat fmt)
+    : source_kind_(SourceKind::EncodedBytes)
+    , key_(std::move(key))
+    , fmt_(fmt) {
+    style_.flex_shrink = 0.0f;
+    const auto& bctx = detail::current_build_context();
+    if (bctx.transient_frame && bctx.images != nullptr && !key_.empty()) {
+        if (ImageCacheView hit = bctx.images->pin_ready(key_); hit.ready()) {
+            raw_w_ = hit.width;
+            raw_h_ = hit.height;
+            payload_elided_ = true;
+            pinned_cache_ = bctx.images;
+        }
+    }
+    if (!payload_elided_) {
+        bytes_.assign(encoded_bytes.begin(), encoded_bytes.end());
+    }
+}
+
+ImageElement::ImageElement(std::string key, int width, int height, std::span<const uint8_t> rgba8)
+    : source_kind_(SourceKind::RawRgba8)
+    , key_(std::move(key))
+    , fmt_(ImageFormat::RawRgba8)
+    , raw_w_(width)
+    , raw_h_(height) {
+    style_.flex_shrink = 0.0f;
+    const auto& bctx = detail::current_build_context();
+    if (bctx.transient_frame && bctx.images != nullptr && !key_.empty() && width > 0 && height > 0) {
+        if (ImageCacheView hit = bctx.images->pin_ready(key_, width, height); hit.ready()) {
+            payload_elided_ = true;
+            pinned_cache_ = bctx.images;
+        }
+    }
+    if (!payload_elided_) {
+        bytes_.assign(rgba8.begin(), rgba8.end());
+    }
+}
+
 ImageInfo ImageElement::resolve_intrinsic_info(ImageCache* cache) const {
     if (source_kind_ == SourceKind::RawRgba8 || source_kind_ == SourceKind::ExternalTexture) {
         return {raw_w_, raw_h_, fmt_, true};
     }
     if (source_kind_ == SourceKind::EncodedBytes) {
+        if (payload_elided_ && raw_w_ > 0 && raw_h_ > 0) {
+            return {raw_w_, raw_h_, fmt_, true};
+        }
         if (bytes_.empty()) return {};
         if (cache) return cache->probe_bytes(key_, bytes_, fmt_);
         auto res = probe_image(bytes_, fmt_);
@@ -58,6 +99,10 @@ void ImageElement::prepaint(Rect /*bounds*/, Window& window, PrepaintContext& /*
     if (!cache) return;
 
     if (source_kind_ == SourceKind::EncodedBytes) {
+        if (payload_elided_ && cache == pinned_cache_) {
+            async_resolved_ = cache->find(key_);
+            return;
+        }
         async_resolved_ = cache->resolve_async_bytes(
             key_, bytes_, window.background_executor(), window.async_context(), fmt_);
     } else if (source_kind_ == SourceKind::FilePath) {
@@ -105,14 +150,18 @@ void ImageElement::paint(Rect bounds, Scene& scene, PaintContext& cx) {
     } else if (cx.images) {
         ImageCacheView view{};
         if (source_kind_ == SourceKind::RawRgba8) {
-            view = cx.images->resolve_rgba8(key_, raw_w_, raw_h_, bytes_);
+            view = (payload_elided_ && cx.images == pinned_cache_)
+                       ? cx.images->find(key_)
+                       : cx.images->resolve_rgba8(key_, raw_w_, raw_h_, bytes_);
         } else if (async_decode_) {
             view = async_resolved_.ready() ? async_resolved_ : cx.images->find(key_);
             if (view.state == ImageLoadState::Empty) {
                 view.state = ImageLoadState::Loading;
             }
         } else if (source_kind_ == SourceKind::EncodedBytes) {
-            view = cx.images->resolve_bytes(key_, bytes_, fmt_);
+            view = (payload_elided_ && cx.images == pinned_cache_)
+                       ? cx.images->find(key_)
+                       : cx.images->resolve_bytes(key_, bytes_, fmt_);
         } else if (source_kind_ == SourceKind::FilePath) {
             view = cx.images->resolve_file(key_, fmt_);
         }
