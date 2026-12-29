@@ -14,6 +14,55 @@ env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
 
 jobs:
+  changelog:
+    name: Changelog ([Unreleased] Check)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Verify CHANGELOG.md [Unreleased] entry
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          git fetch --no-tags origin "${BASE_REF}"
+          if ! grep -q '^## \[Unreleased\]' CHANGELOG.md; then
+            echo "::error file=CHANGELOG.md::CHANGELOG.md must keep a '## [Unreleased]' section at the top."
+            exit 1
+          fi
+
+          if [[ -z "$(git diff --name-only "origin/${BASE_REF}...HEAD" -- CHANGELOG.md)" ]]; then
+            echo "::error file=CHANGELOG.md::Every pull request must document its changes under '## [Unreleased]' in CHANGELOG.md (see CONTRIBUTING.md)."
+            exit 1
+          fi
+
+          if [[ "${PR_TITLE}" =~ ^chore\(release\): ]]; then
+            echo "Release PR detected; CHANGELOG.md modified and '## [Unreleased]' heading present."
+            exit 0
+          fi
+
+          unreleased_body="$(awk '/^## \[Unreleased\]/{flag=1; next} /^## \[/{flag=0} flag' CHANGELOG.md)"
+          if echo "${unreleased_body}" | grep -q '_No unreleased changes yet\._'; then
+            echo "::error file=CHANGELOG.md::Remove '_No unreleased changes yet._' and add bullet entries under '## [Unreleased]'."
+            exit 1
+          fi
+          if ! echo "${unreleased_body}" | grep -Eq '^### (Added|Changed|Deprecated|Removed|Fixed|Security)$'; then
+            echo "::error file=CHANGELOG.md::'## [Unreleased]' must include a Keep a Changelog category heading (e.g. '### Added', '### Changed', '### Fixed', '### Removed')."
+            exit 1
+          fi
+          if ! echo "${unreleased_body}" | grep -Eq '^- '; then
+            echo "::error file=CHANGELOG.md::'## [Unreleased]' must contain at least one '- ' bullet entry describing this pull request."
+            exit 1
+          fi
+
+          if git diff "origin/${BASE_REF}...HEAD" -- CMakeLists.txt include/prismaui/prismaui.h | grep -Eq '^[+-].*(project\(prismaui VERSION|PRISMAUI_VERSION_)'; then
+            echo "::error::Version constants must only be bumped in a dedicated 'chore(release): vX.Y.Z' pull request."
+            exit 1
+          fi
+
   linux-x64:
     name: Linux (X11/Wayland/Vulkan/HarfBuzz)
     runs-on: ubuntu-24.04

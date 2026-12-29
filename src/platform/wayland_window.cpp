@@ -83,6 +83,8 @@ uint32_t evdev_to_keycode(uint32_t k) {
         case KEY_RIGHTCTRL: return key::Control;
         case KEY_LEFTALT:
         case KEY_RIGHTALT:  return key::Alt;
+        case KEY_LEFTMETA:
+        case KEY_RIGHTMETA: return key::Super;
         case KEY_LEFTBRACE:  return key::BracketLeft;
         case KEY_RIGHTBRACE: return key::BracketRight;
         case KEY_BACKSLASH:  return key::Backslash;

@@ -70,6 +70,10 @@ uint32_t keysym_to_key_code(KeySym ks) {
         case XK_Control_R: return key::Control;
         case XK_Alt_L:
         case XK_Alt_R:     return key::Alt;
+        case XK_Super_L:
+        case XK_Super_R:
+        case XK_Meta_L:
+        case XK_Meta_R:    return key::Super;
         case XK_bracketleft:  return key::BracketLeft;
         case XK_bracketright: return key::BracketRight;
         case XK_backslash:    return key::Backslash;

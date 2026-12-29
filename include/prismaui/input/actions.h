@@ -36,6 +36,7 @@ inline constexpr uint32_t Right        = 0x27;
 inline constexpr uint32_t Down         = 0x28;
 inline constexpr uint32_t Insert       = 0x2D;
 inline constexpr uint32_t Delete       = 0x2E;
+inline constexpr uint32_t Super        = 0x5B;
 inline constexpr uint32_t F1           = 0x70;
 inline constexpr uint32_t F2           = 0x71;
 inline constexpr uint32_t F3           = 0x72;

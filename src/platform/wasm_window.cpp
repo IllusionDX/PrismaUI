@@ -34,6 +34,10 @@ uint32_t dom_key_to_keycode(const char* key_str, unsigned long keyCode) {
     if (std::strcmp(key_str, "ArrowUp") == 0)   return key::Up;
     if (std::strcmp(key_str, "ArrowRight") == 0)return key::Right;
     if (std::strcmp(key_str, "ArrowDown") == 0) return key::Down;
+    if (std::strcmp(key_str, "Shift") == 0)     return key::Shift;
+    if (std::strcmp(key_str, "Control") == 0)   return key::Control;
+    if (std::strcmp(key_str, "Alt") == 0)       return key::Alt;
+    if (std::strcmp(key_str, "Meta") == 0 || std::strcmp(key_str, "OS") == 0) return key::Super;
     if (key_str[0] != '\0' && key_str[1] == '\0') {
         unsigned char c = static_cast<unsigned char>(key_str[0]);
         if (c >= 'a' && c <= 'z') return static_cast<uint32_t>('A' + (c - 'a'));
