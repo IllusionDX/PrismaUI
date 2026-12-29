@@ -2215,6 +2215,14 @@ LRESULT Win32Window::handle_msg(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 return 0; // Close vetoed by application (e.g. unsaved document prompt)
             }
             open_ = false;
+            // Hide immediately so teardown (WinTab/GPU/document destruction) never looks frozen,
+            // and close WinTab while `hwnd` is still valid to avoid driver IPC timeouts on dead HWNDs.
+            ShowWindow(hwnd, SW_HIDE);
+            wintab_.reset();
+            if (timer_active_) {
+                KillTimer(hwnd, kAnimTimerId);
+                timer_active_ = false;
+            }
             if (cbs_.on_close) cbs_.on_close();
             DestroyWindow(hwnd);
             hwnd_ = nullptr;
