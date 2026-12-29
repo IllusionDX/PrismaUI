@@ -126,7 +126,9 @@ enum class CursorKind : uint8_t {
     ResizeEW,
     ResizeNS,
     Crosshair,
-    Hidden
+    Hidden,
+    ZoomIn,
+    ZoomOut
 };
 
 enum class HitboxBehavior : uint8_t {

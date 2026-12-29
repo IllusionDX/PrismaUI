@@ -85,6 +85,8 @@ private:
 
     HWND hwnd_ = nullptr;
     HICON owned_icon_ = nullptr;
+    HCURSOR zoom_in_cursor_ = nullptr;
+    HCURSOR zoom_out_cursor_ = nullptr;
     int min_dip_w_ = 0;
     int min_dip_h_ = 0;
     int max_dip_w_ = 0;

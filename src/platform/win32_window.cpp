@@ -557,6 +557,14 @@ Win32Window::Win32Window() = default;
 
 Win32Window::~Win32Window() {
     wintab_.reset();
+    if (zoom_in_cursor_) {
+        DestroyIcon(zoom_in_cursor_);
+        zoom_in_cursor_ = nullptr;
+    }
+    if (zoom_out_cursor_) {
+        DestroyIcon(zoom_out_cursor_);
+        zoom_out_cursor_ = nullptr;
+    }
     if (owned_icon_) {
         DestroyIcon(owned_icon_);
         owned_icon_ = nullptr;
@@ -1166,10 +1174,116 @@ void Win32Window::set_cursor(CursorKind kind) {
     apply_cursor();
 }
 
+namespace {
+
+HCURSOR create_zoom_cursor(bool zoom_in) {
+    constexpr int kSize = 24;
+    BITMAPV5HEADER bi{};
+    bi.bV5Size = sizeof(BITMAPV5HEADER);
+    bi.bV5Width = kSize;
+    bi.bV5Height = -kSize; // top-down BGRA
+    bi.bV5Planes = 1;
+    bi.bV5BitCount = 32;
+    bi.bV5Compression = BI_BITFIELDS;
+    bi.bV5RedMask   = 0x00FF0000u;
+    bi.bV5GreenMask = 0x0000FF00u;
+    bi.bV5BlueMask  = 0x000000FFu;
+    bi.bV5AlphaMask = 0xFF000000u;
+
+    HDC hdc = GetDC(nullptr);
+    void* bits = nullptr;
+    HBITMAP color_bmp = CreateDIBSection(hdc, reinterpret_cast<BITMAPINFO*>(&bi),
+                                         DIB_RGB_COLORS, &bits, nullptr, 0);
+    ReleaseDC(nullptr, hdc);
+    if (!color_bmp || !bits) {
+        if (color_bmp) DeleteObject(color_bmp);
+        return nullptr;
+    }
+
+    auto* px = static_cast<uint8_t*>(bits);
+    std::memset(px, 0, static_cast<size_t>(kSize) * static_cast<size_t>(kSize) * 4u);
+
+    auto set_px = [&](int x, int y, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+        if (x < 0 || y < 0 || x >= kSize || y >= kSize) return;
+        const size_t idx = (static_cast<size_t>(y) * kSize + static_cast<size_t>(x)) * 4u;
+        px[idx + 0] = b;
+        px[idx + 1] = g;
+        px[idx + 2] = r;
+        px[idx + 3] = a;
+    };
+
+    // Magnifying glass lens centered at (9, 9), radius ~6.8px
+    constexpr float cx = 9.0f;
+    constexpr float cy = 9.0f;
+    for (int y = 0; y < kSize; ++y) {
+        for (int x = 0; x < kSize; ++x) {
+            const float dx = static_cast<float>(x) - cx;
+            const float dy = static_cast<float>(y) - cy;
+            const float d = std::hypot(dx, dy);
+            if (d <= 5.4f) {
+                // Semi-transparent white glass interior so +/- is readable on dark & light canvases
+                set_px(x, y, 255, 255, 255, 195);
+            } else if (d <= 6.8f) {
+                set_px(x, y, 24, 24, 24, 255); // Crisp dark rim
+            } else if (d <= 7.8f) {
+                set_px(x, y, 255, 255, 255, 235); // Outer white halo for contrast on dark UI
+            }
+        }
+    }
+
+    // Diagonal handle from (14, 14) to (21, 21)
+    for (int i = 0; i <= 7; ++i) {
+        const int hx = 14 + i;
+        const int hy = 14 + i;
+        set_px(hx - 1, hy + 1, 255, 255, 255, 220);
+        set_px(hx + 1, hy - 1, 255, 255, 255, 220);
+        set_px(hx, hy, 24, 24, 24, 255);
+        set_px(hx + 1, hy, 24, 24, 24, 255);
+        set_px(hx, hy + 1, 24, 24, 24, 255);
+    }
+
+    // Crisp '-' bar (and '+' vertical bar when zoom_in)
+    for (int dx = -3; dx <= 3; ++dx) {
+        set_px(9 + dx, 9, 20, 20, 20, 255);
+    }
+    if (zoom_in) {
+        for (int dy = -3; dy <= 3; ++dy) {
+            set_px(9, 9 + dy, 20, 20, 20, 255);
+        }
+    }
+
+    HBITMAP mask_bmp = CreateBitmap(kSize, kSize, 1, 1, nullptr);
+    ICONINFO ii{};
+    ii.fIcon = FALSE; // Cursor
+    ii.xHotspot = 9;
+    ii.yHotspot = 9;
+    ii.hbmMask = mask_bmp;
+    ii.hbmColor = color_bmp;
+    HCURSOR cur = reinterpret_cast<HCURSOR>(CreateIconIndirect(&ii));
+    DeleteObject(color_bmp);
+    if (mask_bmp) DeleteObject(mask_bmp);
+    return cur;
+}
+
+} // namespace
+
 void Win32Window::apply_cursor() {
     if (cursor_ == CursorKind::Hidden) {
         SetCursor(nullptr);
         return;
+    }
+    if (cursor_ == CursorKind::ZoomIn) {
+        if (!zoom_in_cursor_) zoom_in_cursor_ = create_zoom_cursor(true);
+        if (zoom_in_cursor_) {
+            SetCursor(zoom_in_cursor_);
+            return;
+        }
+    } else if (cursor_ == CursorKind::ZoomOut) {
+        if (!zoom_out_cursor_) zoom_out_cursor_ = create_zoom_cursor(false);
+        if (zoom_out_cursor_) {
+            SetCursor(zoom_out_cursor_);
+            return;
+        }
     }
     LPCWSTR idc = IDC_ARROW;
     switch (cursor_) {

@@ -50,6 +50,8 @@ const char* cursor_to_css(CursorKind kind) {
         case CursorKind::ResizeNS:  return "ns-resize";
         case CursorKind::Crosshair: return "crosshair";
         case CursorKind::Hidden:    return "none";
+        case CursorKind::ZoomIn:    return "zoom-in";
+        case CursorKind::ZoomOut:   return "zoom-out";
         default:                    return "default";
     }
 }
