@@ -199,10 +199,11 @@ void DragController::paint_ghost(Scene& scene, GlyphCache* glyphs, float dpi_sca
     if (glyphs && !caption.empty()) {
         const float safe_dpi = std::max(0.5f, dpi_scale);
         FontKey fk{"", 12.0f, false};
-        TextLayout tl = glyphs->layout_text_elided(caption, fk, safe_dpi, std::max(16.0f, gw - 22.0f));
+        const TextLayout* tl = glyphs->layout_text_elided_ptr(caption, fk, safe_dpi, std::max(16.0f, gw - 22.0f));
+        if (!tl) return;
         const float ox = std::round((ghost_bounds.x + 16.0f) * safe_dpi) / safe_dpi;
-        const float oy = std::round((ghost_bounds.y + (gh - tl.size.height) * 0.5f) * safe_dpi) / safe_dpi;
-        for (const auto& g : tl.glyphs) {
+        const float oy = std::round((ghost_bounds.y + (gh - tl->size.height) * 0.5f) * safe_dpi) / safe_dpi;
+        for (const auto& g : tl->glyphs) {
             TextureHandle tex = glyphs->atlas_texture(g.page_index);
             if (!tex.valid()) continue;
             Rect r{ox + g.bounds.x, oy + g.bounds.y, g.bounds.w, g.bounds.h};

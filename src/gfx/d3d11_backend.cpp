@@ -219,6 +219,11 @@ float4 PSTexInst(TexVSOut inp) : SV_Target {
     float clipA = roundedClipAlpha(inp.pos.xy);
     if (clipA <= 0.001) discard;
     float4 texel = gTex.Sample(gSamp, inp.uv);
+    if (inp.params.w > 2.5) {
+        float a = texel.r * inp.tint.a * clipA;
+        if (a <= 0.001) discard;
+        return float4(inp.tint.rgb * a, a);
+    }
     if (inp.params.w > 1.5) {
         float s = inp.tint.a * clipA;
         float4 outC = float4(texel.rgb * inp.tint.rgb * s, texel.a * s);
@@ -302,6 +307,11 @@ float4 PSTexture(VSOut inp) : SV_Target {
     float clipA = roundedClipAlpha(inp.pos.xy);
     if (clipA <= 0.001) discard;
     float4 texel = gTex.Sample(gSamp, inp.uv);
+    if (uMisc.w > 2.5) {
+        float a = texel.r * uBgColor.a * clipA;
+        if (a <= 0.001) discard;
+        return float4(uBgColor.rgb * a, a);
+    }
     if (uMisc.w > 1.5) {
         float s = uBgColor.a * clipA;
         return float4(texel.rgb * uBgColor.rgb * s, texel.a * s);
@@ -1105,7 +1115,7 @@ void D3D11Backend::render(const Scene& scene, Color clear_color, float dpi_scale
                 inst.uv_rect[3] = t.uv_rect.bottom();
                 inst.tint[0] = t.tint.r; inst.tint[1] = t.tint.g;
                 inst.tint[2] = t.tint.b; inst.tint[3] = t.tint.a;
-                inst.params[3] = (t.alpha_mode == AlphaMode::Premultiplied) ? 2.0f : 0.0f;
+                inst.params[3] = (t.texture.format == TextureFormat::R8Unorm) ? 3.0f : ((t.alpha_mode == AlphaMode::Premultiplied) ? 2.0f : 0.0f);
             }
             tex_batch_.push_back(inst);
             continue;
@@ -1281,6 +1291,7 @@ namespace {
 
 DXGI_FORMAT to_dxgi_format(TextureFormat fmt) noexcept {
     switch (fmt) {
+        case TextureFormat::R8Unorm:     return DXGI_FORMAT_R8_UNORM;
         case TextureFormat::Bgra8Unorm:  return DXGI_FORMAT_B8G8R8A8_UNORM;
         case TextureFormat::Rgba16Float: return DXGI_FORMAT_R16G16B16A16_FLOAT;
         case TextureFormat::Rgba8Unorm:

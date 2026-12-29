@@ -1727,7 +1727,7 @@ void VulkanBackend::render(const Scene& scene, Color clear_color, float dpi_scal
                 vk::VkDescriptorSet ds = tq.nearest_filter ? te->desc_nearest : te->desc_linear;
                 if (!ds) continue;
                 float tint[4] = {tq.tint.r, tq.tint.g, tq.tint.b, tq.tint.a};
-                float mode = (tq.alpha_mode == AlphaMode::Premultiplied) ? 2.0f : 0.0f;
+                float mode = (te->format == TextureFormat::R8Unorm) ? 3.0f : ((tq.alpha_mode == AlphaMode::Premultiplied) ? 2.0f : 0.0f);
                 float params[4] = {0, 0, 0, mode};
                 if (tq.has_quad_pts) {
                     const float xy[4][2] = {
@@ -2175,6 +2175,7 @@ namespace {
 
 vk::VkFormat to_vk_texture_format(TextureFormat fmt) noexcept {
     switch (fmt) {
+        case TextureFormat::R8Unorm:     return vk::VK_FORMAT_R8_UNORM;
         case TextureFormat::Bgra8Unorm:  return vk::VK_FORMAT_B8G8R8A8_UNORM;
         case TextureFormat::Rgba16Float: return vk::VK_FORMAT_R16G16B16A16_SFLOAT;
         case TextureFormat::Rgba8Unorm:

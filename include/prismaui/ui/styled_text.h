@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -107,7 +108,9 @@ public:
     const FontKey& base_font() const noexcept { return base_font_; }
     Color base_color() const noexcept { return base_color_; }
     const std::vector<TextHighlight>& highlight_spans() const noexcept { return highlights_; }
-    const TextLayout& last_layout() const noexcept { return cached_layout_; }
+    const TextLayout& last_layout() const noexcept {
+        return cached_layout_ ? *cached_layout_ : empty_text_layout();
+    }
 
     ElementPtr into_any() && {
         return make_element<StyledText>(std::move(*this));
@@ -142,7 +145,7 @@ private:
     TextBufferInputHandler* bound_buffer_ = nullptr;
     bool show_bound_caret_ = false;
 
-    TextLayout cached_layout_{};
+    std::shared_ptr<const TextLayout> cached_layout_{};
     LayoutNodeId layout_id_ = kInvalidLayoutNode;
 };
 

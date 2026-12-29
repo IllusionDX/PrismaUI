@@ -204,6 +204,12 @@ void main() {
                   singleClipAlpha(vScreenPx, uOuterClipRect, uOuterClipRadii);
     if (clipA <= 0.001) discard;
     vec4 texel = texture(uTex, vUv);
+    if (vParams.w > 2.5) {
+        float a = texel.r * vTint.a * clipA;
+        if (a <= 0.001) discard;
+        oColor = vec4(vTint.rgb * a, a);
+        return;
+    }
     if (vParams.w > 1.5) {
         float scale = vTint.a * clipA;
         vec4 outC = vec4(texel.rgb * vTint.rgb * scale, texel.a * scale);
@@ -758,7 +764,7 @@ void WebGL2Backend::render(const Scene& scene, Color clear_color, float dpi_scal
             } else {
                 const auto& tq = scene.tex_quad(cmd);
                 float tint[4] = {tq.tint.r, tq.tint.g, tq.tint.b, tq.tint.a};
-                float mode = (tq.alpha_mode == AlphaMode::Premultiplied) ? 2.0f : 0.0f;
+                float mode = (te->format == TextureFormat::R8Unorm) ? 3.0f : ((tq.alpha_mode == AlphaMode::Premultiplied) ? 2.0f : 0.0f);
                 float prm[4] = {0, 0, 0, mode};
                 emit_tex_verts(tq.bounds.x * dpi_scale, tq.bounds.y * dpi_scale,
                                tq.bounds.w * dpi_scale, tq.bounds.h * dpi_scale,
@@ -840,7 +846,38 @@ Status WebGL2Backend::present(bool) {
 }
 
 TextureHandle WebGL2Backend::create_rgba8_texture(int width, int height, const uint8_t* initial_rgba8) {
-    if (width <= 0 || height <= 0) return {};
+    TextureDesc desc{};
+    desc.width = width;
+    desc.height = height;
+    desc.format = TextureFormat::Rgba8Unorm;
+    desc.initial_data = initial_rgba8;
+    desc.initial_stride_bytes = width * 4;
+    return create_texture(desc);
+}
+
+bool WebGL2Backend::update_rgba8_texture(TextureHandle tex, int x, int y, int w, int h,
+                                         const uint8_t* rgba8, int stride_bytes) {
+    return update_texture(tex, x, y, w, h, rgba8, stride_bytes);
+}
+
+TextureHandle WebGL2Backend::create_texture(const TextureDesc& desc) {
+    if (desc.width <= 0 || desc.height <= 0) return {};
+    GLint internal_fmt = GL_RGBA8;
+    GLenum pixel_fmt = GL_RGBA;
+    GLenum pixel_type = GL_UNSIGNED_BYTE;
+    if (desc.format == TextureFormat::R8Unorm) {
+        internal_fmt = GL_R8;
+        pixel_fmt = GL_RED;
+    } else if (desc.format == TextureFormat::Rgba16Float) {
+        internal_fmt = GL_RGBA16F;
+        pixel_fmt = GL_RGBA;
+        pixel_type = GL_HALF_FLOAT;
+    } else if (desc.format != TextureFormat::Rgba8Unorm) {
+        return {};
+    }
+    const int bpp = bytes_per_pixel(desc.format);
+    const bool tight = (desc.initial_stride_bytes == 0 || desc.initial_stride_bytes == desc.width * bpp);
+
     make_current();
     GLuint tex = 0;
     glGenTextures(1, &tex);
@@ -851,42 +888,59 @@ TextureHandle WebGL2Backend::create_rgba8_texture(int width, int height, const u
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, initial_rgba8);
+    glTexImage2D(GL_TEXTURE_2D, 0, internal_fmt, desc.width, desc.height, 0,
+                 pixel_fmt, pixel_type, (desc.initial_data && tight) ? desc.initial_data : nullptr);
     glBindTexture(GL_TEXTURE_2D, 0);
     uint64_t id = next_tex_id_++;
-    textures_[id] = GpuTextureEntry{tex, width, height};
-    return TextureHandle{id, reinterpret_cast<void*>(static_cast<uintptr_t>(tex)), width, height, device_epoch()};
+    textures_[id] = GpuTextureEntry{tex, desc.width, desc.height, desc.format};
+    TextureHandle th{id, reinterpret_cast<void*>(static_cast<uintptr_t>(tex)),
+                     desc.width, desc.height, device_epoch(), desc.format, false};
+    if (desc.initial_data && !tight) {
+        update_texture(th, 0, 0, desc.width, desc.height, desc.initial_data, desc.initial_stride_bytes);
+    }
+    return th;
 }
 
-bool WebGL2Backend::update_rgba8_texture(TextureHandle tex, int x, int y, int w, int h,
-                                         const uint8_t* rgba8, int stride_bytes) {
-    if (!owns_texture(tex) || !rgba8 || w <= 0 || h <= 0) return false;
+bool WebGL2Backend::update_texture(TextureHandle tex, int x, int y, int w, int h,
+                                   const void* data, int stride_bytes) {
+    if (!owns_texture(tex) || !data || w <= 0 || h <= 0) return false;
     auto it = textures_.find(tex.id);
     if (it == textures_.end()) return false;
 
-    int eff_stride = stride_bytes > 0 ? stride_bytes : (w * 4);
-    int x0 = std::max(0, x);
-    int y0 = std::max(0, y);
-    int x1 = std::min(it->second.width, x + w);
-    int y1 = std::min(it->second.height, y + h);
+    GLenum pixel_fmt = GL_RGBA;
+    GLenum pixel_type = GL_UNSIGNED_BYTE;
+    if (it->second.format == TextureFormat::R8Unorm) {
+        pixel_fmt = GL_RED;
+    } else if (it->second.format == TextureFormat::Rgba16Float) {
+        pixel_type = GL_HALF_FLOAT;
+    }
+    const int bpp = bytes_per_pixel(it->second.format);
+    const int eff_stride = stride_bytes > 0 ? stride_bytes : (w * bpp);
+    const int x0 = std::max(0, x);
+    const int y0 = std::max(0, y);
+    const int x1 = std::min(it->second.width, x + w);
+    const int y1 = std::min(it->second.height, y + h);
     if (x1 <= x0 || y1 <= y0) return false;
-    int rw = x1 - x0;
-    int rh = y1 - y0;
-    const uint8_t* src_base = rgba8 + static_cast<size_t>(y0 - y) * eff_stride + static_cast<size_t>(x0 - x) * 4;
+    const int rw = x1 - x0;
+    const int rh = y1 - y0;
+    const int row_bytes = rw * bpp;
+    const auto* src_bytes = static_cast<const uint8_t*>(data);
+    const uint8_t* src_base = src_bytes + static_cast<size_t>(y0 - y) * static_cast<size_t>(eff_stride)
+                            + static_cast<size_t>(x0 - x) * static_cast<size_t>(bpp);
 
     make_current();
     glBindTexture(GL_TEXTURE_2D, it->second.gl_id);
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-    if (eff_stride == rw * 4) {
-        glTexSubImage2D(GL_TEXTURE_2D, 0, x0, y0, rw, rh, GL_RGBA, GL_UNSIGNED_BYTE, src_base);
+    if (eff_stride == row_bytes) {
+        glTexSubImage2D(GL_TEXTURE_2D, 0, x0, y0, rw, rh, pixel_fmt, pixel_type, src_base);
     } else {
-        std::vector<uint8_t> packed(static_cast<size_t>(rw) * rh * 4);
+        std::vector<uint8_t> packed(static_cast<size_t>(row_bytes) * static_cast<size_t>(rh));
         for (int row = 0; row < rh; ++row) {
-            std::memcpy(packed.data() + static_cast<size_t>(row) * rw * 4,
-                        src_base + static_cast<size_t>(row) * eff_stride,
-                        static_cast<size_t>(rw) * 4);
+            std::memcpy(packed.data() + static_cast<size_t>(row) * static_cast<size_t>(row_bytes),
+                        src_base + static_cast<size_t>(row) * static_cast<size_t>(eff_stride),
+                        static_cast<size_t>(row_bytes));
         }
-        glTexSubImage2D(GL_TEXTURE_2D, 0, x0, y0, rw, rh, GL_RGBA, GL_UNSIGNED_BYTE, packed.data());
+        glTexSubImage2D(GL_TEXTURE_2D, 0, x0, y0, rw, rh, pixel_fmt, pixel_type, packed.data());
     }
     glBindTexture(GL_TEXTURE_2D, 0);
     return true;

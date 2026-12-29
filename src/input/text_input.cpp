@@ -196,7 +196,12 @@ void TextBufferInputHandler::set_text(std::string value) {
 }
 
 void TextBufferInputHandler::bind_layout(const TextLayout& layout, Vec2 window_origin_dip) {
-    layout_snapshot_ = std::make_shared<TextLayout>(layout);
+    layout_snapshot_ = std::make_shared<const TextLayout>(layout);
+    origin_dip_ = window_origin_dip;
+}
+
+void TextBufferInputHandler::bind_layout(std::shared_ptr<const TextLayout> layout, Vec2 window_origin_dip) noexcept {
+    layout_snapshot_ = std::move(layout);
     origin_dip_ = window_origin_dip;
 }
 

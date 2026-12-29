@@ -117,6 +117,7 @@ enum VkStructureType : int32_t {
 
 enum VkFormat : int32_t {
     VK_FORMAT_UNDEFINED = 0,
+    VK_FORMAT_R8_UNORM = 9,
     VK_FORMAT_R32G32_SFLOAT = 103,
     VK_FORMAT_R32G32B32A32_SFLOAT = 109,
     VK_FORMAT_R8G8B8A8_UNORM = 37,

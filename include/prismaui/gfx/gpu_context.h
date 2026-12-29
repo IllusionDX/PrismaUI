@@ -26,11 +26,12 @@ enum class AlphaMode : uint8_t {
 enum class TextureFormat : uint8_t {
     Rgba8Unorm = 0,  // 4 bytes/pixel normalized RGBA
     Bgra8Unorm = 1,  // 4 bytes/pixel normalized BGRA (native swapchain byte order on D3D11/Win32/Metal)
-    Rgba16Float = 2  // 8 bytes/pixel IEEE-754 half-float linear HDR / high-precision brush accumulation
+    Rgba16Float = 2, // 8 bytes/pixel IEEE-754 half-float linear HDR / high-precision brush accumulation
+    R8Unorm = 3      // 1 byte/pixel normalized single-channel coverage mask (monochrome glyph atlases)
 };
 
 inline constexpr int bytes_per_pixel(TextureFormat fmt) noexcept {
-    return fmt == TextureFormat::Rgba16Float ? 8 : 4;
+    return fmt == TextureFormat::Rgba16Float ? 8 : (fmt == TextureFormat::R8Unorm ? 1 : 4);
 }
 
 enum class TextureUsage : uint8_t {
@@ -159,7 +160,7 @@ public:
                                       const uint8_t* rgba8, int stride_bytes) = 0;
     virtual void destroy_texture(TextureHandle& tex) = 0;
 
-    // Multi-format & offscreen render-target creation (`Rgba8Unorm`, `Bgra8Unorm`, `Rgba16Float`).
+    // Multi-format & offscreen render-target creation (`Rgba8Unorm`, `Bgra8Unorm`, `Rgba16Float`, `R8Unorm`).
     virtual TextureHandle create_texture(const TextureDesc& desc) {
         if (desc.format == TextureFormat::Rgba8Unorm &&
             (desc.initial_stride_bytes == 0 || desc.initial_stride_bytes == desc.width * 4)) {

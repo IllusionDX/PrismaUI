@@ -151,6 +151,7 @@ public:
     // Copies the latest shaped `TextLayout` snapshot and its window-space origin so between-frame
     // OS IME (`NSTextInputClient` / Win32 `IMR_QUERYCHARPOSITION`) queries remain lifetime-safe.
     void bind_layout(const TextLayout& layout, Vec2 window_origin_dip);
+    void bind_layout(std::shared_ptr<const TextLayout> layout, Vec2 window_origin_dip) noexcept;
     void clear_layout() noexcept;
 
     TextSelection selection() const noexcept { return selection_; }
@@ -193,7 +194,7 @@ private:
     std::string* target_ = nullptr;
     TextSelection selection_{};
     std::optional<TextRange> marked_{};
-    std::shared_ptr<TextLayout> layout_snapshot_;
+    std::shared_ptr<const TextLayout> layout_snapshot_;
     Vec2 origin_dip_{};
     bool read_only_ = false;
 };

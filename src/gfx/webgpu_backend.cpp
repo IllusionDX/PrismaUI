@@ -215,6 +215,11 @@ fn fs_tex(i: VSOut) -> @location(0) vec4<f32> {
                 singleClipAlpha(i.screen_px, u.outer_clip_rect, u.outer_clip_radii);
     if (clipA <= 0.001) { discard; }
     let texel = textureSample(uTex, uSamp, i.uv);
+    if (i.params.w > 2.5) {
+        let a = texel.r * i.tint.a * clipA;
+        if (a <= 0.001) { discard; }
+        return vec4<f32>(i.tint.rgb * a, a);
+    }
     if (i.params.w > 1.5) {
         let scale = i.tint.a * clipA;
         let outC = vec4<f32>(texel.rgb * i.tint.rgb * scale, texel.a * scale);
@@ -793,7 +798,7 @@ void WebGPUBackend::render(const Scene& scene, Color clear_color, float dpi_scal
             Rect uvr = is_msdf ? scene.msdf_icon(cmd).uv_rect : scene.tex_quad(cmd).uv_rect;
             Color tc = is_msdf ? scene.msdf_icon(cmd).tint : scene.tex_quad(cmd).tint;
             float tint[4] = {tc.r, tc.g, tc.b, tc.a};
-            float mode = is_msdf ? 1.0f : (scene.tex_quad(cmd).alpha_mode == AlphaMode::Premultiplied ? 2.0f : 0.0f);
+            float mode = is_msdf ? 1.0f : (te->format == TextureFormat::R8Unorm ? 3.0f : (scene.tex_quad(cmd).alpha_mode == AlphaMode::Premultiplied ? 2.0f : 0.0f));
             float prm[4] = {is_msdf ? scene.msdf_icon(cmd).px_range : 0.0f,
                             static_cast<float>(te->width), static_cast<float>(te->height),
                             mode};
@@ -972,18 +977,43 @@ Status WebGPUBackend::present(bool) {
 }
 
 TextureHandle WebGPUBackend::create_rgba8_texture(int width, int height, const uint8_t* initial_rgba8) {
-    if (!device_ || !queue_ || width <= 0 || height <= 0) return {};
+    TextureDesc desc{};
+    desc.width = width;
+    desc.height = height;
+    desc.format = TextureFormat::Rgba8Unorm;
+    desc.initial_data = initial_rgba8;
+    desc.initial_stride_bytes = width * 4;
+    return create_texture(desc);
+}
+
+bool WebGPUBackend::update_rgba8_texture(TextureHandle tex, int x, int y, int w, int h,
+                                         const uint8_t* rgba8, int stride_bytes) {
+    return update_texture(tex, x, y, w, h, rgba8, stride_bytes);
+}
+
+TextureHandle WebGPUBackend::create_texture(const TextureDesc& desc) {
+    if (!device_ || !queue_ || desc.width <= 0 || desc.height <= 0) return {};
     WGPUTextureDescriptor td{};
     td.dimension = WGPUTextureDimension_2D;
-    td.size = {static_cast<uint32_t>(width), static_cast<uint32_t>(height), 1};
+    td.size = {static_cast<uint32_t>(desc.width), static_cast<uint32_t>(desc.height), 1};
     td.mipLevelCount = 1;
     td.sampleCount = 1;
-    td.format = WGPUTextureFormat_RGBA8Unorm;
+    switch (desc.format) {
+        case TextureFormat::R8Unorm:     td.format = WGPUTextureFormat_R8Unorm; break;
+        case TextureFormat::Bgra8Unorm:  td.format = WGPUTextureFormat_BGRA8Unorm; break;
+        case TextureFormat::Rgba16Float: td.format = WGPUTextureFormat_RGBA16Float; break;
+        case TextureFormat::Rgba8Unorm:
+        default:                         td.format = WGPUTextureFormat_RGBA8Unorm; break;
+    }
     td.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst;
+    if ((desc.usage & static_cast<uint8_t>(TextureUsage::RenderTarget)) != 0) {
+        td.usage |= WGPUTextureUsage_RenderAttachment;
+    }
 
     GpuTextureEntry entry{};
-    entry.width = width;
-    entry.height = height;
+    entry.width = desc.width;
+    entry.height = desc.height;
+    entry.format = desc.format;
     entry.texture = wgpuDeviceCreateTexture(device_, &td);
     if (!entry.texture) return {};
     entry.view = wgpuTextureCreateView(entry.texture, nullptr);
@@ -1005,45 +1035,51 @@ TextureHandle WebGPUBackend::create_rgba8_texture(int width, int height, const u
 
     uint64_t id = next_tex_id_++;
     textures_[id] = entry;
-    TextureHandle h{id, entry.view, width, height, device_epoch()};
-    if (initial_rgba8) {
-        update_rgba8_texture(h, 0, 0, width, height, initial_rgba8, width * 4);
+    TextureHandle h{id, entry.view, desc.width, desc.height, device_epoch(), desc.format, false};
+    if (desc.initial_data) {
+        const int bpp = bytes_per_pixel(desc.format);
+        update_texture(h, 0, 0, desc.width, desc.height, desc.initial_data,
+                       desc.initial_stride_bytes > 0 ? desc.initial_stride_bytes : (desc.width * bpp));
     }
     return h;
 }
 
-bool WebGPUBackend::update_rgba8_texture(TextureHandle tex, int x, int y, int w, int h,
-                                         const uint8_t* rgba8, int stride_bytes) {
-    if (!owns_texture(tex) || !queue_ || !rgba8 || w <= 0 || h <= 0) return false;
+bool WebGPUBackend::update_texture(TextureHandle tex, int x, int y, int w, int h,
+                                   const void* data, int stride_bytes) {
+    if (!owns_texture(tex) || !queue_ || !data || w <= 0 || h <= 0) return false;
     auto it = textures_.find(tex.id);
     if (it == textures_.end()) return false;
 
-    int eff_stride = stride_bytes > 0 ? stride_bytes : (w * 4);
-    int x0 = std::max(0, x);
-    int y0 = std::max(0, y);
-    int x1 = std::min(it->second.width, x + w);
-    int y1 = std::min(it->second.height, y + h);
+    const int bpp = bytes_per_pixel(it->second.format);
+    const int eff_stride = stride_bytes > 0 ? stride_bytes : (w * bpp);
+    const int x0 = std::max(0, x);
+    const int y0 = std::max(0, y);
+    const int x1 = std::min(it->second.width, x + w);
+    const int y1 = std::min(it->second.height, y + h);
     if (x1 <= x0 || y1 <= y0) return false;
-    int rw = x1 - x0;
-    int rh = y1 - y0;
-    const uint8_t* src_base = rgba8 + static_cast<size_t>(y0 - y) * eff_stride + static_cast<size_t>(x0 - x) * 4;
+    const int rw = x1 - x0;
+    const int rh = y1 - y0;
+    const int row_bytes = rw * bpp;
+    const auto* src_bytes = static_cast<const uint8_t*>(data);
+    const uint8_t* src_base = src_bytes + static_cast<size_t>(y0 - y) * static_cast<size_t>(eff_stride)
+                            + static_cast<size_t>(x0 - x) * static_cast<size_t>(bpp);
 
     WGPUImageCopyTexture dst{};
     dst.texture = it->second.texture;
     dst.origin = {static_cast<uint32_t>(x0), static_cast<uint32_t>(y0), 0};
     WGPUTextureDataLayout layout{};
-    layout.bytesPerRow = static_cast<uint32_t>(rw * 4);
+    layout.bytesPerRow = static_cast<uint32_t>(row_bytes);
     layout.rowsPerImage = static_cast<uint32_t>(rh);
     WGPUExtent3D extent{static_cast<uint32_t>(rw), static_cast<uint32_t>(rh), 1};
 
-    if (eff_stride == rw * 4) {
-        wgpuQueueWriteTexture(queue_, &dst, src_base, static_cast<size_t>(rw) * rh * 4, &layout, &extent);
+    if (eff_stride == row_bytes) {
+        wgpuQueueWriteTexture(queue_, &dst, src_base, static_cast<size_t>(row_bytes) * static_cast<size_t>(rh), &layout, &extent);
     } else {
-        std::vector<uint8_t> packed(static_cast<size_t>(rw) * rh * 4);
+        std::vector<uint8_t> packed(static_cast<size_t>(row_bytes) * static_cast<size_t>(rh));
         for (int row = 0; row < rh; ++row) {
-            std::memcpy(packed.data() + static_cast<size_t>(row) * rw * 4,
-                        src_base + static_cast<size_t>(row) * eff_stride,
-                        static_cast<size_t>(rw) * 4);
+            std::memcpy(packed.data() + static_cast<size_t>(row) * static_cast<size_t>(row_bytes),
+                        src_base + static_cast<size_t>(row) * static_cast<size_t>(eff_stride),
+                        static_cast<size_t>(row_bytes));
         }
         wgpuQueueWriteTexture(queue_, &dst, packed.data(), packed.size(), &layout, &extent);
     }

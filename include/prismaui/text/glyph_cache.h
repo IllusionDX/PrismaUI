@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -185,8 +186,11 @@ struct TextLayout {
     Rect caret_rect_for_index(size_t byte_offset, float thickness_dip = 1.5f) const;
 };
 
-// Multi-page DPI-exact CPU->GPU glyph atlas cache with bounded LRU page eviction,
-// 4-phase horizontal subpixel positioning, RGBA8 color glyph support, and multi-span styled layout.
+const TextLayout& empty_text_layout() noexcept;
+
+// Multi-page DPI-exact CPU->GPU glyph atlas cache with bounded O(1) LRU layout eviction,
+// zero-allocation heterogeneous string_view lookup, 4-phase horizontal subpixel positioning,
+// single-channel R8Unorm monochrome atlas pages, RGBA8 color glyph pages, and multi-span styled layout.
 class GlyphCache {
 public:
     GlyphCache(FontRasterizer& rasterizer, GpuContext& gpu, int atlas_size = 1024, size_t max_pages = 8);
@@ -195,10 +199,20 @@ public:
     GlyphCache(const GlyphCache&) = delete;
     GlyphCache& operator=(const GlyphCache&) = delete;
 
-    void begin_frame() noexcept { ++frame_tick_; }
+    void begin_frame() noexcept {
+        ++frame_tick_;
+        retired_frame_layouts_.clear();
+    }
     void set_max_pages(size_t max_pages) noexcept { max_pages_ = max_pages < 2 ? 2 : max_pages; }
     size_t max_pages() const noexcept { return max_pages_; }
     size_t eviction_count() const noexcept { return eviction_count_; }
+
+    void set_max_layout_entries(size_t max_entries) noexcept {
+        max_layout_entries_ = max_entries < 4 ? 4 : max_entries;
+    }
+    size_t max_layout_entries() const noexcept { return max_layout_entries_; }
+    size_t cached_layout_count() const noexcept { return layout_cache_.size(); }
+    size_t layout_eviction_count() const noexcept { return layout_eviction_count_; }
 
     void set_subpixel_positioning(bool enabled) noexcept { subpixel_positioning_ = enabled; }
     bool subpixel_positioning() const noexcept { return subpixel_positioning_; }
@@ -212,6 +226,33 @@ public:
     const CachedGlyph& get_shaped_glyph(const FontKey& font, uint32_t glyph_id, bool is_glyph_index,
                                         uint32_t fallback_codepoint, float dpi_scale,
                                         uint8_t subpixel_phase = 0);
+
+    // Zero-copy pointer borrowing into the live cache (guaranteed valid until the next `begin_frame()`
+    // or `clear()`, even if mid-frame LRU eviction occurs).
+    const TextLayout* layout_text_ptr(std::string_view utf8, const FontKey& font, float dpi_scale);
+    const TextLayout* layout_text_wrapped_ptr(std::string_view utf8, const FontKey& font, float dpi_scale,
+                                              float max_width);
+    const TextLayout* layout_text_elided_ptr(std::string_view utf8, const FontKey& font, float dpi_scale,
+                                             float max_width, std::string_view ellipsis = "...");
+    const TextLayout* layout_styled_text_ptr(std::string_view utf8, const FontKey& base_font, Color base_color,
+                                             std::span<const TextHighlight> highlights, float dpi_scale,
+                                             float max_width = 0.0f, bool elide = false,
+                                             std::string_view ellipsis = "...");
+
+    // Zero-allocation shared ownership handles (0 heap allocations on cache hit; lifetime-safe across
+    // arbitrary frame boundaries such as `RetainedView::invalidate_paint()` and between-frame IME queries).
+    std::shared_ptr<const TextLayout> layout_text_shared(std::string_view utf8, const FontKey& font, float dpi_scale);
+    std::shared_ptr<const TextLayout> layout_text_wrapped_shared(std::string_view utf8, const FontKey& font,
+                                                                 float dpi_scale, float max_width);
+    std::shared_ptr<const TextLayout> layout_text_elided_shared(std::string_view utf8, const FontKey& font,
+                                                                float dpi_scale, float max_width,
+                                                                std::string_view ellipsis = "...");
+    std::shared_ptr<const TextLayout> layout_styled_text_shared(std::string_view utf8, const FontKey& base_font,
+                                                                Color base_color,
+                                                                std::span<const TextHighlight> highlights,
+                                                                float dpi_scale, float max_width = 0.0f,
+                                                                bool elide = false,
+                                                                std::string_view ellipsis = "...");
 
     TextLayout layout_text(std::string_view utf8, const FontKey& font, float dpi_scale);
     TextLayout layout_text_wrapped(std::string_view utf8, const FontKey& font, float dpi_scale, float max_width);
@@ -238,6 +279,18 @@ private:
         int cursor_y = 1;
         int shelf_h = 0;
         uint64_t last_used_frame = 0;
+        bool is_color = false;
+    };
+
+    struct CacheKeyView {
+        std::string_view family;
+        int size_tenths = 0;
+        int dpi_percent = 100;
+        uint16_t weight = 400;
+        bool italic = false;
+        bool is_glyph_index = false;
+        uint8_t subpixel_phase = 0;
+        uint32_t glyph_or_cp = 0;
     };
 
     struct CacheKey {
@@ -249,21 +302,34 @@ private:
         bool is_glyph_index = false;
         uint8_t subpixel_phase = 0;
         uint32_t glyph_or_cp = 0;
-
-        bool operator==(const CacheKey& o) const {
-            return glyph_or_cp == o.glyph_or_cp &&
-                   size_tenths == o.size_tenths &&
-                   dpi_percent == o.dpi_percent &&
-                   weight == o.weight &&
-                   italic == o.italic &&
-                   is_glyph_index == o.is_glyph_index &&
-                   subpixel_phase == o.subpixel_phase &&
-                   family == o.family;
-        }
     };
 
     struct CacheKeyHash {
+        using is_transparent = void;
         size_t operator()(const CacheKey& k) const noexcept;
+        size_t operator()(const CacheKeyView& k) const noexcept;
+    };
+
+    struct CacheKeyEqual {
+        using is_transparent = void;
+        bool operator()(const CacheKey& a, const CacheKey& b) const noexcept;
+        bool operator()(const CacheKey& a, const CacheKeyView& b) const noexcept;
+        bool operator()(const CacheKeyView& a, const CacheKey& b) const noexcept;
+        bool operator()(const CacheKeyView& a, const CacheKeyView& b) const noexcept;
+    };
+
+    struct LayoutCacheKeyView {
+        std::string_view text;
+        std::string_view family;
+        std::string_view ellipsis;
+        uint64_t style_digest = 0;
+        int size_tenths = 0;
+        int dpi_percent = 100;
+        int letter_spacing_hundredths = 0;
+        int max_width_tenths = 0;
+        uint16_t weight = 400;
+        uint8_t flags = 0; // bit0=italic, bit1=tabular_nums, bit2=underline, bit3=strikethrough, bit4=subpx
+        uint8_t mode = 0;  // 0=single, 1=wrapped, 2=elided, 3..5=styled variants
     };
 
     struct LayoutCacheKey {
@@ -276,57 +342,84 @@ private:
         int letter_spacing_hundredths = 0;
         int max_width_tenths = 0;
         uint16_t weight = 400;
-        uint8_t flags = 0; // bit0=italic, bit1=tabular_nums, bit2=underline, bit3=strikethrough, bit4=subpx
-        uint8_t mode = 0;  // 0=single, 1=wrapped, 2=elided, 3..5=styled variants
-
-        bool operator==(const LayoutCacheKey& o) const {
-            return mode == o.mode &&
-                   flags == o.flags &&
-                   weight == o.weight &&
-                   style_digest == o.style_digest &&
-                   size_tenths == o.size_tenths &&
-                   dpi_percent == o.dpi_percent &&
-                   letter_spacing_hundredths == o.letter_spacing_hundredths &&
-                   max_width_tenths == o.max_width_tenths &&
-                   text == o.text &&
-                   family == o.family &&
-                   ellipsis == o.ellipsis;
-        }
+        uint8_t flags = 0;
+        uint8_t mode = 0;
     };
 
     struct LayoutCacheKeyHash {
+        using is_transparent = void;
         size_t operator()(const LayoutCacheKey& k) const noexcept;
+        size_t operator()(const LayoutCacheKeyView& k) const noexcept;
+    };
+
+    struct LayoutCacheKeyEqual {
+        using is_transparent = void;
+        bool operator()(const LayoutCacheKey& a, const LayoutCacheKey& b) const noexcept;
+        bool operator()(const LayoutCacheKey& a, const LayoutCacheKeyView& b) const noexcept;
+        bool operator()(const LayoutCacheKeyView& a, const LayoutCacheKey& b) const noexcept;
+        bool operator()(const LayoutCacheKeyView& a, const LayoutCacheKeyView& b) const noexcept;
     };
 
     struct LayoutCacheEntry {
-        TextLayout layout;
-        uint64_t last_used = 0;
+        std::shared_ptr<const TextLayout> layout;
+        const LayoutCacheKey* key_ptr = nullptr;
+        LayoutCacheEntry* lru_prev = nullptr;
+        LayoutCacheEntry* lru_next = nullptr;
+        uint64_t raw_borrowed_frame = 0;
     };
 
-    LayoutCacheKey make_layout_key(std::string_view utf8, const FontKey& font, float dpi_scale,
-                                   uint8_t mode, float max_width, std::string_view ellipsis,
-                                   uint64_t style_digest = 0) const;
-    void touch_layout_pages(const TextLayout& layout) noexcept;
-    void store_layout_cache(LayoutCacheKey key, const TextLayout& layout);
+    LayoutCacheKeyView make_layout_key_view(std::string_view utf8, const FontKey& font, float dpi_scale,
+                                            uint8_t mode, float max_width, std::string_view ellipsis,
+                                            uint64_t style_digest = 0) const noexcept;
+    static LayoutCacheKey materialize_layout_key(const LayoutCacheKeyView& view);
 
-    uint32_t add_atlas_page(int min_dim = 0);
-    bool evict_lru_page(int min_dim, uint32_t& out_page);
+    void lru_push_front(LayoutCacheEntry* node) noexcept;
+    void lru_unlink(LayoutCacheEntry* node) noexcept;
+    void lru_promote(LayoutCacheEntry* node) noexcept;
+    void clear_layout_cache_preserving_borrowed();
+
+    void touch_layout_pages(const TextLayout& layout) noexcept;
+    std::shared_ptr<const TextLayout> find_layout_cached(const LayoutCacheKeyView& key_view, bool mark_raw_borrow);
+    std::shared_ptr<const TextLayout> store_layout_cache(LayoutCacheKey key,
+                                                         std::shared_ptr<const TextLayout> layout,
+                                                         bool mark_raw_borrow);
+
+    std::shared_ptr<const TextLayout> layout_text_impl(std::string_view utf8, const FontKey& font,
+                                                       float dpi_scale, bool mark_raw_borrow);
+    std::shared_ptr<const TextLayout> layout_text_wrapped_impl(std::string_view utf8, const FontKey& font,
+                                                               float dpi_scale, float max_width,
+                                                               bool mark_raw_borrow);
+    std::shared_ptr<const TextLayout> layout_text_elided_impl(std::string_view utf8, const FontKey& font,
+                                                              float dpi_scale, float max_width,
+                                                              std::string_view ellipsis, bool mark_raw_borrow);
+    std::shared_ptr<const TextLayout> layout_styled_text_impl(std::string_view utf8, const FontKey& base_font,
+                                                              Color base_color,
+                                                              std::span<const TextHighlight> highlights,
+                                                              float dpi_scale, float max_width, bool elide,
+                                                              std::string_view ellipsis, bool mark_raw_borrow);
+
+    TextureHandle create_atlas_texture(int dim, bool want_color);
+    uint32_t add_atlas_page(int min_dim, bool want_color);
+    bool evict_lru_page(int min_dim, bool want_color, uint32_t& out_page);
     bool alloc_in_page(AtlasPage& page, int w, int h, int& out_x, int& out_y);
-    bool alloc_glyph_rect(int w, int h, uint32_t& out_page, int& out_x, int& out_y);
+    bool alloc_glyph_rect(int w, int h, bool want_color, uint32_t& out_page, int& out_x, int& out_y);
 
     FontRasterizer& rasterizer_;
     GpuContext& gpu_;
     int atlas_size_ = 1024;
     size_t max_pages_ = 8;
     uint64_t frame_tick_ = 1;
-    uint64_t layout_tick_ = 0;
     size_t eviction_count_ = 0;
+    size_t layout_eviction_count_ = 0;
     size_t max_layout_entries_ = 512;
     bool subpixel_positioning_ = true;
     std::vector<AtlasPage> pages_;
     std::vector<uint8_t> upload_scratch_;
-    std::unordered_map<CacheKey, CachedGlyph, CacheKeyHash> entries_;
-    std::unordered_map<LayoutCacheKey, LayoutCacheEntry, LayoutCacheKeyHash> layout_cache_;
+    std::unordered_map<CacheKey, CachedGlyph, CacheKeyHash, CacheKeyEqual> entries_;
+    std::unordered_map<LayoutCacheKey, LayoutCacheEntry, LayoutCacheKeyHash, LayoutCacheKeyEqual> layout_cache_;
+    LayoutCacheEntry* lru_head_ = nullptr;
+    LayoutCacheEntry* lru_tail_ = nullptr;
+    std::vector<std::shared_ptr<const TextLayout>> retired_frame_layouts_;
 };
 
 } // namespace prismaui

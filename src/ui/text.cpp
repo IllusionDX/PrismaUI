@@ -16,14 +16,16 @@ LayoutNodeId TextElement::request_layout(LayoutNodeId parent, LayoutContext& cx)
     if (cx.glyphs) {
         if (max_width_ > 0.0f) {
             cached_layout_ = elide_
-                ? cx.glyphs->layout_text_elided(content_, font_, cx.dpi_scale, max_width_)
-                : cx.glyphs->layout_text_wrapped(content_, font_, cx.dpi_scale, max_width_);
+                ? cx.glyphs->layout_text_elided_shared(content_, font_, cx.dpi_scale, max_width_)
+                : cx.glyphs->layout_text_wrapped_shared(content_, font_, cx.dpi_scale, max_width_);
         } else {
-            cached_layout_ = cx.glyphs->layout_text(content_, font_, cx.dpi_scale);
+            cached_layout_ = cx.glyphs->layout_text_shared(content_, font_, cx.dpi_scale);
         }
-        style.width = Length::px(std::ceil(cached_layout_.size.width));
-        style.height = Length::px(std::ceil(cached_layout_.size.height));
+        const Size sz = cached_layout_ ? cached_layout_->size : Size{};
+        style.width = Length::px(std::ceil(sz.width));
+        style.height = Length::px(std::ceil(sz.height));
     } else {
+        cached_layout_.reset();
         style.width = Length::px(static_cast<float>(content_.size()) * font_.size_px * 0.55f);
         style.height = Length::px(std::ceil(font_.size_px * 1.3f));
     }
@@ -40,13 +42,13 @@ void TextElement::paint(Rect bounds, Scene& scene, PaintContext& cx) {
             eff_color = rule.color;
         }
     }
-    if (!cx.glyphs || eff_color.is_transparent()) return;
+    if (!cx.glyphs || !cached_layout_ || eff_color.is_transparent()) return;
 
     const float safe_dpi = std::max(0.5f, cx.dpi_scale);
     const float ox = std::round(bounds.x * safe_dpi) / safe_dpi;
     const float oy = std::round(bounds.y * safe_dpi) / safe_dpi;
 
-    for (const auto& g : cached_layout_.glyphs) {
+    for (const auto& g : cached_layout_->glyphs) {
         TextureHandle atlas = cx.glyphs->atlas_texture(g.page_index);
         if (!atlas.valid()) continue;
         Rect r{ox + g.bounds.x, oy + g.bounds.y, g.bounds.w, g.bounds.h};
@@ -54,7 +56,7 @@ void TextElement::paint(Rect bounds, Scene& scene, PaintContext& cx) {
         scene.paint_texture(r, atlas, g.uv_rect, /*nearest_filter=*/true, tint);
     }
 
-    for (const auto& dec : cached_layout_.decoration_rects) {
+    for (const auto& dec : cached_layout_->decoration_rects) {
         QuadPrimitive q{};
         q.bounds = {ox + dec.x, oy + dec.y, dec.w, dec.h};
         q.background = eff_color;
