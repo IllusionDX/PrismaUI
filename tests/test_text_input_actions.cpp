@@ -1002,4 +1002,29 @@ TEST_CASE("UiSurface::quit short-circuits redraws and closes cleanly without ext
     CHECK(!surf.is_open());
 }
 
+#ifdef _WIN32
+TEST_CASE("Win32 Alt key release and SC_KEYMENU never stall in system modal menu loop",
+          "[input][win32][alt][regression]") {
+    WindowOptions wopts{};
+    wopts.width = 240;
+    wopts.height = 160;
+    wopts.backend = PreferredBackend::Software;
+
+    UiSurface surf;
+    REQUIRE(surf.create_standalone(wopts, [](Window&) -> ElementPtr {
+        return div().size_full().into_any();
+    }));
+
+    HWND hwnd = static_cast<HWND>(surf.window()->native_window_handle());
+    REQUIRE(hwnd != nullptr);
+
+    // Pressing and releasing Alt (VK_MENU) plus SC_KEYMENU must return 0 immediately
+    // without entering DefWindowProcW's modal menu loop.
+    CHECK(SendMessageW(hwnd, WM_SYSKEYDOWN, VK_MENU, 0x20380001) == 0);
+    CHECK(SendMessageW(hwnd, WM_SYSKEYUP, VK_MENU, static_cast<LPARAM>(0xC0380001u)) == 0);
+    CHECK(SendMessageW(hwnd, WM_SYSCOMMAND, SC_KEYMENU, 0) == 0);
+    CHECK(surf.is_open());
+}
+#endif
+
 

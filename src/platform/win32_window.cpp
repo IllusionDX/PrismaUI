@@ -2038,6 +2038,15 @@ LRESULT Win32Window::handle_msg(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             return 0;
         }
 
+        case WM_SYSCOMMAND: {
+            // Suppress Alt / F10 modal menu-bar activation (`SC_KEYMENU`), which otherwise freezes
+            // cursor/stylus input inside DefWindowProcW's modal menu loop on frameless/custom windows.
+            if ((wParam & 0xFFF0u) == SC_KEYMENU) {
+                return 0;
+            }
+            return DefWindowProcW(hwnd, msg, wParam, lParam);
+        }
+
         case WM_KEYDOWN:
         case WM_KEYUP:
         case WM_SYSKEYDOWN:
@@ -2047,7 +2056,7 @@ LRESULT Win32Window::handle_msg(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             ev.pressed = (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN);
             ev.mods = read_modifiers();
             if (cbs_.on_key) cbs_.on_key(ev);
-            if (msg == WM_SYSKEYDOWN || msg == WM_SYSKEYUP) {
+            if ((msg == WM_SYSKEYDOWN || msg == WM_SYSKEYUP) && wParam == VK_F4) {
                 return DefWindowProcW(hwnd, msg, wParam, lParam);
             }
             return 0;
