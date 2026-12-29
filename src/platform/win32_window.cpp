@@ -1177,7 +1177,7 @@ void Win32Window::set_cursor(CursorKind kind) {
 namespace {
 
 HCURSOR create_zoom_cursor(bool zoom_in) {
-    constexpr int kSize = 24;
+    const int kSize = std::clamp(GetSystemMetrics(SM_CXCURSOR), 24, 64);
     BITMAPV5HEADER bi{};
     bi.bV5Size = sizeof(BITMAPV5HEADER);
     bi.bV5Width = kSize;
@@ -1203,60 +1203,102 @@ HCURSOR create_zoom_cursor(bool zoom_in) {
     auto* px = static_cast<uint8_t*>(bits);
     std::memset(px, 0, static_cast<size_t>(kSize) * static_cast<size_t>(kSize) * 4u);
 
-    auto set_px = [&](int x, int y, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
-        if (x < 0 || y < 0 || x >= kSize || y >= kSize) return;
-        const size_t idx = (static_cast<size_t>(y) * kSize + static_cast<size_t>(x)) * 4u;
-        px[idx + 0] = b;
-        px[idx + 1] = g;
-        px[idx + 2] = r;
-        px[idx + 3] = a;
+    // Normalize geometry to a 32x32 design grid so the lens is perfectly round at any DPI cursor size.
+    const float scale = static_cast<float>(kSize) / 32.0f;
+    const float cx = 11.5f * scale;
+    const float cy = 11.5f * scale;
+    const float r_inner = 6.2f * scale;
+    const float r_ring_outer = 8.0f * scale;
+    const float r_halo_outer = 9.0f * scale;
+
+    // Handle segment from ring edge at 45 deg out toward bottom-right
+    const float h_x0 = cx + 5.7f * scale;
+    const float h_y0 = cy + 5.7f * scale;
+    const float h_x1 = cx + 12.2f * scale;
+    const float h_y1 = cy + 12.2f * scale;
+    const float h_rad = 1.55f * scale;
+    const float h_halo = 2.45f * scale;
+
+    // Plus/minus bar dimensions
+    const float sym_half_len = 3.6f * scale;
+    const float sym_half_w   = 0.85f * scale;
+
+    auto sd_segment = [](float px_, float py_, float ax, float ay, float bx, float by) -> float {
+        const float pax = px_ - ax, pay = py_ - ay;
+        const float bax = bx - ax,  bay = by - ay;
+        const float h = std::clamp((pax * bax + pay * bay) / std::max(1e-6f, bax * bax + bay * bay), 0.0f, 1.0f);
+        return std::hypot(pax - bax * h, pay - bay * h);
     };
 
-    // Magnifying glass lens centered at (9, 9), radius ~6.8px
-    constexpr float cx = 9.0f;
-    constexpr float cy = 9.0f;
+    auto over = [](float& dr, float& dg, float& db, float& da, float sr, float sg, float sb, float sa) {
+        const float inv = 1.0f - sa;
+        dr = sr * sa + dr * inv;
+        dg = sg * sa + dg * inv;
+        db = sb * sa + db * inv;
+        da = sa + da * inv;
+    };
+
+    // 4x4 supersampled analytical SDF rasterization for smooth circular edges & crisp +/- sign.
+    constexpr int kSub = 4;
+    constexpr float kInvSub = 1.0f / static_cast<float>(kSub);
+    constexpr float kInvSamples = 1.0f / static_cast<float>(kSub * kSub);
+
     for (int y = 0; y < kSize; ++y) {
         for (int x = 0; x < kSize; ++x) {
-            const float dx = static_cast<float>(x) - cx;
-            const float dy = static_cast<float>(y) - cy;
-            const float d = std::hypot(dx, dy);
-            if (d <= 5.4f) {
-                // Semi-transparent white glass interior so +/- is readable on dark & light canvases
-                set_px(x, y, 255, 255, 255, 195);
-            } else if (d <= 6.8f) {
-                set_px(x, y, 24, 24, 24, 255); // Crisp dark rim
-            } else if (d <= 7.8f) {
-                set_px(x, y, 255, 255, 255, 235); // Outer white halo for contrast on dark UI
+            float acc_r = 0.0f, acc_g = 0.0f, acc_b = 0.0f, acc_a = 0.0f;
+            for (int sy = 0; sy < kSub; ++sy) {
+                const float py_s = static_cast<float>(y) + (static_cast<float>(sy) + 0.5f) * kInvSub;
+                for (int sx = 0; sx < kSub; ++sx) {
+                    const float px_s = static_cast<float>(x) + (static_cast<float>(sx) + 0.5f) * kInvSub;
+                    const float d_center = std::hypot(px_s - cx, py_s - cy);
+                    const float d_handle = sd_segment(px_s, py_s, h_x0, h_y0, h_x1, h_y1);
+
+                    float r = 0.0f, g = 0.0f, b = 0.0f, a = 0.0f;
+
+                    // 1. Subtle white outer halo around ring & handle (keeps dark rim readable on dark canvases)
+                    if (d_center <= r_halo_outer || d_handle <= h_halo) {
+                        over(r, g, b, a, 1.0f, 1.0f, 1.0f, 0.88f);
+                    }
+                    // 2. Translucent white glass fill inside the lens
+                    if (d_center <= r_inner) {
+                        over(r, g, b, a, 1.0f, 1.0f, 1.0f, 0.82f);
+                    }
+                    // 3. Smooth circular rim + rounded handle in deep charcoal
+                    const bool in_ring = (d_center >= r_inner && d_center <= r_ring_outer);
+                    const bool in_handle = (d_handle <= h_rad && d_center >= r_inner);
+                    if (in_ring || in_handle) {
+                        over(r, g, b, a, 0.14f, 0.14f, 0.15f, 1.0f);
+                    }
+                    // 4. Crisp '-' (and vertical bar for '+') centered inside lens
+                    const float adx = std::fabs(px_s - cx);
+                    const float ady = std::fabs(py_s - cy);
+                    const bool in_minus = (adx <= sym_half_len && ady <= sym_half_w);
+                    const bool in_plus  = zoom_in && (ady <= sym_half_len && adx <= sym_half_w);
+                    if (in_minus || in_plus) {
+                        over(r, g, b, a, 0.12f, 0.12f, 0.13f, 1.0f);
+                    }
+
+                    acc_r += r;
+                    acc_g += g;
+                    acc_b += b;
+                    acc_a += a;
+                }
             }
-        }
-    }
 
-    // Diagonal handle from (14, 14) to (21, 21)
-    for (int i = 0; i <= 7; ++i) {
-        const int hx = 14 + i;
-        const int hy = 14 + i;
-        set_px(hx - 1, hy + 1, 255, 255, 255, 220);
-        set_px(hx + 1, hy - 1, 255, 255, 255, 220);
-        set_px(hx, hy, 24, 24, 24, 255);
-        set_px(hx + 1, hy, 24, 24, 24, 255);
-        set_px(hx, hy + 1, 24, 24, 24, 255);
-    }
-
-    // Crisp '-' bar (and '+' vertical bar when zoom_in)
-    for (int dx = -3; dx <= 3; ++dx) {
-        set_px(9 + dx, 9, 20, 20, 20, 255);
-    }
-    if (zoom_in) {
-        for (int dy = -3; dy <= 3; ++dy) {
-            set_px(9, 9 + dy, 20, 20, 20, 255);
+            // Write premultiplied BGRA8 (standard Win32 alpha cursor format).
+            const size_t idx = (static_cast<size_t>(y) * static_cast<size_t>(kSize) + static_cast<size_t>(x)) * 4u;
+            px[idx + 0] = static_cast<uint8_t>(std::clamp(std::lround(acc_b * kInvSamples * 255.0f), 0l, 255l));
+            px[idx + 1] = static_cast<uint8_t>(std::clamp(std::lround(acc_g * kInvSamples * 255.0f), 0l, 255l));
+            px[idx + 2] = static_cast<uint8_t>(std::clamp(std::lround(acc_r * kInvSamples * 255.0f), 0l, 255l));
+            px[idx + 3] = static_cast<uint8_t>(std::clamp(std::lround(acc_a * kInvSamples * 255.0f), 0l, 255l));
         }
     }
 
     HBITMAP mask_bmp = CreateBitmap(kSize, kSize, 1, 1, nullptr);
     ICONINFO ii{};
     ii.fIcon = FALSE; // Cursor
-    ii.xHotspot = 9;
-    ii.yHotspot = 9;
+    ii.xHotspot = static_cast<DWORD>(std::lround(cx));
+    ii.yHotspot = static_cast<DWORD>(std::lround(cy));
     ii.hbmMask = mask_bmp;
     ii.hbmColor = color_bmp;
     HCURSOR cur = reinterpret_cast<HCURSOR>(CreateIconIndirect(&ii));
