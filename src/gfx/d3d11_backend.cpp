@@ -873,7 +873,8 @@ void D3D11Backend::render(const Scene& scene, Color clear_color, float dpi_scale
     ID3D11ShaderResourceView* tex_srv = nullptr;
     bool tex_nearest = false;
     bool tex_is_msdf = false;
-    std::vector<ActiveLayer> active_layers;
+    active_layers_scratch_.clear();
+    auto& active_layers = active_layers_scratch_;
 
     auto flush_all = [&]() {
         flush_quad_batch(batch_cs);
@@ -881,28 +882,38 @@ void D3D11Backend::render(const Scene& scene, Color clear_color, float dpi_scale
         flush_mesh_batch(mesh_cs);
     };
 
-    const auto& scene_mesh = scene.mesh_vertices();
-
-    for (const auto& cmd : scene.commands()) {
+    const auto& scene_clips = scene.clips();
+    scaled_clips_.resize(scene_clips.size());
+    for (size_t i = 0; i < scene_clips.size(); ++i) {
+        const SceneClip& sc = scene_clips[i];
         Rect cmd_clip_px{
-            cmd.clip.x * dpi_scale, cmd.clip.y * dpi_scale,
-            cmd.clip.w * dpi_scale, cmd.clip.h * dpi_scale
+            sc.scissor.x * dpi_scale, sc.scissor.y * dpi_scale,
+            sc.scissor.w * dpi_scale, sc.scissor.h * dpi_scale
         };
-        ClipStatePx cs{};
+        ClipStatePx& cs = scaled_clips_[i];
         cs.scissor = {
             std::max<LONG>(0L, static_cast<LONG>(std::floor(cmd_clip_px.x))),
             std::max<LONG>(0L, static_cast<LONG>(std::floor(cmd_clip_px.y))),
             std::min<LONG>(static_cast<LONG>(width_), static_cast<LONG>(std::ceil(cmd_clip_px.right()))),
             std::min<LONG>(static_cast<LONG>(height_), static_cast<LONG>(std::ceil(cmd_clip_px.bottom())))
         };
-        cs.r0_rect = {cmd.clip_rect.x * dpi_scale, cmd.clip_rect.y * dpi_scale,
-                      cmd.clip_rect.w * dpi_scale, cmd.clip_rect.h * dpi_scale};
-        cs.r0_radii = {cmd.clip_radii.tl * dpi_scale, cmd.clip_radii.tr * dpi_scale,
-                       cmd.clip_radii.br * dpi_scale, cmd.clip_radii.bl * dpi_scale};
-        cs.r1_rect = {cmd.outer_clip_rect.x * dpi_scale, cmd.outer_clip_rect.y * dpi_scale,
-                      cmd.outer_clip_rect.w * dpi_scale, cmd.outer_clip_rect.h * dpi_scale};
-        cs.r1_radii = {cmd.outer_clip_radii.tl * dpi_scale, cmd.outer_clip_radii.tr * dpi_scale,
-                       cmd.outer_clip_radii.br * dpi_scale, cmd.outer_clip_radii.bl * dpi_scale};
+        cs.r0_rect = {sc.clip_rect.x * dpi_scale, sc.clip_rect.y * dpi_scale,
+                      sc.clip_rect.w * dpi_scale, sc.clip_rect.h * dpi_scale};
+        cs.r0_radii = {sc.clip_radii.tl * dpi_scale, sc.clip_radii.tr * dpi_scale,
+                       sc.clip_radii.br * dpi_scale, sc.clip_radii.bl * dpi_scale};
+        cs.r1_rect = {sc.outer_clip_rect.x * dpi_scale, sc.outer_clip_rect.y * dpi_scale,
+                      sc.outer_clip_rect.w * dpi_scale, sc.outer_clip_rect.h * dpi_scale};
+        cs.r1_radii = {sc.outer_clip_radii.tl * dpi_scale, sc.outer_clip_radii.tr * dpi_scale,
+                       sc.outer_clip_radii.br * dpi_scale, sc.outer_clip_radii.bl * dpi_scale};
+    }
+
+    const auto& raw_cmds = scene.commands();
+    const auto& scene_mesh = scene.mesh_vertices();
+    scene.build_coalesced_indices(cmd_order_, coalesce_scratch_);
+
+    for (uint32_t cmd_idx : cmd_order_) {
+        const SceneCommand& cmd = raw_cmds[cmd_idx];
+        const ClipStatePx& cs = scaled_clips_[cmd.clip_id];
 
         if (cmd.kind == PrimitiveKind::PushLayer) {
             flush_all();
@@ -914,7 +925,7 @@ void D3D11Backend::render(const Scene& scene, Color clear_color, float dpi_scale
                 const float zero_rgba[4] = {0.0f, 0.0f, 0.0f, 0.0f};
                 context_->ClearRenderTargetView(current_rtv, zero_rgba);
                 bind_ui_state(current_rtv);
-                active_layers.push_back({slot, std::clamp(cmd.layer.opacity, 0.0f, 1.0f), cs, true});
+                active_layers.push_back({slot, std::clamp(cmd.layer_opacity, 0.0f, 1.0f), cs, true});
             } else {
                 active_layers.push_back({0, 0.0f, cs, false});
             }
@@ -962,7 +973,7 @@ void D3D11Backend::render(const Scene& scene, Color clear_color, float dpi_scale
             batch_cs = cs;
 
             if (cmd.kind == PrimitiveKind::Shadow) {
-                const auto& sp = cmd.shadow;
+                const auto& sp = scene.shadow(cmd);
                 float blur_px = std::max(0.0f, sp.shadow.blur * dpi_scale);
                 float spread_px = sp.shadow.spread * dpi_scale;
                 QuadInstance inst{};
@@ -1005,7 +1016,7 @@ void D3D11Backend::render(const Scene& scene, Color clear_color, float dpi_scale
                 }
                 quad_batch_.push_back(inst);
             } else {
-                const auto& q = cmd.quad;
+                const auto& q = scene.quad(cmd);
                 float x0 = q.bounds.x * dpi_scale;
                 float y0 = q.bounds.y * dpi_scale;
                 float x1 = q.bounds.right() * dpi_scale;
@@ -1050,11 +1061,11 @@ void D3D11Backend::render(const Scene& scene, Color clear_color, float dpi_scale
             if (!quad_batch_.empty()) flush_quad_batch(batch_cs);
             if (!mesh_batch_.empty()) flush_mesh_batch(mesh_cs);
             const bool is_msdf = (cmd.kind == PrimitiveKind::MsdfIcon);
-            const TextureHandle& th = is_msdf ? cmd.msdf_icon.texture : cmd.tex_quad.texture;
+            const TextureHandle& th = is_msdf ? scene.msdf_icon(cmd).texture : scene.tex_quad(cmd).texture;
             if (!owns_texture(th)) continue;
             auto* srv = static_cast<ID3D11ShaderResourceView*>(th.native_srv);
             if (!srv) continue;
-            const bool nearest = is_msdf ? false : cmd.tex_quad.nearest_filter;
+            const bool nearest = is_msdf ? false : scene.tex_quad(cmd).nearest_filter;
 
             if (!tex_batch_.empty() &&
                 (srv != tex_srv || nearest != tex_nearest || is_msdf != tex_is_msdf || !clip_equal(tex_cs, cs))) {
@@ -1067,7 +1078,7 @@ void D3D11Backend::render(const Scene& scene, Color clear_color, float dpi_scale
 
             TexInstance inst{};
             if (is_msdf) {
-                const auto& m = cmd.msdf_icon;
+                const auto& m = scene.msdf_icon(cmd);
                 inst.rect[0] = m.bounds.x * dpi_scale;
                 inst.rect[1] = m.bounds.y * dpi_scale;
                 inst.rect[2] = m.bounds.w * dpi_scale;
@@ -1083,7 +1094,7 @@ void D3D11Backend::render(const Scene& scene, Color clear_color, float dpi_scale
                 inst.params[2] = static_cast<float>(std::max(1, m.texture.height));
                 inst.params[3] = 1.0f;
             } else {
-                const auto& t = cmd.tex_quad;
+                const auto& t = scene.tex_quad(cmd);
                 inst.rect[0] = t.bounds.x * dpi_scale;
                 inst.rect[1] = t.bounds.y * dpi_scale;
                 inst.rect[2] = t.bounds.w * dpi_scale;
@@ -1107,8 +1118,8 @@ void D3D11Backend::render(const Scene& scene, Color clear_color, float dpi_scale
                 flush_mesh_batch(mesh_cs);
             }
             mesh_cs = cs;
-            const uint32_t first = cmd.mesh.first_vertex;
-            const uint32_t cnt = cmd.mesh.vertex_count;
+            const uint32_t first = cmd.payload_index;
+            const uint32_t cnt = cmd.vertex_count;
             if (static_cast<size_t>(first) + static_cast<size_t>(cnt) <= scene_mesh.size()) {
                 for (uint32_t i = 0; i < cnt; ++i) {
                     const PathVertex& pv = scene_mesh[first + i];
@@ -1139,7 +1150,8 @@ void D3D11Backend::render(const Scene& scene, Color clear_color, float dpi_scale
 
         switch (cmd.kind) {
             case PrimitiveKind::CpuFramebuffer: {
-                const auto& v = cmd.cpu_fb.view;
+                const auto& fb = scene.cpu_fb(cmd);
+                const auto& v = fb.view;
                 if (!cpu_upload_tex_.valid() || cpu_upload_tex_.width != v.width || cpu_upload_tex_.height != v.height) {
                     destroy_texture(cpu_upload_tex_);
                     cpu_upload_tex_ = create_rgba8_texture(v.width, v.height, nullptr);
@@ -1148,10 +1160,10 @@ void D3D11Backend::render(const Scene& scene, Color clear_color, float dpi_scale
                     update_rgba8_texture(cpu_upload_tex_, 0, 0, v.width, v.height, v.rgba8_pixels, v.stride_bytes);
                     DrawParamsCB cb{};
                     fill_cb_clips(cb);
-                    cb.rect[0] = cmd.cpu_fb.bounds.x * dpi_scale;
-                    cb.rect[1] = cmd.cpu_fb.bounds.y * dpi_scale;
-                    cb.rect[2] = cmd.cpu_fb.bounds.w * dpi_scale;
-                    cb.rect[3] = cmd.cpu_fb.bounds.h * dpi_scale;
+                    cb.rect[0] = fb.bounds.x * dpi_scale;
+                    cb.rect[1] = fb.bounds.y * dpi_scale;
+                    cb.rect[2] = fb.bounds.w * dpi_scale;
+                    cb.rect[3] = fb.bounds.h * dpi_scale;
                     cb.uv_rect[2] = 1.0f;
                     cb.uv_rect[3] = 1.0f;
                     cb.bg_color[0] = cb.bg_color[1] = cb.bg_color[2] = cb.bg_color[3] = 1.0f;
@@ -1171,20 +1183,21 @@ void D3D11Backend::render(const Scene& scene, Color clear_color, float dpi_scale
                 break;
             }
             case PrimitiveKind::Line: {
-                float x0 = cmd.line.p0.x * dpi_scale, y0 = cmd.line.p0.y * dpi_scale;
-                float x1 = cmd.line.p1.x * dpi_scale, y1 = cmd.line.p1.y * dpi_scale;
-                float pad = cmd.line.thickness * dpi_scale + 2.0f;
+                const auto& ln = scene.line(cmd);
+                float x0 = ln.p0.x * dpi_scale, y0 = ln.p0.y * dpi_scale;
+                float x1 = ln.p1.x * dpi_scale, y1 = ln.p1.y * dpi_scale;
+                float pad = ln.thickness * dpi_scale + 2.0f;
                 float bx0 = std::min(x0, x1) - pad, by0 = std::min(y0, y1) - pad;
                 float bx1 = std::max(x0, x1) + pad, by1 = std::max(y0, y1) + pad;
                 DrawParamsCB cb{};
                 fill_cb_clips(cb);
                 cb.rect[0] = bx0; cb.rect[1] = by0; cb.rect[2] = bx1 - bx0; cb.rect[3] = by1 - by0;
                 cb.uv_rect[0] = x0; cb.uv_rect[1] = y0; cb.uv_rect[2] = x1; cb.uv_rect[3] = y1;
-                cb.bg_color[0] = cmd.line.color.r;
-                cb.bg_color[1] = cmd.line.color.g;
-                cb.bg_color[2] = cmd.line.color.b;
-                cb.bg_color[3] = cmd.line.color.a;
-                cb.misc[2] = cmd.line.thickness * dpi_scale;
+                cb.bg_color[0] = ln.color.r;
+                cb.bg_color[1] = ln.color.g;
+                cb.bg_color[2] = ln.color.b;
+                cb.bg_color[3] = ln.color.a;
+                cb.misc[2] = ln.thickness * dpi_scale;
                 update_cb(cb);
                 context_->VSSetShader(quad_vs_.Get(), nullptr, 0);
                 context_->PSSetShader(line_ps_.Get(), nullptr, 0);
@@ -1193,17 +1206,18 @@ void D3D11Backend::render(const Scene& scene, Color clear_color, float dpi_scale
                 break;
             }
             case PrimitiveKind::CustomGpuDraw: {
-                if (cmd.custom_draw) {
+                const auto& cd = scene.custom_draw(cmd);
+                if (cd.callback) {
                     Rect b_px{
-                        cmd.custom_bounds.x * dpi_scale, cmd.custom_bounds.y * dpi_scale,
-                        cmd.custom_bounds.w * dpi_scale, cmd.custom_bounds.h * dpi_scale
+                        cd.bounds.x * dpi_scale, cd.bounds.y * dpi_scale,
+                        cd.bounds.w * dpi_scale, cd.bounds.h * dpi_scale
                     };
                     Rect c_px{
                         static_cast<float>(cs.scissor.left), static_cast<float>(cs.scissor.top),
                         static_cast<float>(cs.scissor.right - cs.scissor.left),
                         static_cast<float>(cs.scissor.bottom - cs.scissor.top)
                     };
-                    cmd.custom_draw(*this, b_px, c_px);
+                    cd.callback(*this, b_px, c_px);
                     bind_ui_state(current_rtv);
                 }
                 break;

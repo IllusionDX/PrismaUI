@@ -1024,9 +1024,9 @@ TEST_CASE("ThorVG SVG and Lottie vector asset cache", "[gfx][vector][thorvg]") {
 
 
 
-TEST_CASE("Compact SceneCommand tagged union and CustomGpuDrawHandle zero-clone slice replay",
+TEST_CASE("32-byte indexed SceneCommand, deduplicated clip table and zero-clone slice replay",
           "[gfx][scene][memory]") {
-    CHECK(sizeof(SceneCommand) <= 256);
+    CHECK(sizeof(SceneCommand) == 32);
 
     SoftwareBackend backend;
     backend.resize(160, 120);
@@ -1052,10 +1052,18 @@ TEST_CASE("Compact SceneCommand tagged union and CustomGpuDrawHandle zero-clone 
 
     Scene rec_scene;
     rec_scene.clear({0, 0, 160, 120});
+    // Pushing and popping identical clip scopes must deduplicate into one SceneClip table entry.
+    for (int k = 0; k < 5; ++k) {
+        rec_scene.push_clip({4, 4, 140, 100}, Corners::all(6.0f));
+        rec_scene.pop_clip();
+    }
+    CHECK(rec_scene.clips().size() == 2);
+
     const size_t cmd_start = rec_scene.commands().size();
     const size_t vert_start = rec_scene.mesh_vertices().size();
     const size_t pre_start = rec_scene.pre_pass_callbacks().size();
 
+    rec_scene.push_clip({4, 4, 140, 100}, Corners::all(6.0f));
     rec_scene.push_layer(0.9f, {4, 4, 120, 90});
     ShadowPrimitive sp{};
     sp.bounds = {8, 8, 40, 24};
@@ -1085,15 +1093,18 @@ TEST_CASE("Compact SceneCommand tagged union and CustomGpuDrawHandle zero-clone 
         last_custom_bounds = b_px;
     });
     rec_scene.pop_layer();
+    rec_scene.pop_clip();
 
     RecordedSceneSlice slice = rec_scene.capture_slice(cmd_start, vert_start, pre_start, {4.0f, 4.0f});
     REQUIRE(slice.commands.size() == 10);
+    CHECK(slice.clips.size() == 1);
 
     const CustomGpuDrawCallback* orig_custom_ptr = nullptr;
     for (const SceneCommand& c : slice.commands) {
         if (c.kind == PrimitiveKind::CustomGpuDraw) {
-            REQUIRE(static_cast<bool>(c.custom_draw));
-            orig_custom_ptr = c.custom_draw.shared().get();
+            const auto& cd = slice.custom_draw(c);
+            REQUIRE(static_cast<bool>(cd.callback));
+            orig_custom_ptr = cd.callback.shared().get();
         }
     }
     REQUIRE(orig_custom_ptr != nullptr);
@@ -1105,17 +1116,22 @@ TEST_CASE("Compact SceneCommand tagged union and CustomGpuDrawHandle zero-clone 
 
     bool verified_custom = false;
     for (const SceneCommand& c : replay_scene.commands()) {
+        CHECK_NEAR(replay_scene.clip(c).scissor.x, 16.0f, 0.01f);
+        CHECK_NEAR(replay_scene.clip(c).scissor.y, 12.0f, 0.01f);
         if (c.kind == PrimitiveKind::CustomGpuDraw) {
-            CHECK(c.custom_draw.shared().get() == orig_custom_ptr);
-            CHECK_NEAR(c.custom_bounds.x, 48.0f, 0.01f);
-            CHECK_NEAR(c.custom_bounds.y, 60.0f, 0.01f);
+            const auto& cd = replay_scene.custom_draw(c);
+            CHECK(cd.callback.shared().get() == orig_custom_ptr);
+            CHECK_NEAR(cd.bounds.x, 48.0f, 0.01f);
+            CHECK_NEAR(cd.bounds.y, 60.0f, 0.01f);
             verified_custom = true;
         } else if (c.kind == PrimitiveKind::Line) {
-            CHECK_NEAR(c.line.p0.x, 20.0f, 0.01f);
-            CHECK_NEAR(c.line.p0.y, 48.0f, 0.01f);
+            const auto& ln = replay_scene.line(c);
+            CHECK_NEAR(ln.p0.x, 20.0f, 0.01f);
+            CHECK_NEAR(ln.p0.y, 48.0f, 0.01f);
         } else if (c.kind == PrimitiveKind::Quad) {
-            CHECK_NEAR(c.quad.bounds.x, 20.0f, 0.01f);
-            CHECK_NEAR(c.quad.bounds.y, 16.0f, 0.01f);
+            const auto& q = replay_scene.quad(c);
+            CHECK_NEAR(q.bounds.x, 20.0f, 0.01f);
+            CHECK_NEAR(q.bounds.y, 16.0f, 0.01f);
         }
     }
     CHECK(verified_custom);
@@ -1127,4 +1143,222 @@ TEST_CASE("Compact SceneCommand tagged union and CustomGpuDrawHandle zero-clone 
     CHECK_NEAR(last_custom_bounds.y, 60.0f, 0.01f);
 
     backend.destroy_texture(tex);
+}
+
+TEST_CASE("Scene draw-call coalescing collapses disjoint row ping-pong while preserving overlap Z-order",
+          "[gfx][scene][coalesce][vulkan]") {
+    // 1) CPU display-list coalescing verification on a 24-row abutting panel (Quad + 3 glyph TextureQuads/row)
+    {
+        SoftwareBackend backend;
+        backend.resize(240, 520);
+        const uint8_t white_px[16] = {
+            255, 255, 255, 255,  255, 255, 255, 255,
+            255, 255, 255, 255,  255, 255, 255, 255
+        };
+        TextureHandle atlas = backend.create_rgba8_texture(2, 2, white_px);
+        REQUIRE(atlas.valid());
+
+        Scene panel;
+        panel.clear({0, 0, 240, 520});
+        panel.push_clip({8, 8, 224, 480});
+        constexpr int kRows = 24;
+        for (int r = 0; r < kRows; ++r) {
+            const float y = 8.0f + static_cast<float>(r) * 20.0f;
+            QuadPrimitive row_bg{};
+            row_bg.bounds = {8.0f, y, 224.0f, 20.0f}; // edge-abutting rows [y, y+20]
+            row_bg.background = (r & 1) ? rgb(0x222632) : rgb(0x1B1E28);
+            row_bg.background_end = row_bg.background;
+            row_bg.snap_to_pixel = true;
+            panel.paint_quad(row_bg);
+
+            // Include a full-height 20px icon/glyph box touching the row bottom edge y + 20
+            panel.paint_texture({12.0f, y, 20.0f, 20.0f}, atlas, {0, 0, 1, 1}, true, rgb(0x60A5FA));
+            panel.paint_texture({38.0f, y + 4.0f, 60.0f, 12.0f}, atlas, {0, 0, 1, 1}, true, rgb(0xE2E8F0));
+            panel.paint_texture({104.0f, y + 4.0f, 48.0f, 12.0f}, atlas, {0, 0, 1, 1}, true, rgb(0x94A3B8));
+        }
+        panel.pop_clip();
+
+        REQUIRE(panel.commands().size() == static_cast<size_t>(kRows * 4));
+        SceneCoalesceScratch scratch;
+        std::vector<uint32_t> order;
+        panel.build_coalesced_indices(order, scratch);
+        REQUIRE(order.size() == static_cast<size_t>(kRows * 4));
+
+        // All 24 row Quads must appear in one contiguous prefix, followed by all 72 TextureQuads.
+        for (int i = 0; i < kRows; ++i) {
+            CHECK(panel.commands()[order[static_cast<size_t>(i)]].kind == PrimitiveKind::Quad);
+        }
+        for (int i = kRows; i < kRows * 4; ++i) {
+            CHECK(panel.commands()[order[static_cast<size_t>(i)]].kind == PrimitiveKind::TextureQuad);
+        }
+
+        // 2) Overlapping badge Quad + outset Shadow + PushLayer barriers must preserve strict painter's order
+        Scene overlap_sc;
+        overlap_sc.clear({0, 0, 200, 160});
+
+        QuadPrimitive base_q{};
+        base_q.bounds = {10, 10, 120, 40};
+        base_q.background = rgb(0x1D4ED8);
+        base_q.background_end = base_q.background;
+        overlap_sc.paint_quad(base_q); // idx 0
+
+        overlap_sc.paint_texture({20, 16, 80, 24}, atlas, {0, 0, 1, 1}, true, rgb(0xFFFFFF)); // idx 1
+
+        // Overlapping badge Quad painted ON TOP of idx 1 TextureQuad -> must NOT coalesce into idx 0!
+        QuadPrimitive badge_q{};
+        badge_q.bounds = {40, 18, 44, 20};
+        badge_q.background = rgb(0xDC2626);
+        badge_q.background_end = badge_q.background;
+        overlap_sc.paint_quad(badge_q); // idx 2
+
+        // Top glyph inside badge ON TOP of idx 2 badge Quad -> must NOT coalesce into idx 1!
+        overlap_sc.paint_texture({48, 22, 24, 12}, atlas, {0, 0, 1, 1}, true, rgb(0x22C55E)); // idx 3
+
+        // Outset drop shadow whose blur halo reaches upward over idx 3 -> must remain after idx 3!
+        ShadowPrimitive float_sh{};
+        float_sh.bounds = {46, 44, 60, 28};
+        float_sh.shadow = {{0, 0}, 12.0f, 2.0f, rgb(0x000000).with_alpha(0.7f), false};
+        overlap_sc.paint_shadow(float_sh); // idx 4
+
+        overlap_sc.build_coalesced_indices(order, scratch);
+        REQUIRE(order.size() == 5);
+        CHECK(order[0] == 0u);
+        CHECK(order[1] == 1u);
+        CHECK(order[2] == 2u);
+        CHECK(order[3] == 3u);
+        CHECK(order[4] == 4u);
+
+        backend.destroy_texture(atlas);
+    }
+
+    // 3) Headless Vulkan 1.1 instanced QuadInstance / TexInstance execution, 2*N -> 2 draw-call collapse,
+    //    and pixel-exact verification against SoftwareBackend (when a Vulkan ICD is available).
+#if (defined(_WIN32) || defined(__linux__)) && !defined(__SANITIZE_ADDRESS__)
+    {
+        VulkanBackend vk;
+        if (vk.initialize_headless(160, 200)) {
+            SoftwareBackend sw;
+            sw.resize(160, 200);
+
+            const uint8_t white_px[16] = {
+                255, 255, 255, 255,  255, 255, 255, 255,
+                255, 255, 255, 255,  255, 255, 255, 255
+            };
+            TextureHandle vk_atlas = vk.create_rgba8_texture(2, 2, white_px);
+            TextureHandle sw_atlas = sw.create_rgba8_texture(2, 2, white_px);
+            REQUIRE(vk_atlas.valid());
+            REQUIRE(sw_atlas.valid());
+
+            auto build_list_scene = [](TextureHandle atlas_tex) {
+                Scene sc;
+                sc.clear({0, 0, 160, 200});
+                for (int r = 0; r < 8; ++r) {
+                    const float y = 8.0f + static_cast<float>(r) * 20.0f;
+                    QuadPrimitive bg{};
+                    bg.bounds = {8.0f, y, 144.0f, 18.0f};
+                    bg.background = (r & 1) ? rgb(0x334155) : rgb(0x1E293B);
+                    bg.background_end = bg.background;
+                    bg.snap_to_pixel = true;
+                    sc.paint_quad(bg);
+
+                    sc.paint_texture({16.0f, y + 4.0f, 40.0f, 10.0f}, atlas_tex, {0, 0, 1, 1}, true, rgb(0xF8FAFC));
+                    sc.paint_texture({64.0f, y + 4.0f, 32.0f, 10.0f}, atlas_tex, {0, 0, 1, 1}, true, rgb(0x38BDF8));
+                }
+                return sc;
+            };
+
+            Scene vk_list = build_list_scene(vk_atlas);
+            Scene sw_list = build_list_scene(sw_atlas);
+
+            // Render multiple frames to exercise persistent Vulkan scratch buffer reuse with 0 regressions
+            vk.render(vk_list, rgb(0x0F172A), 1.0f);
+            CHECK(vk.present(false).ok());
+            vk.render(vk_list, rgb(0x0F172A), 1.0f);
+            CHECK(vk.present(false).ok());
+
+            // 8 alternating rows (8 Quads + 16 TextureQuads = 24 primitives) collapse into 2 instanced draws!
+            CHECK(vk.last_draw_call_count() == 2u);
+
+            sw.invalidate_all();
+            sw.render(sw_list, rgb(0x0F172A), 1.0f);
+
+            std::vector<uint8_t> vk_rgba;
+            REQUIRE(vk.readback_rgba8(vk_rgba));
+            REQUIRE(vk_rgba.size() == 160u * 200u * 4u);
+
+            auto check_vk_matches_sw = [&](int x, int y, int tol = 3) {
+                const size_t off = (static_cast<size_t>(y) * 160u + static_cast<size_t>(x)) * 4u;
+                const uint32_t sw_px = sw.pixel_bgra(x, y);
+                const int sw_r = static_cast<int>((sw_px >> 16) & 0xFFu);
+                const int sw_g = static_cast<int>((sw_px >> 8) & 0xFFu);
+                const int sw_b = static_cast<int>(sw_px & 0xFFu);
+                CHECK(std::abs(static_cast<int>(vk_rgba[off + 0]) - sw_r) <= tol);
+                CHECK(std::abs(static_cast<int>(vk_rgba[off + 1]) - sw_g) <= tol);
+                CHECK(std::abs(static_cast<int>(vk_rgba[off + 2]) - sw_b) <= tol);
+            };
+
+            for (int r = 0; r < 8; ++r) {
+                const int y_mid = 8 + r * 20 + 9;
+                check_vk_matches_sw(120, y_mid); // Row background Quad
+                check_vk_matches_sw(24, y_mid);  // First glyph TextureQuad
+                check_vk_matches_sw(72, y_mid);  // Second glyph TextureQuad
+            }
+
+            // Now verify overlapping Z-order stack (Quad -> TextureQuad -> overlapping Quad -> top TextureQuad)
+            auto build_overlap_scene = [](TextureHandle atlas_tex) {
+                Scene sc;
+                sc.clear({0, 0, 160, 200});
+                QuadPrimitive q0{};
+                q0.bounds = {16, 16, 128, 80};
+                q0.background = rgb(0x1D4ED8);
+                q0.background_end = q0.background;
+                sc.paint_quad(q0);
+
+                sc.paint_texture({28, 28, 100, 56}, atlas_tex, {0, 0, 1, 1}, true, rgb(0xFACC15));
+
+                QuadPrimitive badge{};
+                badge.bounds = {48, 40, 64, 36};
+                badge.background = rgb(0xDC2626);
+                badge.background_end = badge.background;
+                sc.paint_quad(badge);
+
+                sc.paint_texture({64, 48, 32, 20}, atlas_tex, {0, 0, 1, 1}, true, rgb(0x22C55E));
+                return sc;
+            };
+
+            Scene vk_ov = build_overlap_scene(vk_atlas);
+            Scene sw_ov = build_overlap_scene(sw_atlas);
+            vk.render(vk_ov, rgb(0x0F172A), 1.0f);
+            CHECK(vk.present(false).ok());
+            CHECK(vk.last_draw_call_count() == 4u);
+
+            sw.invalidate_all();
+            sw.render(sw_ov, rgb(0x0F172A), 1.0f);
+            REQUIRE(vk.readback_rgba8(vk_rgba));
+
+            check_vk_matches_sw(20, 20); // Blue base Quad
+            check_vk_matches_sw(34, 34); // Yellow TextureQuad over base Quad
+            check_vk_matches_sw(54, 54); // Red badge Quad over yellow TextureQuad
+            check_vk_matches_sw(72, 56); // Green top TextureQuad over red badge Quad
+
+            // Verify instanced 4-corner rotated paint_texture_quad diamond on headless Vulkan 1.1
+            Scene vk_rot;
+            vk_rot.clear({0, 0, 160, 200});
+            const Vec2 diamond[4] = {{80.0f, 120.0f}, {110.0f, 150.0f}, {80.0f, 180.0f}, {50.0f, 150.0f}};
+            vk_rot.paint_texture_quad(diamond, vk_atlas, {0, 0, 1, 1}, true, rgb(0xE879F9));
+            vk.render(vk_rot, rgb(0x0F172A), 1.0f);
+            CHECK(vk.present(false).ok());
+            CHECK(vk.last_draw_call_count() == 1u);
+            REQUIRE(vk.readback_rgba8(vk_rgba));
+            const size_t center_off = (150u * 160u + 80u) * 4u;
+            const size_t corner_off = (122u * 160u + 52u) * 4u;
+            CHECK(vk_rgba[center_off + 0] > 220); // Diamond interior tinted #E879F9
+            CHECK(vk_rgba[center_off + 2] > 230);
+            CHECK(vk_rgba[corner_off + 0] < 30);  // Outside rotated diamond stays background #0F172A
+
+            vk.destroy_texture(vk_atlas);
+            sw.destroy_texture(sw_atlas);
+        }
+    }
+#endif
 }

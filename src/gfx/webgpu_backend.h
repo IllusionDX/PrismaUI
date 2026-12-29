@@ -119,6 +119,13 @@ private:
     WGPURenderPipeline msdf_pipeline_ = nullptr;
     WGPURenderPipeline line_pipeline_ = nullptr;
 
+    std::vector<QuadVertex> qverts_scratch_;
+    std::vector<TexVertex> tverts_scratch_;
+    std::vector<float> lverts_scratch_;
+    std::vector<uint8_t> uniform_staging_scratch_;
+    std::vector<uint32_t> cmd_order_;
+    SceneCoalesceScratch coalesce_scratch_;
+
     uint64_t next_tex_id_ = 1;
     std::unordered_map<uint64_t, GpuTextureEntry> textures_;
     TextureHandle cpu_upload_tex_{};

@@ -703,7 +703,8 @@ void GL3Backend::render(const Scene& scene, Color clear_color, float dpi_scale) 
     ClipStatePx t_cs{};
     ClipStatePx m_cs{};
     GLuint t_id = 0; bool t_nearest = false; bool t_msdf = false;
-    std::vector<ActiveLayer> active_layers;
+    active_layers_scratch_.clear();
+    auto& active_layers = active_layers_scratch_;
 
     auto flush_all = [&]() {
         flush_quad_batch(q_cs);
@@ -711,15 +712,36 @@ void GL3Backend::render(const Scene& scene, Color clear_color, float dpi_scale) 
         flush_mesh_batch(m_cs);
     };
 
-    const auto& scene_mesh = scene.mesh_vertices();
+    const auto& scene_clips = scene.clips();
+    scaled_clips_.resize(scene_clips.size());
+    for (size_t i = 0; i < scene_clips.size(); ++i) {
+        const SceneClip& sc = scene_clips[i];
+        ClipStatePx& cs = scaled_clips_[i];
+        cs.scissor = {sc.scissor.x * dpi_scale, sc.scissor.y * dpi_scale, sc.scissor.w * dpi_scale, sc.scissor.h * dpi_scale};
+        cs.r0_rect = {sc.clip_rect.x * dpi_scale, sc.clip_rect.y * dpi_scale, sc.clip_rect.w * dpi_scale, sc.clip_rect.h * dpi_scale};
+        cs.r0_radii = {sc.clip_radii.tl * dpi_scale, sc.clip_radii.tr * dpi_scale, sc.clip_radii.br * dpi_scale, sc.clip_radii.bl * dpi_scale};
+        cs.r1_rect = {sc.outer_clip_rect.x * dpi_scale, sc.outer_clip_rect.y * dpi_scale, sc.outer_clip_rect.w * dpi_scale, sc.outer_clip_rect.h * dpi_scale};
+        cs.r1_radii = {sc.outer_clip_radii.tl * dpi_scale, sc.outer_clip_radii.tr * dpi_scale, sc.outer_clip_radii.br * dpi_scale, sc.outer_clip_radii.bl * dpi_scale};
+    }
 
-    for (const auto& cmd : scene.commands()) {
-        ClipStatePx cs{};
-        cs.scissor = {cmd.clip.x * dpi_scale, cmd.clip.y * dpi_scale, cmd.clip.w * dpi_scale, cmd.clip.h * dpi_scale};
-        cs.r0_rect = {cmd.clip_rect.x * dpi_scale, cmd.clip_rect.y * dpi_scale, cmd.clip_rect.w * dpi_scale, cmd.clip_rect.h * dpi_scale};
-        cs.r0_radii = {cmd.clip_radii.tl * dpi_scale, cmd.clip_radii.tr * dpi_scale, cmd.clip_radii.br * dpi_scale, cmd.clip_radii.bl * dpi_scale};
-        cs.r1_rect = {cmd.outer_clip_rect.x * dpi_scale, cmd.outer_clip_rect.y * dpi_scale, cmd.outer_clip_rect.w * dpi_scale, cmd.outer_clip_rect.h * dpi_scale};
-        cs.r1_radii = {cmd.outer_clip_radii.tl * dpi_scale, cmd.outer_clip_radii.tr * dpi_scale, cmd.outer_clip_radii.br * dpi_scale, cmd.outer_clip_radii.bl * dpi_scale};
+    uint64_t cached_tex_id = 0;
+    const GpuTextureEntry* cached_tex_entry = nullptr;
+    auto lookup_texture = [&](uint64_t id) -> const GpuTextureEntry* {
+        if (id == cached_tex_id && cached_tex_entry) return cached_tex_entry;
+        auto it = textures_.find(id);
+        if (it == textures_.end()) return nullptr;
+        cached_tex_id = id;
+        cached_tex_entry = &it->second;
+        return cached_tex_entry;
+    };
+
+    const auto& raw_cmds = scene.commands();
+    const auto& scene_mesh = scene.mesh_vertices();
+    scene.build_coalesced_indices(cmd_order_, coalesce_scratch_);
+
+    for (uint32_t cmd_idx : cmd_order_) {
+        const SceneCommand& cmd = raw_cmds[cmd_idx];
+        const ClipStatePx& cs = scaled_clips_[cmd.clip_id];
 
         if (cmd.kind == PrimitiveKind::PushLayer) {
             flush_all();
@@ -731,7 +753,7 @@ void GL3Backend::render(const Scene& scene, Color clear_color, float dpi_scale) 
                 glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
                 glClear(GL_COLOR_BUFFER_BIT);
                 bind_ui_state();
-                active_layers.push_back({slot, std::clamp(cmd.layer.opacity, 0.0f, 1.0f), cs, true});
+                active_layers.push_back({slot, std::clamp(cmd.layer_opacity, 0.0f, 1.0f), cs, true});
             } else {
                 active_layers.push_back({0, 0.0f, cs, false});
             }
@@ -774,7 +796,7 @@ void GL3Backend::render(const Scene& scene, Color clear_color, float dpi_scale) 
             q_cs = cs;
 
             if (cmd.kind == PrimitiveKind::Shadow) {
-                const auto& sp = cmd.shadow;
+                const auto& sp = scene.shadow(cmd);
                 float blur_px = std::max(0.0f, sp.shadow.blur * dpi_scale);
                 float spread_px = sp.shadow.spread * dpi_scale;
                 float bg0[4] = {sp.shadow.color.r, sp.shadow.color.g, sp.shadow.color.b, sp.shadow.color.a};
@@ -814,7 +836,7 @@ void GL3Backend::render(const Scene& scene, Color clear_color, float dpi_scale) 
                     emit_quad_verts(rect, inner, bg0, zero4, zero4, radii, params);
                 }
             } else {
-                const auto& q = cmd.quad;
+                const auto& q = scene.quad(cmd);
                 float x0 = q.bounds.x * dpi_scale, y0 = q.bounds.y * dpi_scale;
                 float x1 = q.bounds.right() * dpi_scale, y1 = q.bounds.bottom() * dpi_scale;
                 if (q.snap_to_pixel) { x0 = std::round(x0); y0 = std::round(y0); x1 = std::round(x1); y1 = std::round(y1); }
@@ -842,12 +864,12 @@ void GL3Backend::render(const Scene& scene, Color clear_color, float dpi_scale) 
             if (!quad_verts_.empty()) flush_quad_batch(q_cs);
             if (!mesh_verts_.empty()) flush_mesh_batch(m_cs);
             const bool is_msdf = (cmd.kind == PrimitiveKind::MsdfIcon);
-            const TextureHandle& th = is_msdf ? cmd.msdf_icon.texture : cmd.tex_quad.texture;
+            const TextureHandle& th = is_msdf ? scene.msdf_icon(cmd).texture : scene.tex_quad(cmd).texture;
             if (!owns_texture(th)) continue;
-            auto it = textures_.find(th.id);
-            if (it == textures_.end() || it->second.gl_id == 0) continue;
-            GLuint gl_tex = it->second.gl_id;
-            const bool nearest = is_msdf ? false : cmd.tex_quad.nearest_filter;
+            const GpuTextureEntry* te = lookup_texture(th.id);
+            if (!te || te->gl_id == 0) continue;
+            GLuint gl_tex = te->gl_id;
+            const bool nearest = is_msdf ? false : scene.tex_quad(cmd).nearest_filter;
 
             if (!tex_verts_.empty() &&
                 (gl_tex != t_id || nearest != t_nearest || is_msdf != t_msdf || !clip_equal(t_cs, cs))) {
@@ -857,7 +879,7 @@ void GL3Backend::render(const Scene& scene, Color clear_color, float dpi_scale) 
             t_id = gl_tex; t_nearest = nearest; t_msdf = is_msdf;
 
             if (is_msdf) {
-                const auto& m = cmd.msdf_icon;
+                const auto& m = scene.msdf_icon(cmd);
                 float tint[4] = {m.tint.r, m.tint.g, m.tint.b, m.tint.a};
                 float params[4] = {m.px_range, static_cast<float>(std::max(1, m.texture.width)),
                                    static_cast<float>(std::max(1, m.texture.height)), 1.0f};
@@ -865,7 +887,7 @@ void GL3Backend::render(const Scene& scene, Color clear_color, float dpi_scale) 
                                m.bounds.w * dpi_scale, m.bounds.h * dpi_scale,
                                m.uv_rect.x, m.uv_rect.y, m.uv_rect.right(), m.uv_rect.bottom(), tint, params);
             } else {
-                const auto& t = cmd.tex_quad;
+                const auto& t = scene.tex_quad(cmd);
                 float tint[4] = {t.tint.r, t.tint.g, t.tint.b, t.tint.a};
                 float mode = (t.alpha_mode == AlphaMode::Premultiplied) ? 2.0f : 0.0f;
                 float params[4] = {0, 0, 0, mode};
@@ -883,8 +905,8 @@ void GL3Backend::render(const Scene& scene, Color clear_color, float dpi_scale) 
                 flush_mesh_batch(m_cs);
             }
             m_cs = cs;
-            const uint32_t first = cmd.mesh.first_vertex;
-            const uint32_t cnt = cmd.mesh.vertex_count;
+            const uint32_t first = cmd.payload_index;
+            const uint32_t cnt = cmd.vertex_count;
             if (static_cast<size_t>(first) + static_cast<size_t>(cnt) <= scene_mesh.size()) {
                 for (uint32_t i = 0; i < cnt; ++i) {
                     const PathVertex& pv = scene_mesh[first + i];
@@ -899,30 +921,34 @@ void GL3Backend::render(const Scene& scene, Color clear_color, float dpi_scale) 
 
         switch (cmd.kind) {
             case PrimitiveKind::CpuFramebuffer: {
-                const auto& v = cmd.cpu_fb.view;
+                const auto& fb = scene.cpu_fb(cmd);
+                const auto& v = fb.view;
                 if (!cpu_upload_tex_.valid() || cpu_upload_tex_.width != v.width || cpu_upload_tex_.height != v.height) {
                     destroy_texture(cpu_upload_tex_);
                     cpu_upload_tex_ = create_rgba8_texture(v.width, v.height, nullptr);
+                    cached_tex_id = 0;
+                    cached_tex_entry = nullptr;
                 }
                 if (cpu_upload_tex_.valid()) {
                     update_rgba8_texture(cpu_upload_tex_, 0, 0, v.width, v.height, v.rgba8_pixels, v.stride_bytes);
-                    auto it = textures_.find(cpu_upload_tex_.id);
-                    if (it != textures_.end()) {
+                    const GpuTextureEntry* te = lookup_texture(cpu_upload_tex_.id);
+                    if (te) {
                         float tint[4] = {1, 1, 1, 1};
                         float mode = (v.alpha_mode == AlphaMode::Premultiplied) ? 2.0f : 0.0f;
                         float params[4] = {0, 0, 0, mode};
-                        emit_tex_verts(cmd.cpu_fb.bounds.x * dpi_scale, cmd.cpu_fb.bounds.y * dpi_scale,
-                                       cmd.cpu_fb.bounds.w * dpi_scale, cmd.cpu_fb.bounds.h * dpi_scale,
+                        emit_tex_verts(fb.bounds.x * dpi_scale, fb.bounds.y * dpi_scale,
+                                       fb.bounds.w * dpi_scale, fb.bounds.h * dpi_scale,
                                        0, 0, 1, 1, tint, params);
-                        flush_tex_batch(cs, it->second.gl_id, false, false);
+                        flush_tex_batch(cs, te->gl_id, false, false);
                     }
                 }
                 break;
             }
             case PrimitiveKind::Line: {
-                float x0 = cmd.line.p0.x * dpi_scale, y0 = cmd.line.p0.y * dpi_scale;
-                float x1 = cmd.line.p1.x * dpi_scale, y1 = cmd.line.p1.y * dpi_scale;
-                float pad = cmd.line.thickness * dpi_scale + 2.0f;
+                const auto& ln = scene.line(cmd);
+                float x0 = ln.p0.x * dpi_scale, y0 = ln.p0.y * dpi_scale;
+                float x1 = ln.p1.x * dpi_scale, y1 = ln.p1.y * dpi_scale;
+                float pad = ln.thickness * dpi_scale + 2.0f;
                 float bx0 = std::min(x0, x1) - pad, by0 = std::min(y0, y1) - pad;
                 float bx1 = std::max(x0, x1) + pad, by1 = std::max(y0, y1) + pad;
                 float verts[12] = {bx0, by0, bx1, by0, bx0, by1, bx1, by0, bx1, by1, bx0, by1};
@@ -941,8 +967,8 @@ void GL3Backend::render(const Scene& scene, Color clear_color, float dpi_scale) 
                 gl_->glUniform4f(u_line_outer_rect_, cs.r1_rect.x, cs.r1_rect.y, cs.r1_rect.w, cs.r1_rect.h);
                 gl_->glUniform4f(u_line_outer_radii_, cs.r1_radii.tr, cs.r1_radii.br, cs.r1_radii.tl, cs.r1_radii.bl);
                 gl_->glUniform4f(u_line_seg_, x0, y0, x1, y1);
-                gl_->glUniform4f(u_line_color_, cmd.line.color.r, cmd.line.color.g, cmd.line.color.b, cmd.line.color.a);
-                gl_->glUniform1f(u_line_thickness_, cmd.line.thickness * dpi_scale);
+                gl_->glUniform4f(u_line_color_, ln.color.r, ln.color.g, ln.color.b, ln.color.a);
+                gl_->glUniform1f(u_line_thickness_, ln.thickness * dpi_scale);
                 gl_->glBindVertexArray(line_vao_);
                 gl_->glBindBuffer(kGL_ARRAY_BUFFER, line_vbo_);
                 gl_->glBufferData(kGL_ARRAY_BUFFER, sizeof(verts), verts, kGL_STREAM_DRAW);
@@ -951,10 +977,11 @@ void GL3Backend::render(const Scene& scene, Color clear_color, float dpi_scale) 
                 break;
             }
             case PrimitiveKind::CustomGpuDraw: {
-                if (cmd.custom_draw) {
-                    Rect b_px{cmd.custom_bounds.x * dpi_scale, cmd.custom_bounds.y * dpi_scale,
-                              cmd.custom_bounds.w * dpi_scale, cmd.custom_bounds.h * dpi_scale};
-                    cmd.custom_draw(*this, b_px, cs.scissor);
+                const auto& cd = scene.custom_draw(cmd);
+                if (cd.callback) {
+                    Rect b_px{cd.bounds.x * dpi_scale, cd.bounds.y * dpi_scale,
+                              cd.bounds.w * dpi_scale, cd.bounds.h * dpi_scale};
+                    cd.callback(*this, b_px, cs.scissor);
                     if (gl_->has_fbo()) {
                         GLuint cur_fbo = 0;
                         for (auto it = active_layers.rbegin(); it != active_layers.rend(); ++it) {

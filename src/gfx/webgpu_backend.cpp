@@ -619,9 +619,14 @@ void WebGPUBackend::render(const Scene& scene, Color clear_color, float dpi_scal
     WGPUTextureView backbuffer = wgpuSwapChainGetCurrentTextureView(swapchain_);
     if (!backbuffer) return;
 
-    std::vector<QuadVertex> qverts;
-    std::vector<TexVertex> tverts;
-    std::vector<float> lverts;
+    auto& qverts = qverts_scratch_;
+    auto& tverts = tverts_scratch_;
+    auto& lverts = lverts_scratch_;
+    auto& uniform_staging = uniform_staging_scratch_;
+    qverts.clear();
+    tverts.clear();
+    lverts.clear();
+    uniform_staging.clear();
 
     struct DrawOp {
         enum Kind { Quad, Tex, Msdf, Line, Custom } kind;
@@ -635,7 +640,6 @@ void WebGPUBackend::render(const Scene& scene, Color clear_color, float dpi_scal
         Rect custom_bounds_px{};
     };
     std::vector<DrawOp> ops;
-    std::vector<uint8_t> uniform_staging;
 
     auto push_uniform_slot = [&](const ClipStatePx& cs, const float* seg, const float* col, float thick) -> uint32_t {
         uint32_t slot = static_cast<uint32_t>(uniform_staging.size() / kUniformStride);
@@ -658,20 +662,43 @@ void WebGPUBackend::render(const Scene& scene, Color clear_color, float dpi_scal
         return slot;
     };
 
-    for (const auto& cmd : scene.commands()) {
-        ClipStatePx cs{};
-        cs.scissor = {cmd.clip.x * dpi_scale, cmd.clip.y * dpi_scale, cmd.clip.w * dpi_scale, cmd.clip.h * dpi_scale};
+    const auto& scene_clips = scene.clips();
+    std::vector<ClipStatePx> scaled_clips(scene_clips.size());
+    for (size_t i = 0; i < scene_clips.size(); ++i) {
+        const SceneClip& sc = scene_clips[i];
+        ClipStatePx& cs = scaled_clips[i];
+        cs.scissor = {sc.scissor.x * dpi_scale, sc.scissor.y * dpi_scale, sc.scissor.w * dpi_scale, sc.scissor.h * dpi_scale};
+        cs.r0_rect = {sc.clip_rect.x * dpi_scale, sc.clip_rect.y * dpi_scale, sc.clip_rect.w * dpi_scale, sc.clip_rect.h * dpi_scale};
+        cs.r0_radii = {sc.clip_radii.tl * dpi_scale, sc.clip_radii.tr * dpi_scale, sc.clip_radii.br * dpi_scale, sc.clip_radii.bl * dpi_scale};
+        cs.r1_rect = {sc.outer_clip_rect.x * dpi_scale, sc.outer_clip_rect.y * dpi_scale, sc.outer_clip_rect.w * dpi_scale, sc.outer_clip_rect.h * dpi_scale};
+        cs.r1_radii = {sc.outer_clip_radii.tl * dpi_scale, sc.outer_clip_radii.tr * dpi_scale, sc.outer_clip_radii.br * dpi_scale, sc.outer_clip_radii.bl * dpi_scale};
+    }
+
+    uint64_t cached_tex_id = 0;
+    const GpuTextureEntry* cached_tex_entry = nullptr;
+    auto lookup_texture = [&](uint64_t id) -> const GpuTextureEntry* {
+        if (id == cached_tex_id && cached_tex_entry) return cached_tex_entry;
+        auto it = textures_.find(id);
+        if (it == textures_.end()) return nullptr;
+        cached_tex_id = id;
+        cached_tex_entry = &it->second;
+        return cached_tex_entry;
+    };
+
+    const auto& raw_cmds = scene.commands();
+    scene.build_coalesced_indices(cmd_order_, coalesce_scratch_);
+    ops.reserve(cmd_order_.size());
+
+    for (uint32_t cmd_idx : cmd_order_) {
+        const SceneCommand& cmd = raw_cmds[cmd_idx];
+        const ClipStatePx& cs = scaled_clips[cmd.clip_id];
         if (cs.scissor.empty()) continue;
-        cs.r0_rect = {cmd.clip_rect.x * dpi_scale, cmd.clip_rect.y * dpi_scale, cmd.clip_rect.w * dpi_scale, cmd.clip_rect.h * dpi_scale};
-        cs.r0_radii = {cmd.clip_radii.tl * dpi_scale, cmd.clip_radii.tr * dpi_scale, cmd.clip_radii.br * dpi_scale, cmd.clip_radii.bl * dpi_scale};
-        cs.r1_rect = {cmd.outer_clip_rect.x * dpi_scale, cmd.outer_clip_rect.y * dpi_scale, cmd.outer_clip_rect.w * dpi_scale, cmd.outer_clip_rect.h * dpi_scale};
-        cs.r1_radii = {cmd.outer_clip_radii.tl * dpi_scale, cmd.outer_clip_radii.tr * dpi_scale, cmd.outer_clip_radii.br * dpi_scale, cmd.outer_clip_radii.bl * dpi_scale};
 
         if (cmd.kind == PrimitiveKind::Quad || cmd.kind == PrimitiveKind::Shadow) {
             uint32_t start = static_cast<uint32_t>(qverts.size());
             float rect[4]{}, inner[4]{}, bg0[4]{}, bg1[4]{}, border[4]{}, rad[4]{}, prm[4]{};
             if (cmd.kind == PrimitiveKind::Quad) {
-                const auto& q = cmd.quad;
+                const auto& q = scene.quad(cmd);
                 float x = q.bounds.x * dpi_scale, y = q.bounds.y * dpi_scale;
                 float w = q.bounds.w * dpi_scale, h = q.bounds.h * dpi_scale;
                 if (q.snap_to_pixel) {
@@ -698,7 +725,7 @@ void WebGPUBackend::render(const Scene& scene, Color clear_color, float dpi_scal
                 }
                 prm[3] = static_cast<float>(q.gradient);
             } else {
-                const auto& s = cmd.shadow;
+                const auto& s = scene.shadow(cmd);
                 float blur = std::max(0.0f, s.shadow.blur * dpi_scale);
                 float spread = s.shadow.spread * dpi_scale;
                 bg0[0] = s.shadow.color.r; bg0[1] = s.shadow.color.g; bg0[2] = s.shadow.color.b; bg0[3] = s.shadow.color.a;
@@ -753,21 +780,22 @@ void WebGPUBackend::render(const Scene& scene, Color clear_color, float dpi_scal
             }
         } else if (cmd.kind == PrimitiveKind::TextureQuad || cmd.kind == PrimitiveKind::MsdfIcon) {
             bool is_msdf = (cmd.kind == PrimitiveKind::MsdfIcon);
-            const TextureHandle& th = is_msdf ? cmd.msdf_icon.texture : cmd.tex_quad.texture;
+            const TextureHandle& th = is_msdf ? scene.msdf_icon(cmd).texture : scene.tex_quad(cmd).texture;
             if (!owns_texture(th)) continue;
-            auto it = textures_.find(th.id);
-            if (it == textures_.end()) continue;
+            const GpuTextureEntry* te = lookup_texture(th.id);
+            if (!te) continue;
             uint32_t start = static_cast<uint32_t>(tverts.size());
-            float x = (is_msdf ? cmd.msdf_icon.bounds.x : cmd.tex_quad.bounds.x) * dpi_scale;
-            float y = (is_msdf ? cmd.msdf_icon.bounds.y : cmd.tex_quad.bounds.y) * dpi_scale;
-            float w = (is_msdf ? cmd.msdf_icon.bounds.w : cmd.tex_quad.bounds.w) * dpi_scale;
-            float h = (is_msdf ? cmd.msdf_icon.bounds.h : cmd.tex_quad.bounds.h) * dpi_scale;
-            Rect uvr = is_msdf ? cmd.msdf_icon.uv_rect : cmd.tex_quad.uv_rect;
-            Color tc = is_msdf ? cmd.msdf_icon.tint : cmd.tex_quad.tint;
+            Rect b_dip = is_msdf ? scene.msdf_icon(cmd).bounds : scene.tex_quad(cmd).bounds;
+            float x = b_dip.x * dpi_scale;
+            float y = b_dip.y * dpi_scale;
+            float w = b_dip.w * dpi_scale;
+            float h = b_dip.h * dpi_scale;
+            Rect uvr = is_msdf ? scene.msdf_icon(cmd).uv_rect : scene.tex_quad(cmd).uv_rect;
+            Color tc = is_msdf ? scene.msdf_icon(cmd).tint : scene.tex_quad(cmd).tint;
             float tint[4] = {tc.r, tc.g, tc.b, tc.a};
-            float mode = is_msdf ? 1.0f : (cmd.tex_quad.alpha_mode == AlphaMode::Premultiplied ? 2.0f : 0.0f);
-            float prm[4] = {is_msdf ? cmd.msdf_icon.px_range : 0.0f,
-                            static_cast<float>(it->second.width), static_cast<float>(it->second.height),
+            float mode = is_msdf ? 1.0f : (scene.tex_quad(cmd).alpha_mode == AlphaMode::Premultiplied ? 2.0f : 0.0f);
+            float prm[4] = {is_msdf ? scene.msdf_icon(cmd).px_range : 0.0f,
+                            static_cast<float>(te->width), static_cast<float>(te->height),
                             mode};
             const float xy[6][2] = {{x, y}, {x + w, y}, {x, y + h}, {x + w, y}, {x + w, y + h}, {x, y + h}};
             const float uv[6][2] = {{uvr.x, uvr.y}, {uvr.right(), uvr.y}, {uvr.x, uvr.bottom()},
@@ -780,7 +808,7 @@ void WebGPUBackend::render(const Scene& scene, Color clear_color, float dpi_scal
                 std::memcpy(v.params, prm, sizeof(prm));
                 tverts.push_back(v);
             }
-            bool near = is_msdf ? false : cmd.tex_quad.nearest_filter;
+            bool near = is_msdf ? false : scene.tex_quad(cmd).nearest_filter;
             DrawOp::Kind k = is_msdf ? DrawOp::Msdf : DrawOp::Tex;
             if (!ops.empty() && ops.back().kind == k && ops.back().tex_id == th.id &&
                 ops.back().nearest == near && clip_eq(ops.back().clip, cs)) {
@@ -790,17 +818,20 @@ void WebGPUBackend::render(const Scene& scene, Color clear_color, float dpi_scal
                 ops.push_back({k, start, 6, slot, cs, th.id, near, {}, {}});
             }
         } else if (cmd.kind == PrimitiveKind::CpuFramebuffer) {
-            const auto& v = cmd.cpu_fb.view;
+            const auto& fb = scene.cpu_fb(cmd);
+            const auto& v = fb.view;
             if (!v.valid()) continue;
             if (!cpu_upload_tex_.valid() || cpu_upload_tex_.width != v.width || cpu_upload_tex_.height != v.height) {
                 destroy_texture(cpu_upload_tex_);
                 cpu_upload_tex_ = create_rgba8_texture(v.width, v.height, nullptr);
+                cached_tex_id = 0;
+                cached_tex_entry = nullptr;
             }
             if (!cpu_upload_tex_.valid()) continue;
             update_rgba8_texture(cpu_upload_tex_, 0, 0, v.width, v.height, v.rgba8_pixels, v.stride_bytes);
             uint32_t start = static_cast<uint32_t>(tverts.size());
-            float x = cmd.cpu_fb.bounds.x * dpi_scale, y = cmd.cpu_fb.bounds.y * dpi_scale;
-            float w = cmd.cpu_fb.bounds.w * dpi_scale, h = cmd.cpu_fb.bounds.h * dpi_scale;
+            float x = fb.bounds.x * dpi_scale, y = fb.bounds.y * dpi_scale;
+            float w = fb.bounds.w * dpi_scale, h = fb.bounds.h * dpi_scale;
             float tint[4] = {1, 1, 1, 1};
             float mode = (v.alpha_mode == AlphaMode::Premultiplied) ? 2.0f : 0.0f;
             float prm[4] = {0, 0, 0, mode};
@@ -817,23 +848,27 @@ void WebGPUBackend::render(const Scene& scene, Color clear_color, float dpi_scal
             uint32_t slot = push_uniform_slot(cs, nullptr, nullptr, 0.0f);
             ops.push_back({DrawOp::Tex, start, 6, slot, cs, cpu_upload_tex_.id, false, {}, {}});
         } else if (cmd.kind == PrimitiveKind::Line) {
+            const auto& ln = scene.line(cmd);
             uint32_t start = static_cast<uint32_t>(lverts.size() / 2);
-            float ax = cmd.line.p0.x * dpi_scale, ay = cmd.line.p0.y * dpi_scale;
-            float bx = cmd.line.p1.x * dpi_scale, by = cmd.line.p1.y * dpi_scale;
-            float thick = std::max(1.0f, cmd.line.thickness * dpi_scale);
+            float ax = ln.p0.x * dpi_scale, ay = ln.p0.y * dpi_scale;
+            float bx = ln.p1.x * dpi_scale, by = ln.p1.y * dpi_scale;
+            float thick = std::max(1.0f, ln.thickness * dpi_scale);
             float pad = thick + 2.0f;
             float x0 = std::min(ax, bx) - pad, y0 = std::min(ay, by) - pad;
             float x1 = std::max(ax, bx) + pad, y1 = std::max(ay, by) + pad;
             const float v12[12] = {x0, y0, x1, y0, x0, y1, x1, y0, x1, y1, x0, y1};
             lverts.insert(lverts.end(), v12, v12 + 12);
             float seg[4] = {ax, ay, bx, by};
-            float col[4] = {cmd.line.color.r, cmd.line.color.g, cmd.line.color.b, cmd.line.color.a};
+            float col[4] = {ln.color.r, ln.color.g, ln.color.b, ln.color.a};
             uint32_t slot = push_uniform_slot(cs, seg, col, thick);
             ops.push_back({DrawOp::Line, start, 6, slot, cs, 0, false, {}, {}});
-        } else if (cmd.kind == PrimitiveKind::CustomGpuDraw && cmd.custom_draw) {
-            Rect b_px{cmd.custom_bounds.x * dpi_scale, cmd.custom_bounds.y * dpi_scale,
-                      cmd.custom_bounds.w * dpi_scale, cmd.custom_bounds.h * dpi_scale};
-            ops.push_back({DrawOp::Custom, 0, 0, 0, cs, 0, false, cmd.custom_draw, b_px});
+        } else if (cmd.kind == PrimitiveKind::CustomGpuDraw) {
+            const auto& cd = scene.custom_draw(cmd);
+            if (cd.callback) {
+                Rect b_px{cd.bounds.x * dpi_scale, cd.bounds.y * dpi_scale,
+                          cd.bounds.w * dpi_scale, cd.bounds.h * dpi_scale};
+                ops.push_back({DrawOp::Custom, 0, 0, 0, cs, 0, false, cd.callback, b_px});
+            }
         }
     }
 

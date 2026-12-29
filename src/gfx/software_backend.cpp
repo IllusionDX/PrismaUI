@@ -308,21 +308,22 @@ uint32_t SoftwareBackend::pixel_bgra(int x, int y) const {
 
 SoftwareBackend::CmdSnapshot SoftwareBackend::snapshot_command(const SceneCommand& cmd, const Scene& scene, float dpi_scale) const {
     CmdSnapshot snap{};
+    const SceneClip& sc = scene.clip(cmd);
     uint64_t h = 14695981039346656037ull;
     h = hash_bytes(h, &cmd.kind, sizeof(cmd.kind));
-    h = hash_bytes(h, &cmd.clip, sizeof(cmd.clip));
-    h = hash_bytes(h, &cmd.clip_rect, sizeof(cmd.clip_rect));
-    h = hash_bytes(h, &cmd.clip_radii, sizeof(cmd.clip_radii));
-    h = hash_bytes(h, &cmd.outer_clip_rect, sizeof(cmd.outer_clip_rect));
-    h = hash_bytes(h, &cmd.outer_clip_radii, sizeof(cmd.outer_clip_radii));
+    h = hash_bytes(h, &sc.scissor, sizeof(sc.scissor));
+    h = hash_bytes(h, &sc.clip_rect, sizeof(sc.clip_rect));
+    h = hash_bytes(h, &sc.clip_radii, sizeof(sc.clip_radii));
+    h = hash_bytes(h, &sc.outer_clip_rect, sizeof(sc.outer_clip_rect));
+    h = hash_bytes(h, &sc.outer_clip_radii, sizeof(sc.outer_clip_radii));
     Rect clip_px{
-        cmd.clip.x * dpi_scale, cmd.clip.y * dpi_scale,
-        cmd.clip.w * dpi_scale, cmd.clip.h * dpi_scale
+        sc.scissor.x * dpi_scale, sc.scissor.y * dpi_scale,
+        sc.scissor.w * dpi_scale, sc.scissor.h * dpi_scale
     };
 
     switch (cmd.kind) {
         case PrimitiveKind::Quad: {
-            const auto& q = cmd.quad;
+            const auto& q = scene.quad(cmd);
             h = hash_bytes(h, &q.bounds, sizeof(q.bounds));
             h = hash_bytes(h, &q.background, sizeof(q.background));
             h = hash_bytes(h, &q.background_end, sizeof(q.background_end));
@@ -343,7 +344,7 @@ SoftwareBackend::CmdSnapshot SoftwareBackend::snapshot_command(const SceneComman
             break;
         }
         case PrimitiveKind::Shadow: {
-            const auto& s = cmd.shadow;
+            const auto& s = scene.shadow(cmd);
             h = hash_bytes(h, &s.bounds, sizeof(s.bounds));
             h = hash_bytes(h, &s.corner_radii, sizeof(s.corner_radii));
             h = hash_bytes(h, &s.shadow.offset, sizeof(s.shadow.offset));
@@ -371,62 +372,70 @@ SoftwareBackend::CmdSnapshot SoftwareBackend::snapshot_command(const SceneComman
             break;
         }
         case PrimitiveKind::TextureQuad: {
-            h = hash_bytes(h, &cmd.tex_quad.bounds, sizeof(cmd.tex_quad.bounds));
-            h = hash_bytes(h, &cmd.tex_quad.uv_rect, sizeof(cmd.tex_quad.uv_rect));
-            h = hash_bytes(h, &cmd.tex_quad.tint, sizeof(cmd.tex_quad.tint));
-            h = hash_bytes(h, &cmd.tex_quad.alpha_mode, sizeof(cmd.tex_quad.alpha_mode));
-            h = hash_bytes(h, &cmd.tex_quad.texture.id, sizeof(cmd.tex_quad.texture.id));
-            auto it = shared_dev_->textures.find(cmd.tex_quad.texture.id);
-            uint64_t ver = (it != shared_dev_->textures.end() && owns_texture(cmd.tex_quad.texture)) ? it->second.version : 0;
+            const auto& tq = scene.tex_quad(cmd);
+            h = hash_bytes(h, &tq.bounds, sizeof(tq.bounds));
+            h = hash_bytes(h, &tq.uv_rect, sizeof(tq.uv_rect));
+            h = hash_bytes(h, &tq.tint, sizeof(tq.tint));
+            h = hash_bytes(h, &tq.alpha_mode, sizeof(tq.alpha_mode));
+            h = hash_bytes(h, &tq.has_quad_pts, sizeof(tq.has_quad_pts));
+            if (tq.has_quad_pts) {
+                h = hash_bytes(h, tq.quad_pts, sizeof(tq.quad_pts));
+            }
+            h = hash_bytes(h, &tq.texture.id, sizeof(tq.texture.id));
+            auto it = shared_dev_->textures.find(tq.texture.id);
+            uint64_t ver = (it != shared_dev_->textures.end() && owns_texture(tq.texture)) ? it->second.version : 0;
             h = hash_bytes(h, &ver, sizeof(ver));
             Rect b{
-                std::floor(cmd.tex_quad.bounds.x * dpi_scale),
-                std::floor(cmd.tex_quad.bounds.y * dpi_scale),
-                std::ceil(cmd.tex_quad.bounds.w * dpi_scale) + 1.0f,
-                std::ceil(cmd.tex_quad.bounds.h * dpi_scale) + 1.0f
+                std::floor(tq.bounds.x * dpi_scale),
+                std::floor(tq.bounds.y * dpi_scale),
+                std::ceil(tq.bounds.w * dpi_scale) + 1.0f,
+                std::ceil(tq.bounds.h * dpi_scale) + 1.0f
             };
             snap.phys_bounds = b.intersect(clip_px);
             break;
         }
         case PrimitiveKind::MsdfIcon: {
-            h = hash_bytes(h, &cmd.msdf_icon.bounds, sizeof(cmd.msdf_icon.bounds));
-            h = hash_bytes(h, &cmd.msdf_icon.uv_rect, sizeof(cmd.msdf_icon.uv_rect));
-            h = hash_bytes(h, &cmd.msdf_icon.tint, sizeof(cmd.msdf_icon.tint));
-            h = hash_bytes(h, &cmd.msdf_icon.texture.id, sizeof(cmd.msdf_icon.texture.id));
-            auto it = shared_dev_->textures.find(cmd.msdf_icon.texture.id);
-            uint64_t ver = (it != shared_dev_->textures.end() && owns_texture(cmd.msdf_icon.texture)) ? it->second.version : 0;
+            const auto& ic = scene.msdf_icon(cmd);
+            h = hash_bytes(h, &ic.bounds, sizeof(ic.bounds));
+            h = hash_bytes(h, &ic.uv_rect, sizeof(ic.uv_rect));
+            h = hash_bytes(h, &ic.tint, sizeof(ic.tint));
+            h = hash_bytes(h, &ic.texture.id, sizeof(ic.texture.id));
+            auto it = shared_dev_->textures.find(ic.texture.id);
+            uint64_t ver = (it != shared_dev_->textures.end() && owns_texture(ic.texture)) ? it->second.version : 0;
             h = hash_bytes(h, &ver, sizeof(ver));
             Rect b{
-                std::floor(cmd.msdf_icon.bounds.x * dpi_scale),
-                std::floor(cmd.msdf_icon.bounds.y * dpi_scale),
-                std::ceil(cmd.msdf_icon.bounds.w * dpi_scale) + 1.0f,
-                std::ceil(cmd.msdf_icon.bounds.h * dpi_scale) + 1.0f
+                std::floor(ic.bounds.x * dpi_scale),
+                std::floor(ic.bounds.y * dpi_scale),
+                std::ceil(ic.bounds.w * dpi_scale) + 1.0f,
+                std::ceil(ic.bounds.h * dpi_scale) + 1.0f
             };
             snap.phys_bounds = b.intersect(clip_px);
             break;
         }
         case PrimitiveKind::CpuFramebuffer: {
+            const auto& fb = scene.cpu_fb(cmd);
             h = 0;
-            Rect b{cmd.cpu_fb.bounds.x * dpi_scale, cmd.cpu_fb.bounds.y * dpi_scale,
-                   cmd.cpu_fb.bounds.w * dpi_scale, cmd.cpu_fb.bounds.h * dpi_scale};
+            Rect b{fb.bounds.x * dpi_scale, fb.bounds.y * dpi_scale,
+                   fb.bounds.w * dpi_scale, fb.bounds.h * dpi_scale};
             snap.phys_bounds = b.intersect(clip_px);
             break;
         }
         case PrimitiveKind::Line: {
-            h = hash_bytes(h, &cmd.line.p0, sizeof(cmd.line.p0));
-            h = hash_bytes(h, &cmd.line.p1, sizeof(cmd.line.p1));
-            h = hash_bytes(h, &cmd.line.color, sizeof(cmd.line.color));
-            h = hash_bytes(h, &cmd.line.thickness, sizeof(cmd.line.thickness));
-            float pad = cmd.line.thickness * dpi_scale + 2.0f;
-            float x0 = std::min(cmd.line.p0.x, cmd.line.p1.x) * dpi_scale - pad;
-            float y0 = std::min(cmd.line.p0.y, cmd.line.p1.y) * dpi_scale - pad;
-            float x1 = std::max(cmd.line.p0.x, cmd.line.p1.x) * dpi_scale + pad;
-            float y1 = std::max(cmd.line.p0.y, cmd.line.p1.y) * dpi_scale + pad;
+            const auto& ln = scene.line(cmd);
+            h = hash_bytes(h, &ln.p0, sizeof(ln.p0));
+            h = hash_bytes(h, &ln.p1, sizeof(ln.p1));
+            h = hash_bytes(h, &ln.color, sizeof(ln.color));
+            h = hash_bytes(h, &ln.thickness, sizeof(ln.thickness));
+            float pad = ln.thickness * dpi_scale + 2.0f;
+            float x0 = std::min(ln.p0.x, ln.p1.x) * dpi_scale - pad;
+            float y0 = std::min(ln.p0.y, ln.p1.y) * dpi_scale - pad;
+            float x1 = std::max(ln.p0.x, ln.p1.x) * dpi_scale + pad;
+            float y1 = std::max(ln.p0.y, ln.p1.y) * dpi_scale + pad;
             snap.phys_bounds = Rect{x0, y0, x1 - x0, y1 - y0}.intersect(clip_px);
             break;
         }
         case PrimitiveKind::TriangleMesh: {
-            const auto& m = cmd.mesh;
+            const auto m = scene.mesh(cmd);
             h = hash_bytes(h, &m.vertex_count, sizeof(m.vertex_count));
             const auto& verts = scene.mesh_vertices();
             if (static_cast<size_t>(m.first_vertex) + static_cast<size_t>(m.vertex_count) <= verts.size() &&
@@ -444,13 +453,14 @@ SoftwareBackend::CmdSnapshot SoftwareBackend::snapshot_command(const SceneComman
             break;
         }
         case PrimitiveKind::PushLayer: {
-            h = hash_bytes(h, &cmd.layer.opacity, sizeof(cmd.layer.opacity));
-            h = hash_bytes(h, &cmd.layer.bounds, sizeof(cmd.layer.bounds));
+            const auto lp = scene.layer(cmd);
+            h = hash_bytes(h, &lp.opacity, sizeof(lp.opacity));
+            h = hash_bytes(h, &lp.bounds, sizeof(lp.bounds));
             Rect b{
-                std::floor(cmd.layer.bounds.x * dpi_scale),
-                std::floor(cmd.layer.bounds.y * dpi_scale),
-                std::ceil(cmd.layer.bounds.w * dpi_scale),
-                std::ceil(cmd.layer.bounds.h * dpi_scale)
+                std::floor(lp.bounds.x * dpi_scale),
+                std::floor(lp.bounds.y * dpi_scale),
+                std::ceil(lp.bounds.w * dpi_scale),
+                std::ceil(lp.bounds.h * dpi_scale)
             };
             snap.phys_bounds = b.intersect(clip_px);
             break;
@@ -460,9 +470,10 @@ SoftwareBackend::CmdSnapshot SoftwareBackend::snapshot_command(const SceneComman
             break;
         }
         case PrimitiveKind::CustomGpuDraw: {
+            const auto& cd = scene.custom_draw(cmd);
             h = 0;
-            Rect b{cmd.custom_bounds.x * dpi_scale, cmd.custom_bounds.y * dpi_scale,
-                   cmd.custom_bounds.w * dpi_scale, cmd.custom_bounds.h * dpi_scale};
+            Rect b{cd.bounds.x * dpi_scale, cd.bounds.y * dpi_scale,
+                   cd.bounds.w * dpi_scale, cd.bounds.h * dpi_scale};
             snap.phys_bounds = b.intersect(clip_px);
             break;
         }
@@ -556,15 +567,16 @@ void SoftwareBackend::render(const Scene& scene, Color clear_color, float dpi_sc
 
     for (const auto& cmd : cmds) {
         if (cmd.kind == PrimitiveKind::PushLayer) {
+            const auto lp = scene.layer(cmd);
             Rect lb_px{
-                cmd.layer.bounds.x * dpi_scale, cmd.layer.bounds.y * dpi_scale,
-                cmd.layer.bounds.w * dpi_scale, cmd.layer.bounds.h * dpi_scale
+                lp.bounds.x * dpi_scale, lp.bounds.y * dpi_scale,
+                lp.bounds.w * dpi_scale, lp.bounds.h * dpi_scale
             };
             Rect eff_px = lb_px.intersect(dirty);
             LayerFrame lf{};
             lf.saved_pixels = pixels_;
             lf.saved_in_layer = in_transparent_layer_;
-            lf.opacity = cmd.layer.opacity;
+            lf.opacity = lp.opacity;
             if (!eff_px.empty()) {
                 lf.x0 = std::max(0, static_cast<int>(std::floor(eff_px.x)));
                 lf.y0 = std::max(0, static_cast<int>(std::floor(eff_px.y)));
@@ -582,58 +594,61 @@ void SoftwareBackend::render(const Scene& scene, Color clear_color, float dpi_sc
             continue;
         }
 
+        const SceneClip& sc = scene.clip(cmd);
         Rect orig_clip_px{
-            cmd.clip.x * dpi_scale, cmd.clip.y * dpi_scale,
-            cmd.clip.w * dpi_scale, cmd.clip.h * dpi_scale
+            sc.scissor.x * dpi_scale, sc.scissor.y * dpi_scale,
+            sc.scissor.w * dpi_scale, sc.scissor.h * dpi_scale
         };
         Rect clip_px = orig_clip_px.intersect(dirty);
         if (clip_px.empty()) continue;
 
         ClipMaskPx cm{};
         cm.scissor = clip_px;
-        cm.r0_rect = {cmd.clip_rect.x * dpi_scale, cmd.clip_rect.y * dpi_scale,
-                      cmd.clip_rect.w * dpi_scale, cmd.clip_rect.h * dpi_scale};
-        cm.r0_radii = {cmd.clip_radii.tl * dpi_scale, cmd.clip_radii.tr * dpi_scale,
-                       cmd.clip_radii.br * dpi_scale, cmd.clip_radii.bl * dpi_scale};
+        cm.r0_rect = {sc.clip_rect.x * dpi_scale, sc.clip_rect.y * dpi_scale,
+                      sc.clip_rect.w * dpi_scale, sc.clip_rect.h * dpi_scale};
+        cm.r0_radii = {sc.clip_radii.tl * dpi_scale, sc.clip_radii.tr * dpi_scale,
+                       sc.clip_radii.br * dpi_scale, sc.clip_radii.bl * dpi_scale};
         cm.has_r0 = std::max({cm.r0_radii.tl, cm.r0_radii.tr, cm.r0_radii.br, cm.r0_radii.bl}) > 0.25f;
 
-        cm.r1_rect = {cmd.outer_clip_rect.x * dpi_scale, cmd.outer_clip_rect.y * dpi_scale,
-                      cmd.outer_clip_rect.w * dpi_scale, cmd.outer_clip_rect.h * dpi_scale};
-        cm.r1_radii = {cmd.outer_clip_radii.tl * dpi_scale, cmd.outer_clip_radii.tr * dpi_scale,
-                       cmd.outer_clip_radii.br * dpi_scale, cmd.outer_clip_radii.bl * dpi_scale};
+        cm.r1_rect = {sc.outer_clip_rect.x * dpi_scale, sc.outer_clip_rect.y * dpi_scale,
+                      sc.outer_clip_rect.w * dpi_scale, sc.outer_clip_rect.h * dpi_scale};
+        cm.r1_radii = {sc.outer_clip_radii.tl * dpi_scale, sc.outer_clip_radii.tr * dpi_scale,
+                       sc.outer_clip_radii.br * dpi_scale, sc.outer_clip_radii.bl * dpi_scale};
         cm.has_r1 = std::max({cm.r1_radii.tl, cm.r1_radii.tr, cm.r1_radii.br, cm.r1_radii.bl}) > 0.25f;
 
         switch (cmd.kind) {
             case PrimitiveKind::Quad:
-                draw_quad(cmd.quad, cm, dpi_scale);
+                draw_quad(scene.quad(cmd), cm, dpi_scale);
                 break;
             case PrimitiveKind::Shadow:
-                draw_shadow(cmd.shadow, cm, dpi_scale);
+                draw_shadow(scene.shadow(cmd), cm, dpi_scale);
                 break;
             case PrimitiveKind::TextureQuad:
-                draw_texture(cmd.tex_quad, cm, dpi_scale);
+                draw_texture(scene.tex_quad(cmd), cm, dpi_scale);
                 break;
             case PrimitiveKind::MsdfIcon:
-                draw_msdf_icon(cmd.msdf_icon, cm, dpi_scale);
+                draw_msdf_icon(scene.msdf_icon(cmd), cm, dpi_scale);
                 break;
             case PrimitiveKind::CpuFramebuffer:
-                draw_cpu_fb(cmd.cpu_fb, cm, dpi_scale);
+                draw_cpu_fb(scene.cpu_fb(cmd), cm, dpi_scale);
                 break;
             case PrimitiveKind::Line:
-                draw_line(cmd.line, cm, dpi_scale);
+                draw_line(scene.line(cmd), cm, dpi_scale);
                 break;
             case PrimitiveKind::TriangleMesh:
-                draw_triangle_mesh(cmd.mesh, mesh_verts, cm, dpi_scale);
+                draw_triangle_mesh(scene.mesh(cmd), mesh_verts, cm, dpi_scale);
                 break;
-            case PrimitiveKind::CustomGpuDraw:
-                if (cmd.custom_draw) {
+            case PrimitiveKind::CustomGpuDraw: {
+                const auto& cd = scene.custom_draw(cmd);
+                if (cd.callback) {
                     Rect b_px = {
-                        cmd.custom_bounds.x * dpi_scale, cmd.custom_bounds.y * dpi_scale,
-                        cmd.custom_bounds.w * dpi_scale, cmd.custom_bounds.h * dpi_scale
+                        cd.bounds.x * dpi_scale, cd.bounds.y * dpi_scale,
+                        cd.bounds.w * dpi_scale, cd.bounds.h * dpi_scale
                     };
-                    cmd.custom_draw(*this, b_px, clip_px);
+                    cd.callback(*this, b_px, clip_px);
                 }
                 break;
+            }
             case PrimitiveKind::PushLayer:
             case PrimitiveKind::PopLayer:
                 break;

@@ -143,9 +143,7 @@ private:
         float extra1[4];
     };
 
-    struct QuadVertex {
-        float pos[2];
-        float uv[2];
+    struct QuadInstance {
         float rect[4];
         float inner_rect[4];
         float bg_start[4];
@@ -154,17 +152,42 @@ private:
         float radii[4];
         float params[4];
     };
+    static_assert(sizeof(QuadInstance) == 112);
 
-    struct TexVertex {
-        float pos[2];
-        float uv[2];
+    struct TexInstance {
+        float corners01[4];
+        float corners23[4];
+        float uv_rect[4];
         float tint[4];
         float params[4];
     };
+    static_assert(sizeof(TexInstance) == 80);
 
     struct MeshVertex {
         float pos[2];
         float color[4];
+    };
+
+    struct DrawOp {
+        enum Kind : uint8_t { Quad, Tex, Msdf, Line, Mesh, PushL, PopL, Custom } kind = Quad;
+        uint32_t clip_id = 0;
+        size_t vb_byte_offset = 0;
+        uint32_t vertex_count = 0;
+        uint32_t instance_count = 1;
+        vk::VkDescriptorSet desc_set = 0;
+        float line_seg[4]{};
+        float line_col[4]{};
+        float line_thick = 1.0f;
+        float layer_opacity = 1.0f;
+        size_t layer_slot = 0;
+        CustomGpuDrawHandle custom_cb;
+        Rect custom_bounds_px{};
+    };
+
+    struct ActiveLayerState {
+        size_t slot = 0;
+        float opacity = 1.0f;
+        uint32_t parent_clip_id = 0;
     };
 
     struct LayerTarget {
@@ -263,6 +286,15 @@ private:
 
     std::vector<LayerTarget> layer_pool_;
     TextureHandle cpu_upload_tex_{};
+
+    std::vector<uint8_t> vb_staging_;
+    std::vector<DrawOp> draw_ops_;
+    std::vector<MeshVertex> mesh_scratch_;
+    std::vector<ClipStatePx> scaled_clips_;
+    std::vector<uint32_t> cmd_order_;
+    SceneCoalesceScratch coalesce_scratch_;
+    std::vector<ActiveLayerState> active_layers_scratch_;
+    std::vector<size_t> fb_stack_scratch_;
 };
 
 } // namespace prismaui

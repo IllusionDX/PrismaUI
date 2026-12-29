@@ -110,6 +110,9 @@ private:
 
     std::vector<QuadVertex> quad_verts_;
     std::vector<TexVertex> tex_verts_;
+    std::vector<ClipStatePx> scaled_clips_;
+    std::vector<uint32_t> cmd_order_;
+    SceneCoalesceScratch coalesce_scratch_;
 
     uint64_t next_tex_id_ = 1;
     std::unordered_map<uint64_t, GpuTextureEntry> textures_;
