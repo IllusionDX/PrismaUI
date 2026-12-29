@@ -3,6 +3,7 @@
 #if defined(__linux__) || defined(__unix__)
 
 #include <fcntl.h>
+#include <sys/socket.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -17,75 +18,103 @@
 namespace prismaui::posix_detail {
 
 /// Executes an external helper binary directly via `fork()` + `execvp()` without invoking `/bin/sh`.
-/// Redirects stderr to `/dev/null`, optionally feeds `stdin_data`, and captures `stdout` when `out_stdout != nullptr`.
+/// Builds `argv` before `fork()` (async-signal-safe in multithreaded hosts) and uses `MSG_NOSIGNAL`
+/// over a `socketpair` for stdin so a missing helper or early exit never raises `SIGPIPE`.
 inline bool exec_process(const std::vector<std::string>& args,
                          std::string_view stdin_data,
                          std::string* out_stdout) {
     if (args.empty()) return false;
 
-    int in_pipe[2] = {-1, -1};
+    std::vector<char*> argv;
+    argv.reserve(args.size() + 1);
+    for (const auto& s : args) {
+        argv.push_back(const_cast<char*>(s.c_str()));
+    }
+    argv.push_back(nullptr);
+
+    int in_sock[2] = {-1, -1};
     int out_pipe[2] = {-1, -1};
     const bool need_in = !stdin_data.empty();
     const bool need_out = (out_stdout != nullptr);
 
-    if (need_in && ::pipe(in_pipe) != 0) return false;
-    if (need_out && ::pipe(out_pipe) != 0) {
-        if (need_in) { ::close(in_pipe[0]); ::close(in_pipe[1]); }
-        return false;
+    if (need_in) {
+        int sock_type = SOCK_STREAM;
+#ifdef SOCK_CLOEXEC
+        sock_type |= SOCK_CLOEXEC;
+#endif
+        if (::socketpair(AF_UNIX, sock_type, 0, in_sock) != 0) return false;
+#ifndef SOCK_CLOEXEC
+        ::fcntl(in_sock[0], F_SETFD, FD_CLOEXEC);
+        ::fcntl(in_sock[1], F_SETFD, FD_CLOEXEC);
+#endif
+    }
+    if (need_out) {
+#if defined(__linux__)
+        if (::pipe2(out_pipe, O_CLOEXEC) != 0) {
+            if (need_in) { ::close(in_sock[0]); ::close(in_sock[1]); }
+            return false;
+        }
+#else
+        if (::pipe(out_pipe) != 0) {
+            if (need_in) { ::close(in_sock[0]); ::close(in_sock[1]); }
+            return false;
+        }
+        ::fcntl(out_pipe[0], F_SETFD, FD_CLOEXEC);
+        ::fcntl(out_pipe[1], F_SETFD, FD_CLOEXEC);
+#endif
     }
 
     pid_t pid = ::fork();
     if (pid < 0) {
-        if (need_in)  { ::close(in_pipe[0]);  ::close(in_pipe[1]); }
+        if (need_in)  { ::close(in_sock[0]);  ::close(in_sock[1]); }
         if (need_out) { ::close(out_pipe[0]); ::close(out_pipe[1]); }
         return false;
     }
 
     if (pid == 0) {
-        int devnull = ::open("/dev/null", O_RDWR);
+        int devnull = ::open("/dev/null", O_RDWR | O_CLOEXEC);
         if (need_in) {
-            ::dup2(in_pipe[0], STDIN_FILENO);
-            ::close(in_pipe[0]);
-            ::close(in_pipe[1]);
+            if (in_sock[0] != STDIN_FILENO) ::dup2(in_sock[0], STDIN_FILENO);
+            else ::fcntl(STDIN_FILENO, F_SETFD, 0);
         } else if (devnull >= 0) {
-            ::dup2(devnull, STDIN_FILENO);
+            if (devnull != STDIN_FILENO) ::dup2(devnull, STDIN_FILENO);
+            else ::fcntl(STDIN_FILENO, F_SETFD, 0);
         }
 
         if (need_out) {
-            ::dup2(out_pipe[1], STDOUT_FILENO);
-            ::close(out_pipe[0]);
-            ::close(out_pipe[1]);
+            if (out_pipe[1] != STDOUT_FILENO) ::dup2(out_pipe[1], STDOUT_FILENO);
+            else ::fcntl(STDOUT_FILENO, F_SETFD, 0);
         } else if (devnull >= 0) {
-            ::dup2(devnull, STDOUT_FILENO);
+            if (devnull != STDOUT_FILENO) ::dup2(devnull, STDOUT_FILENO);
+            else ::fcntl(STDOUT_FILENO, F_SETFD, 0);
         }
 
         if (devnull >= 0) {
-            ::dup2(devnull, STDERR_FILENO);
-            if (devnull > STDERR_FILENO) ::close(devnull);
+            if (devnull != STDERR_FILENO) ::dup2(devnull, STDERR_FILENO);
+            else ::fcntl(STDERR_FILENO, F_SETFD, 0);
         }
 
-        std::vector<char*> argv;
-        argv.reserve(args.size() + 1);
-        for (const auto& s : args) {
-            argv.push_back(const_cast<char*>(s.c_str()));
-        }
-        argv.push_back(nullptr);
         ::execvp(argv[0], argv.data());
         ::_exit(127);
     }
 
     if (need_in) {
-        ::close(in_pipe[0]);
+        ::close(in_sock[0]);
         size_t off = 0;
         while (off < stdin_data.size()) {
-            ssize_t n = ::write(in_pipe[1], stdin_data.data() + off, stdin_data.size() - off);
+#ifdef MSG_NOSIGNAL
+            ssize_t n = ::send(in_sock[1], stdin_data.data() + off, stdin_data.size() - off, MSG_NOSIGNAL);
+#else
+            ssize_t n = ::send(in_sock[1], stdin_data.data() + off, stdin_data.size() - off, 0);
+#endif
             if (n < 0) {
                 if (errno == EINTR) continue;
                 break;
             }
+            if (n == 0) break;
             off += static_cast<size_t>(n);
         }
-        ::close(in_pipe[1]);
+        ::close(in_sock[1]);
     }
 
     if (need_out) {

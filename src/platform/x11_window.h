@@ -80,6 +80,7 @@ public:
     void wait_events() override;
     void wait_events_timeout(int timeout_ms) override;
     void collect_poll_fds(std::vector<int>& out_fds) const override;
+    bool has_pending_events() const override;
 
 private:
     bool init_common(int dip_w, int dip_h, ::Window parent, bool embedded,
@@ -125,6 +126,7 @@ private:
     bool xi2_active_ = false;
     std::unordered_map<int, XiDeviceInfo> xi_devices_;
     Atom wm_delete_ = 0;
+    Atom atom_wm_protocols_ = 0;
     Atom atom_clipboard_ = 0;
     Atom atom_utf8_ = 0;
     Atom atom_targets_ = 0;

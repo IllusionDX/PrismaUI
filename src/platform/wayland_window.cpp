@@ -11,7 +11,9 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <climits>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -22,20 +24,35 @@ namespace prismaui {
 namespace {
 
 int create_anonymous_shm_fd(size_t size) {
+    if (size == 0 || size > static_cast<size_t>(INT32_MAX)) return -1;
 #if defined(__linux__) && defined(MFD_CLOEXEC)
     {
         int mfd = memfd_create("prismaui-shm", MFD_CLOEXEC);
         if (mfd >= 0) {
-            if (ftruncate(mfd, static_cast<off_t>(size)) == 0) return mfd;
+            int falloc_res = 0;
+            do { falloc_res = posix_fallocate(mfd, 0, static_cast<off_t>(size)); } while (falloc_res == EINTR);
+            if (falloc_res == 0 || ftruncate(mfd, static_cast<off_t>(size)) == 0) return mfd;
             close(mfd);
         }
     }
 #endif
-    char tmpl[] = "/tmp/prismaui-shm-XXXXXX";
-    int fd = mkstemp(tmpl);
+    const char* runtime_dir = std::getenv("XDG_RUNTIME_DIR");
+    std::string tmpl = (runtime_dir && runtime_dir[0] != '\0')
+        ? (std::string(runtime_dir) + "/prismaui-shm-XXXXXX")
+        : std::string("/tmp/prismaui-shm-XXXXXX");
+    std::vector<char> buf(tmpl.begin(), tmpl.end());
+    buf.push_back('\0');
+#if defined(__linux__)
+    int fd = mkostemp(buf.data(), O_CLOEXEC);
+#else
+    int fd = mkstemp(buf.data());
+    if (fd >= 0) fcntl(fd, F_SETFD, FD_CLOEXEC);
+#endif
     if (fd < 0) return -1;
-    unlink(tmpl);
-    if (ftruncate(fd, static_cast<off_t>(size)) != 0) {
+    unlink(buf.data());
+    int falloc_res = 0;
+    do { falloc_res = posix_fallocate(fd, 0, static_cast<off_t>(size)); } while (falloc_res == EINTR);
+    if (falloc_res != 0 && ftruncate(fd, static_cast<off_t>(size)) != 0) {
         close(fd);
         return -1;
     }
@@ -152,10 +169,12 @@ const wl_surface_listener kSurfaceListener = {
 };
 
 const wl_pointer_listener kPointerListener = {
-    [](void* data, wl_pointer*, uint32_t serial, wl_surface*, wl_fixed_t sx, wl_fixed_t sy) {
-        static_cast<WaylandWindow*>(data)->on_pointer_enter(serial, sx, sy);
+    [](void* data, wl_pointer*, uint32_t serial, wl_surface* surf, wl_fixed_t sx, wl_fixed_t sy) {
+        static_cast<WaylandWindow*>(data)->on_pointer_enter(serial, surf, sx, sy);
     },
-    [](void*, wl_pointer*, uint32_t, wl_surface*) {},
+    [](void* data, wl_pointer*, uint32_t, wl_surface* surf) {
+        static_cast<WaylandWindow*>(data)->on_pointer_leave(surf);
+    },
     [](void* data, wl_pointer*, uint32_t, wl_fixed_t sx, wl_fixed_t sy) {
         static_cast<WaylandWindow*>(data)->on_pointer_motion(sx, sy);
     },
@@ -217,8 +236,8 @@ const xdg_surface_listener kXdgSurfaceListener = {
 };
 
 const xdg_toplevel_listener kXdgToplevelListener = {
-    [](void* data, xdg_toplevel*, int32_t width, int32_t height, wl_array*) {
-        static_cast<WaylandWindow*>(data)->on_xdg_configure(width, height);
+    [](void* data, xdg_toplevel*, int32_t width, int32_t height, wl_array* states) {
+        static_cast<WaylandWindow*>(data)->on_xdg_configure(width, height, states);
     },
     [](void* data, xdg_toplevel*) {
         static_cast<WaylandWindow*>(data)->on_xdg_close();
@@ -262,10 +281,9 @@ const zwp_tablet_tool_v2_listener kTabletToolListener = {
         if (ts && ts->owner) ts->owner->on_tablet_tool_proximity_out(*ts);
     },
     // down
-    [](void* data, zwp_tablet_tool_v2*, uint32_t serial) {
+    [](void* data, zwp_tablet_tool_v2*, uint32_t /*serial*/) {
         auto* ts = static_cast<WaylandWindow::WaylandTabletToolState*>(data);
         if (!ts) return;
-        ts->enter_serial = serial;
         ts->tip_down = true;
         if (ts->pressure <= 0.0f) ts->pressure = 1.0f;
         ts->dirty = true;
@@ -291,7 +309,6 @@ const zwp_tablet_tool_v2_listener kTabletToolListener = {
         auto* ts = static_cast<WaylandWindow::WaylandTabletToolState*>(data);
         if (!ts) return;
         ts->pressure = std::clamp(static_cast<float>(pressure) / 65535.0f, 0.0f, 1.0f);
-        ts->tip_down = (pressure > 0u);
         ts->dirty = true;
     },
     // distance
@@ -355,7 +372,7 @@ const zwp_tablet_seat_v2_listener kTabletSeatListener = {
 } // namespace
 
 WaylandWindow::~WaylandWindow() {
-    close();
+    destroy_wayland_resources();
 }
 
 void WaylandWindow::release_shm() {
@@ -373,12 +390,13 @@ void WaylandWindow::release_shm() {
 }
 
 bool WaylandWindow::ensure_shm_buffer(int w, int h) {
-    if (!shm_ || w <= 0 || h <= 0) return false;
+    if (!shm_ || w <= 0 || h <= 0 || w > 16384 || h > 16384) return false;
     if (shm_buffer_ && shm_w_ == w && shm_h_ == h) return true;
 
     release_shm();
-    size_t stride = static_cast<size_t>(w) * 4;
+    size_t stride = static_cast<size_t>(w) * 4u;
     size_t size = stride * static_cast<size_t>(h);
+    if (size == 0 || size > static_cast<size_t>(INT32_MAX)) return false;
     int fd = create_anonymous_shm_fd(size);
     if (fd < 0) return false;
 
@@ -426,9 +444,15 @@ bool WaylandWindow::present_shm_bgra8(const uint32_t* pixels, int w, int h,
                     static_cast<size_t>(x1 - x0) * sizeof(uint32_t));
     }
 
-    wl_surface_set_buffer_scale(surface_, std::max(1, static_cast<int32_t>(std::lround(dpi_scale_))));
+    if (wl_surface_get_version(surface_) >= 3u) {
+        wl_surface_set_buffer_scale(surface_, std::max(1, static_cast<int32_t>(std::lround(dpi_scale_))));
+    }
     wl_surface_attach(surface_, shm_buffer_, 0, 0);
-    wl_surface_damage_buffer(surface_, x0, y0, x1 - x0, y1 - y0);
+    if (wl_surface_get_version(surface_) >= 4u) {
+        wl_surface_damage_buffer(surface_, x0, y0, x1 - x0, y1 - y0);
+    } else {
+        wl_surface_damage(surface_, 0, 0, dip_w_, dip_h_);
+    }
     wl_surface_commit(surface_);
     wl_display_flush(display_);
     return true;
@@ -438,10 +462,19 @@ bool WaylandWindow::present_shm_bgra8(const uint32_t* pixels, int w, int h,
 wl_egl_window* WaylandWindow::ensure_egl_window() {
     if (!surface_) return nullptr;
     if (!egl_window_) {
-        wl_surface_set_buffer_scale(surface_, std::max(1, static_cast<int32_t>(std::lround(dpi_scale_))));
+        if (wl_surface_get_version(surface_) >= 3u) {
+            wl_surface_set_buffer_scale(surface_, std::max(1, static_cast<int32_t>(std::lround(dpi_scale_))));
+        }
         egl_window_ = wl_egl_window_create(surface_, std::max(1, phys_w_), std::max(1, phys_h_));
     }
     return egl_window_;
+}
+
+void WaylandWindow::destroy_egl_window() {
+    if (egl_window_) {
+        wl_egl_window_destroy(egl_window_);
+        egl_window_ = nullptr;
+    }
 }
 #endif
 
@@ -534,7 +567,9 @@ void WaylandWindow::apply_wayland_cursor() {
 #endif
 }
 
-void WaylandWindow::on_pointer_enter(uint32_t serial, wl_fixed_t sx, wl_fixed_t sy) {
+void WaylandWindow::on_pointer_enter(uint32_t serial, wl_surface* surf, wl_fixed_t sx, wl_fixed_t sy) {
+    pointer_in_main_surface_ = (surf != nullptr && surf == surface_);
+    if (!pointer_in_main_surface_) return;
     last_pointer_enter_serial_ = serial;
     last_mouse_ = {static_cast<float>(wl_fixed_to_double(sx)),
                    static_cast<float>(wl_fixed_to_double(sy))};
@@ -542,7 +577,20 @@ void WaylandWindow::on_pointer_enter(uint32_t serial, wl_fixed_t sx, wl_fixed_t 
     apply_wayland_cursor();
 }
 
+void WaylandWindow::on_pointer_leave(wl_surface* surf) {
+    if (surf != surface_) return;
+    pointer_in_main_surface_ = false;
+    buttons_mask_ = 0;
+    if (cbs_.on_mouse_move) {
+        MouseMoveEvent ev{};
+        ev.position = {-10000.0f, -10000.0f};
+        ev.mods = mods_;
+        cbs_.on_mouse_move(ev);
+    }
+}
+
 void WaylandWindow::on_pointer_motion(wl_fixed_t sx, wl_fixed_t sy) {
+    if (!pointer_in_main_surface_) return;
     Vec2 pos{static_cast<float>(wl_fixed_to_double(sx)),
              static_cast<float>(wl_fixed_to_double(sy))};
     Vec2 delta = has_last_mouse_ ? (pos - last_mouse_) : Vec2{};
@@ -665,8 +713,24 @@ void WaylandWindow::update_surface_size(int dip_w, int dip_h) {
     }
 }
 
-void WaylandWindow::on_xdg_configure(int32_t width, int32_t height) {
+void WaylandWindow::on_xdg_configure(int32_t width, int32_t height, wl_array* states) {
     configured_ = true;
+#ifdef PRISMAUI_HAS_WAYLAND_XDG
+    if (states) {
+        bool is_max = false;
+        const auto* begin = static_cast<const uint32_t*>(states->data);
+        const size_t count = states->size / sizeof(uint32_t);
+        for (size_t i = 0; i < count; ++i) {
+            if (begin[i] == XDG_TOPLEVEL_STATE_MAXIMIZED) {
+                is_max = true;
+                break;
+            }
+        }
+        maximized_ = is_max;
+    }
+#else
+    (void)states;
+#endif
     int nw = (width > 0) ? width : dip_w_;
     int nh = (height > 0) ? height : dip_h_;
     if (nw != dip_w_ || nh != dip_h_) {
@@ -675,6 +739,9 @@ void WaylandWindow::on_xdg_configure(int32_t width, int32_t height) {
 }
 
 void WaylandWindow::on_keyboard_focus(bool active) {
+    if (!active) {
+        mods_ = {};
+    }
     if (cbs_.on_window_focus) cbs_.on_window_focus(active);
 }
 
@@ -696,10 +763,18 @@ bool WaylandWindow::create_toplevel(const std::string& title, int dip_w, int dip
     display_ = wl_display_connect(nullptr);
     if (!display_) return false;
 
+#if defined(__linux__)
+    if (pipe2(wake_pipe_, O_NONBLOCK | O_CLOEXEC) != 0) {
+        wake_pipe_[0] = wake_pipe_[1] = -1;
+    }
+#else
     if (pipe(wake_pipe_) == 0) {
         fcntl(wake_pipe_[0], F_SETFL, O_NONBLOCK);
         fcntl(wake_pipe_[1], F_SETFL, O_NONBLOCK);
+        fcntl(wake_pipe_[0], F_SETFD, FD_CLOEXEC);
+        fcntl(wake_pipe_[1], F_SETFD, FD_CLOEXEC);
     }
+#endif
 
     registry_ = wl_display_get_registry(display_);
     wl_registry_add_listener(registry_, &kRegistryListener, this);
@@ -707,20 +782,20 @@ bool WaylandWindow::create_toplevel(const std::string& title, int dip_w, int dip
     wl_display_roundtrip(display_);
 
     if (!compositor_) {
-        close();
+        destroy_wayland_resources();
         return false;
     }
 
     surface_ = wl_compositor_create_surface(compositor_);
     if (!surface_) {
-        close();
+        destroy_wayland_resources();
         return false;
     }
     wl_surface_add_listener(surface_, &kSurfaceListener, this);
 
 #ifdef PRISMAUI_HAS_WAYLAND_XDG
     if (!xdg_wm_base_) {
-        close();
+        destroy_wayland_resources();
         return false;
     }
     xdg_surface_ = xdg_wm_base_get_xdg_surface(xdg_wm_base_, surface_);
@@ -733,7 +808,7 @@ bool WaylandWindow::create_toplevel(const std::string& title, int dip_w, int dip
     wl_display_roundtrip(display_);
 #else
     (void)title;
-    close();
+    destroy_wayland_resources();
     return false;
 #endif
 
@@ -754,23 +829,31 @@ bool WaylandWindow::create_embedded(void* native_parent, int dip_w, int dip_h,
     display_ = wl_display_connect(nullptr);
     if (!display_) return false;
 
+#if defined(__linux__)
+    if (pipe2(wake_pipe_, O_NONBLOCK | O_CLOEXEC) != 0) {
+        wake_pipe_[0] = wake_pipe_[1] = -1;
+    }
+#else
     if (pipe(wake_pipe_) == 0) {
         fcntl(wake_pipe_[0], F_SETFL, O_NONBLOCK);
         fcntl(wake_pipe_[1], F_SETFL, O_NONBLOCK);
+        fcntl(wake_pipe_[0], F_SETFD, FD_CLOEXEC);
+        fcntl(wake_pipe_[1], F_SETFD, FD_CLOEXEC);
     }
+#endif
 
     registry_ = wl_display_get_registry(display_);
     wl_registry_add_listener(registry_, &kRegistryListener, this);
     wl_display_roundtrip(display_);
 
     if (!compositor_ || !subcompositor_) {
-        close();
+        destroy_wayland_resources();
         return false;
     }
 
     surface_ = wl_compositor_create_surface(compositor_);
     if (!surface_) {
-        close();
+        destroy_wayland_resources();
         return false;
     }
     subsurface_ = wl_subcompositor_get_subsurface(
@@ -870,7 +953,19 @@ void WaylandWindow::show() {
 }
 
 void WaylandWindow::close() {
+    // Defer Wayland proxy/display teardown to `~WaylandWindow()` so calling `close()` from inside
+    // `wl_display_dispatch_pending()` or while a renderer still references `wl_egl_window`/`wl_display`
+    // never causes a use-after-free.
     open_ = false;
+    wake_event_loop();
+}
+
+void WaylandWindow::destroy_wayland_resources() {
+    open_ = false;
+    if (poll_read_prepared_ && display_) {
+        wl_display_cancel_read(display_);
+        poll_read_prepared_ = false;
+    }
     for (auto& kv : child_subsurfaces_) {
         if (kv.second) wl_subsurface_destroy(kv.second);
         if (kv.first) wl_surface_destroy(kv.first);
@@ -896,6 +991,10 @@ void WaylandWindow::close() {
     if (surface_)       { wl_surface_destroy(surface_);             surface_ = nullptr; }
 #ifdef PRISMAUI_HAS_WAYLAND_TABLET
     for (auto& kv : tablet_tools_) {
+        if (kv.second && kv.second->cursor_surface) {
+            wl_surface_destroy(kv.second->cursor_surface);
+            kv.second->cursor_surface = nullptr;
+        }
         if (kv.first) zwp_tablet_tool_v2_destroy(kv.first);
     }
     tablet_tools_.clear();
@@ -1036,17 +1135,87 @@ void WaylandWindow::collect_poll_fds(std::vector<int>& out_fds) const {
     }
 }
 
+bool WaylandWindow::has_pending_events() const {
+    if (!display_) return false;
+    return wl_display_get_error(display_) != 0;
+}
+
+bool WaylandWindow::prepare_poll() {
+    if (!display_) return true;
+    if (wl_display_get_error(display_) != 0) {
+        open_ = false;
+        return false;
+    }
+    if (wl_display_prepare_read(display_) != 0) {
+        if (wl_display_dispatch_pending(display_) < 0) {
+            open_ = false;
+        }
+        return false;
+    }
+    if (wl_display_flush(display_) < 0 && errno != EAGAIN) {
+        wl_display_cancel_read(display_);
+        open_ = false;
+        return false;
+    }
+    poll_read_prepared_ = true;
+    return true;
+}
+
+void WaylandWindow::finish_poll(bool fd_ready) {
+    if (!display_ || !poll_read_prepared_) return;
+    poll_read_prepared_ = false;
+    if (fd_ready) {
+        struct pollfd pfd{wl_display_get_fd(display_), POLLIN, 0};
+        if (poll(&pfd, 1, 0) > 0) {
+            if (pfd.revents & (POLLERR | POLLHUP)) {
+                wl_display_cancel_read(display_);
+                open_ = false;
+                return;
+            }
+            if (pfd.revents & POLLIN) {
+                if (wl_display_read_events(display_) < 0 || wl_display_dispatch_pending(display_) < 0) {
+                    open_ = false;
+                }
+                return;
+            }
+        }
+    }
+    wl_display_cancel_read(display_);
+}
+
 void WaylandWindow::pump_events() {
     if (!display_) return;
-    while (wl_display_prepare_read(display_) != 0) {
-        wl_display_dispatch_pending(display_);
+    if (wl_display_get_error(display_) != 0) {
+        open_ = false;
+        return;
     }
-    wl_display_flush(display_);
+    while (wl_display_prepare_read(display_) != 0) {
+        if (wl_display_dispatch_pending(display_) < 0) {
+            open_ = false;
+            return;
+        }
+    }
+    if (wl_display_flush(display_) < 0 && errno != EAGAIN) {
+        wl_display_cancel_read(display_);
+        open_ = false;
+        return;
+    }
 
     struct pollfd pfd{wl_display_get_fd(display_), POLLIN, 0};
-    if (poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLIN)) {
-        wl_display_read_events(display_);
-        wl_display_dispatch_pending(display_);
+    if (poll(&pfd, 1, 0) > 0) {
+        if (pfd.revents & (POLLERR | POLLHUP)) {
+            wl_display_cancel_read(display_);
+            open_ = false;
+            return;
+        }
+        if (pfd.revents & POLLIN) {
+            if (wl_display_read_events(display_) < 0 || wl_display_dispatch_pending(display_) < 0) {
+                open_ = false;
+                return;
+            }
+        } else {
+            wl_display_cancel_read(display_);
+        }
     } else {
         wl_display_cancel_read(display_);
     }
@@ -1065,14 +1234,30 @@ void WaylandWindow::wait_events() {
 
 void WaylandWindow::wait_events_timeout(int timeout_ms) {
     if (!display_) return;
-    while (wl_display_prepare_read(display_) != 0) {
-        wl_display_dispatch_pending(display_);
+    if (wl_display_get_error(display_) != 0) {
+        open_ = false;
+        return;
     }
-    wl_display_flush(display_);
+    while (wl_display_prepare_read(display_) != 0) {
+        if (wl_display_dispatch_pending(display_) < 0) {
+            open_ = false;
+            return;
+        }
+    }
+    short wl_events = POLLIN;
+    if (wl_display_flush(display_) < 0) {
+        if (errno == EAGAIN) {
+            wl_events |= POLLOUT;
+        } else {
+            wl_display_cancel_read(display_);
+            open_ = false;
+            return;
+        }
+    }
 
     struct pollfd fds[2]{};
     fds[0].fd = wl_display_get_fd(display_);
-    fds[0].events = POLLIN;
+    fds[0].events = wl_events;
     int nfds = 1;
     if (wake_pipe_[0] >= 0) {
         fds[1].fd = wake_pipe_[0];
@@ -1081,9 +1266,16 @@ void WaylandWindow::wait_events_timeout(int timeout_ms) {
     }
 
     int ret = poll(fds, static_cast<nfds_t>(nfds), timeout_ms);
+    if (ret > 0 && (fds[0].revents & (POLLERR | POLLHUP))) {
+        wl_display_cancel_read(display_);
+        open_ = false;
+        return;
+    }
     if (ret > 0 && (fds[0].revents & POLLIN)) {
-        wl_display_read_events(display_);
-        wl_display_dispatch_pending(display_);
+        if (wl_display_read_events(display_) < 0 || wl_display_dispatch_pending(display_) < 0) {
+            open_ = false;
+            return;
+        }
     } else {
         wl_display_cancel_read(display_);
     }
@@ -1119,10 +1311,11 @@ void WaylandWindow::apply_tablet_tool_cursor(WaylandTabletToolState& ts) {
         int px_size = std::max(16, static_cast<int>(std::lround(24.0f * dpi_scale_)));
         cursor_theme_ = wl_cursor_theme_load(nullptr, px_size, shm_);
     }
-    if (!cursor_surface_) {
-        cursor_surface_ = wl_compositor_create_surface(compositor_);
+    if (!ts.cursor_surface) {
+        // Dedicated wl_surface per tablet tool so its role never conflicts with wl_pointer's cursor_surface_.
+        ts.cursor_surface = wl_compositor_create_surface(compositor_);
     }
-    if (!cursor_theme_ || !cursor_surface_) return;
+    if (!cursor_theme_ || !ts.cursor_surface) return;
     wl_cursor* cur = wl_cursor_theme_get_cursor(cursor_theme_, cursor_kind_to_xcursor(cursor_));
     if (!cur && cursor_ != CursorKind::Default) {
         cur = wl_cursor_theme_get_cursor(cursor_theme_, "left_ptr");
@@ -1132,13 +1325,15 @@ void WaylandWindow::apply_tablet_tool_cursor(WaylandTabletToolState& ts) {
     wl_buffer* buf = wl_cursor_image_get_buffer(img);
     if (!buf) return;
     int32_t scale = std::max(1, static_cast<int32_t>(std::lround(dpi_scale_)));
-    wl_surface_set_buffer_scale(cursor_surface_, scale);
-    zwp_tablet_tool_v2_set_cursor(ts.tool, ts.enter_serial, cursor_surface_,
+    if (wl_surface_get_version(ts.cursor_surface) >= 3u) {
+        wl_surface_set_buffer_scale(ts.cursor_surface, scale);
+    }
+    zwp_tablet_tool_v2_set_cursor(ts.tool, ts.enter_serial, ts.cursor_surface,
                                   static_cast<int32_t>(img->hotspot_x) / scale,
                                   static_cast<int32_t>(img->hotspot_y) / scale);
-    wl_surface_attach(cursor_surface_, buf, 0, 0);
-    wl_surface_damage(cursor_surface_, 0, 0, static_cast<int32_t>(img->width), static_cast<int32_t>(img->height));
-    wl_surface_commit(cursor_surface_);
+    wl_surface_attach(ts.cursor_surface, buf, 0, 0);
+    wl_surface_damage(ts.cursor_surface, 0, 0, static_cast<int32_t>(img->width), static_cast<int32_t>(img->height));
+    wl_surface_commit(ts.cursor_surface);
     if (display_) wl_display_flush(display_);
 #endif
 }
@@ -1167,6 +1362,10 @@ void WaylandWindow::on_tablet_tool_removed(zwp_tablet_tool_v2* tool) {
     if (it == tablet_tools_.end()) return;
     if (it->second && it->second->in_surface) {
         on_tablet_tool_proximity_out(*it->second);
+    }
+    if (it->second && it->second->cursor_surface) {
+        wl_surface_destroy(it->second->cursor_surface);
+        it->second->cursor_surface = nullptr;
     }
     if (it->first) zwp_tablet_tool_v2_destroy(it->first);
     tablet_tools_.erase(it);

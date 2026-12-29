@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <unistd.h>
 
@@ -202,20 +203,43 @@ FT_Face FreeTypeFontRasterizer::get_or_load_face(const FaceSpec& spec) {
     return face;
 }
 
+namespace {
+
+bool select_ft_pixel_size(FT_Face face, unsigned int px_size) {
+    if (!face) return false;
+    if (FT_IS_SCALABLE(face)) {
+        return FT_Set_Pixel_Sizes(face, 0, px_size) == 0;
+    }
+    if (face->num_fixed_sizes > 0 && face->available_sizes) {
+        int best_idx = 0;
+        int best_diff = std::abs(static_cast<int>(face->available_sizes[0].height) - static_cast<int>(px_size));
+        for (int i = 1; i < face->num_fixed_sizes; ++i) {
+            int diff = std::abs(static_cast<int>(face->available_sizes[i].height) - static_cast<int>(px_size));
+            if (diff < best_diff) {
+                best_diff = diff;
+                best_idx = i;
+            }
+        }
+        return FT_Select_Size(face, best_idx) == 0;
+    }
+    return FT_Set_Pixel_Sizes(face, 0, px_size) == 0;
+}
+
+} // namespace
+
 FontMetrics FreeTypeFontRasterizer::measure_font(const FontKey& font, float dpi_scale) {
     FontMetrics out{};
     float scale = std::max(0.5f, dpi_scale);
     unsigned int px_size = static_cast<unsigned int>(std::max(1.0f, std::round(font.size_px * scale)));
 
     FT_Face face = get_or_load_face(resolve_face(font, 0));
-    if (!face) {
+    if (!face || !select_ft_pixel_size(face, px_size)) {
         out.ascent = font.size_px * 0.8f;
         out.descent = font.size_px * 0.25f;
         out.line_height = std::ceil(font.size_px * 1.35f);
         return out;
     }
 
-    FT_Set_Pixel_Sizes(face, 0, px_size);
     float asc_px = static_cast<float>(face->size->metrics.ascender) / 64.0f;
     float desc_px = static_cast<float>(-face->size->metrics.descender) / 64.0f;
     float height_px = static_cast<float>(face->size->metrics.height) / 64.0f;
@@ -236,7 +260,10 @@ RasterizedGlyph FreeTypeFontRasterizer::rasterize_ft_glyph(FT_Face face, FT_UInt
     }
 
     unsigned int px_size = static_cast<unsigned int>(std::max(1.0f, std::round(size_px * scale)));
-    FT_Set_Pixel_Sizes(face, 0, px_size);
+    if (!select_ft_pixel_size(face, px_size)) {
+        out.metrics.advance_x = size_px * 0.5f;
+        return out;
+    }
 
     FT_Vector delta{};
     delta.x = static_cast<FT_Pos>(subpixel_phase & 3u) * 16; // 16 / 64 = 0.25 px
@@ -265,12 +292,14 @@ RasterizedGlyph FreeTypeFontRasterizer::rasterize_ft_glyph(FT_Face face, FT_UInt
     const int h = out.metrics.height_px;
     if (w > 0 && h > 0 && slot->bitmap.buffer) {
         const int pitch = std::abs(slot->bitmap.pitch);
+        const bool bottom_up = (slot->bitmap.pitch < 0);
 #ifdef FT_PIXEL_MODE_BGRA
         if (slot->bitmap.pixel_mode == FT_PIXEL_MODE_BGRA) {
             out.is_color = true;
             out.rgba8.resize(static_cast<size_t>(w) * static_cast<size_t>(h) * 4, 0);
             for (int y = 0; y < h; ++y) {
-                const uint8_t* src = slot->bitmap.buffer + static_cast<size_t>(y) * static_cast<size_t>(pitch);
+                const int sy = bottom_up ? (h - 1 - y) : y;
+                const uint8_t* src = slot->bitmap.buffer + static_cast<size_t>(sy) * static_cast<size_t>(pitch);
                 uint8_t* dst = out.rgba8.data() + static_cast<size_t>(y) * static_cast<size_t>(w) * 4;
                 for (int x = 0; x < w; ++x) {
                     const uint8_t b = src[x * 4 + 0];
@@ -296,14 +325,16 @@ RasterizedGlyph FreeTypeFontRasterizer::rasterize_ft_glyph(FT_Face face, FT_UInt
         if (slot->bitmap.pixel_mode == FT_PIXEL_MODE_GRAY) {
             out.alpha8.resize(static_cast<size_t>(w) * static_cast<size_t>(h), 0);
             for (int y = 0; y < h; ++y) {
-                const uint8_t* src = slot->bitmap.buffer + static_cast<size_t>(y) * static_cast<size_t>(pitch);
+                const int sy = bottom_up ? (h - 1 - y) : y;
+                const uint8_t* src = slot->bitmap.buffer + static_cast<size_t>(sy) * static_cast<size_t>(pitch);
                 uint8_t* dst = out.alpha8.data() + static_cast<size_t>(y) * static_cast<size_t>(w);
                 std::memcpy(dst, src, static_cast<size_t>(w));
             }
         } else if (slot->bitmap.pixel_mode == FT_PIXEL_MODE_MONO) {
             out.alpha8.resize(static_cast<size_t>(w) * static_cast<size_t>(h), 0);
             for (int y = 0; y < h; ++y) {
-                const uint8_t* src = slot->bitmap.buffer + static_cast<size_t>(y) * static_cast<size_t>(pitch);
+                const int sy = bottom_up ? (h - 1 - y) : y;
+                const uint8_t* src = slot->bitmap.buffer + static_cast<size_t>(sy) * static_cast<size_t>(pitch);
                 uint8_t* dst = out.alpha8.data() + static_cast<size_t>(y) * static_cast<size_t>(w);
                 for (int x = 0; x < w; ++x) {
                     dst[x] = ((src[x >> 3] & (0x80u >> (x & 7))) != 0) ? 255u : 0u;
@@ -373,7 +404,7 @@ bool FreeTypeFontRasterizer::shape_text_run(std::string_view utf8, const FontKey
     if (!primary) return false;
 
     const unsigned int px_size = static_cast<unsigned int>(std::max(1.0f, std::round(font.size_px * scale)));
-    FT_Set_Pixel_Sizes(primary, 0, px_size);
+    if (!select_ft_pixel_size(primary, px_size)) return false;
 
     hb_font_t* hb_font = hb_ft_font_create(primary, nullptr);
     if (!hb_font) return false;

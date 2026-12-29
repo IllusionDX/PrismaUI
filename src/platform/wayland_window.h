@@ -61,6 +61,7 @@ public:
 
 #ifdef PRISMAUI_HAS_EGL
     wl_egl_window* ensure_egl_window();
+    void destroy_egl_window();
 #endif
 
     /// Presents a BGRA8 software framebuffer via `wl_shm` (partial damage supported).
@@ -86,11 +87,15 @@ public:
     void wait_events() override;
     void wait_events_timeout(int timeout_ms) override;
     void collect_poll_fds(std::vector<int>& out_fds) const override;
+    bool has_pending_events() const override;
+    bool prepare_poll() override;
+    void finish_poll(bool fd_ready) override;
 
     // Protocol listener hooks (public for C listener structs)
     void on_registry_global(wl_registry* reg, uint32_t name, const char* iface, uint32_t version);
     void on_seat_capabilities(uint32_t caps);
-    void on_pointer_enter(uint32_t serial, wl_fixed_t sx, wl_fixed_t sy);
+    void on_pointer_enter(uint32_t serial, wl_surface* surf, wl_fixed_t sx, wl_fixed_t sy);
+    void on_pointer_leave(wl_surface* surf);
     void on_pointer_motion(wl_fixed_t sx, wl_fixed_t sy);
     void on_pointer_button(uint32_t serial, uint32_t button, uint32_t state);
     void on_pointer_axis(uint32_t axis, wl_fixed_t value);
@@ -98,13 +103,14 @@ public:
     void on_keyboard_key(uint32_t key, uint32_t state);
     void on_keyboard_modifiers(uint32_t mods_depressed);
     void on_surface_scale(int32_t factor);
-    void on_xdg_configure(int32_t width, int32_t height);
+    void on_xdg_configure(int32_t width, int32_t height, wl_array* states);
     void on_xdg_close();
 
 #ifdef PRISMAUI_HAS_WAYLAND_TABLET
     struct WaylandTabletToolState {
         WaylandWindow* owner = nullptr;
         zwp_tablet_tool_v2* tool = nullptr;
+        wl_surface* cursor_surface = nullptr;
         uint32_t pointer_id = 1;
         uint32_t enter_serial = 0;
         bool is_eraser = false;
@@ -134,6 +140,7 @@ public:
 #endif
 
 private:
+    void destroy_wayland_resources();
     void release_shm();
     bool ensure_shm_buffer(int w, int h);
     void update_surface_size(int dip_w, int dip_h);
@@ -193,6 +200,8 @@ private:
     bool anim_timer_ = false;
     bool configured_ = false;
     bool maximized_ = false;
+    bool pointer_in_main_surface_ = false;
+    bool poll_read_prepared_ = false;
 
     CursorKind cursor_ = CursorKind::Default;
     uint32_t last_pointer_enter_serial_ = 0;

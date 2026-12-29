@@ -86,6 +86,7 @@ std::unique_ptr<Renderer> create_platform_renderer(PlatformWindow& window,
                                             wl->phys_width(), wl->phys_height())) {
                     return gl3;
                 }
+                wl->destroy_egl_window();
             }
         }
 #endif

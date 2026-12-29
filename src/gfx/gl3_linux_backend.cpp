@@ -209,10 +209,15 @@ GL3LinuxBackend::~GL3LinuxBackend() {
 #endif
 #ifdef PRISMAUI_HAS_EGL
     if (plat_->mode == PlatformState::Mode::Egl && plat_->egl_display != EGL_NO_DISPLAY) {
-        eglMakeCurrent(plat_->egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+        if (eglGetCurrentContext() == plat_->egl_ctx) {
+            eglMakeCurrent(plat_->egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+        }
         if (plat_->egl_surface != EGL_NO_SURFACE) eglDestroySurface(plat_->egl_display, plat_->egl_surface);
         if (plat_->egl_ctx != EGL_NO_CONTEXT) eglDestroyContext(plat_->egl_display, plat_->egl_ctx);
-        eglTerminate(plat_->egl_display);
+        // Do not call `eglTerminate()` here because `EGLDisplay` is shared per `wl_display` across
+        // windows/plugins and `eglInitialize()` is not reference-counted by the EGL spec.
+        plat_->egl_surface = EGL_NO_SURFACE;
+        plat_->egl_ctx = EGL_NO_CONTEXT;
         plat_->egl_display = EGL_NO_DISPLAY;
     }
 #endif
@@ -287,7 +292,7 @@ void* GL3LinuxBackend::native_context() const {
 void GL3LinuxBackend::make_current() const {
 #ifdef PRISMAUI_HAS_GLX
     if (plat_->mode == PlatformState::Mode::Glx && plat_->x_display && plat_->glx_ctx) {
-        if (glXGetCurrentContext() != plat_->glx_ctx) {
+        if (glXGetCurrentContext() != plat_->glx_ctx || glXGetCurrentDrawable() != plat_->x_window) {
             glXMakeCurrent(plat_->x_display, plat_->x_window, plat_->glx_ctx);
         }
         return;
@@ -295,7 +300,7 @@ void GL3LinuxBackend::make_current() const {
 #endif
 #ifdef PRISMAUI_HAS_EGL
     if (plat_->mode == PlatformState::Mode::Egl && plat_->egl_display != EGL_NO_DISPLAY && plat_->egl_ctx != EGL_NO_CONTEXT) {
-        if (eglGetCurrentContext() != plat_->egl_ctx) {
+        if (eglGetCurrentContext() != plat_->egl_ctx || eglGetCurrentSurface(EGL_DRAW) != plat_->egl_surface) {
             eglMakeCurrent(plat_->egl_display, plat_->egl_surface, plat_->egl_surface, plat_->egl_ctx);
         }
     }
@@ -303,10 +308,41 @@ void GL3LinuxBackend::make_current() const {
 }
 
 #ifdef PRISMAUI_HAS_GLX
+namespace {
+
+bool has_glx_extension(const char* ext_str, const char* name) {
+    if (!ext_str || !name) return false;
+    const size_t nlen = std::strlen(name);
+    const char* p = ext_str;
+    while (*p) {
+        while (*p == ' ') ++p;
+        const char* start = p;
+        while (*p && *p != ' ') ++p;
+        if (static_cast<size_t>(p - start) == nlen && std::memcmp(start, name, nlen) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+thread_local bool g_glx_x11_error_seen = false;
+int glx_temp_x11_error_handler(Display*, XErrorEvent*) {
+    g_glx_x11_error_seen = true;
+    return 0;
+}
+
+} // namespace
+
 bool GL3LinuxBackend::initialize_x11(void* x11_display, unsigned long x11_window, int phys_w, int phys_h) {
     if (!x11_display || !x11_window) return false;
     Display* dpy = static_cast<Display*>(x11_display);
     int screen = DefaultScreen(dpy);
+
+    XWindowAttributes wa{};
+    if (!XGetWindowAttributes(dpy, static_cast<::Window>(x11_window), &wa) || !wa.visual) {
+        return false;
+    }
+    const VisualID target_visual_id = XVisualIDFromVisual(wa.visual);
 
     static const int fb_attribs[] = {
         GLX_X_RENDERABLE, True,
@@ -316,35 +352,62 @@ bool GL3LinuxBackend::initialize_x11(void* x11_display, unsigned long x11_window
         GLX_RED_SIZE, 8,
         GLX_GREEN_SIZE, 8,
         GLX_BLUE_SIZE, 8,
-        GLX_ALPHA_SIZE, 8,
         0
     };
 
     int fb_count = 0;
     GLXFBConfig* fbc = glXChooseFBConfig(dpy, screen, fb_attribs, &fb_count);
     if (!fbc || fb_count <= 0) return false;
-    GLXFBConfig chosen = fbc[0];
-    XFree(fbc);
 
-    auto create_attribs = reinterpret_cast<PFN_glXCreateContextAttribsARB>(reinterpret_cast<void*>(
-        glXGetProcAddressARB(reinterpret_cast<const GLubyte*>("glXCreateContextAttribsARB"))));
+    GLXFBConfig chosen = nullptr;
+    for (int i = 0; i < fb_count; ++i) {
+        XVisualInfo* vi = glXGetVisualFromFBConfig(dpy, fbc[i]);
+        if (vi) {
+            const bool match = (vi->visualid == target_visual_id);
+            XFree(vi);
+            if (match) {
+                chosen = fbc[i];
+                break;
+            }
+        }
+    }
+    XFree(fbc);
+    if (!chosen) return false;
+
+    const char* glx_exts = glXQueryExtensionsString(dpy, screen);
+    PFN_glXCreateContextAttribsARB create_attribs = nullptr;
+    if (has_glx_extension(glx_exts, "GLX_ARB_create_context")) {
+        create_attribs = reinterpret_cast<PFN_glXCreateContextAttribsARB>(reinterpret_cast<void*>(
+            glXGetProcAddressARB(reinterpret_cast<const GLubyte*>("glXCreateContextAttribsARB"))));
+    }
 
     GLXContext ctx = nullptr;
     if (create_attribs) {
+        g_glx_x11_error_seen = false;
+        int (*prev_handler)(Display*, XErrorEvent*) = XSetErrorHandler(&glx_temp_x11_error_handler);
         const int attribs_31[] = {
             kGLX_CONTEXT_MAJOR_VERSION_ARB, 3,
             kGLX_CONTEXT_MINOR_VERSION_ARB, 1,
             0
         };
         ctx = create_attribs(dpy, chosen, nullptr, True, attribs_31);
-        if (!ctx) {
+        XSync(dpy, False);
+        if (!ctx || g_glx_x11_error_seen) {
+            if (ctx) { glXDestroyContext(dpy, ctx); ctx = nullptr; }
+            g_glx_x11_error_seen = false;
             const int attribs_30[] = {
                 kGLX_CONTEXT_MAJOR_VERSION_ARB, 3,
                 kGLX_CONTEXT_MINOR_VERSION_ARB, 0,
                 0
             };
             ctx = create_attribs(dpy, chosen, nullptr, True, attribs_30);
+            XSync(dpy, False);
+            if (g_glx_x11_error_seen && ctx) {
+                glXDestroyContext(dpy, ctx);
+                ctx = nullptr;
+            }
         }
+        XSetErrorHandler(prev_handler);
     }
     if (!ctx) {
         ctx = glXCreateNewContext(dpy, chosen, GLX_RGBA_TYPE, nullptr, True);
@@ -360,8 +423,10 @@ bool GL3LinuxBackend::initialize_x11(void* x11_display, unsigned long x11_window
     plat_->x_display = dpy;
     plat_->x_window = static_cast<::Window>(x11_window);
     plat_->glx_ctx = ctx;
-    plat_->glx_swap_interval = reinterpret_cast<PFN_glXSwapIntervalEXT>(reinterpret_cast<void*>(
-        glXGetProcAddressARB(reinterpret_cast<const GLubyte*>("glXSwapIntervalEXT"))));
+    plat_->glx_swap_interval = has_glx_extension(glx_exts, "GLX_EXT_swap_control")
+        ? reinterpret_cast<PFN_glXSwapIntervalEXT>(reinterpret_cast<void*>(
+              glXGetProcAddressARB(reinterpret_cast<const GLubyte*>("glXSwapIntervalEXT"))))
+        : nullptr;
 
     width_ = std::max(1, phys_w);
     height_ = std::max(1, phys_h);
@@ -373,29 +438,35 @@ bool GL3LinuxBackend::initialize_x11(void* x11_display, unsigned long x11_window
 bool GL3LinuxBackend::initialize_wayland(void* wl_display, void* wl_egl_window, int phys_w, int phys_h) {
     if (!wl_display || !wl_egl_window) return false;
 
-    EGLDisplay edpy = eglGetDisplay(static_cast<EGLNativeDisplayType>(wl_display));
+    constexpr EGLenum kEGL_PLATFORM_WAYLAND_KHR = 0x31D8;
+    using PFN_eglGetPlatformDisplayEXT = EGLDisplay (*)(EGLenum, void*, const EGLint*);
+    EGLDisplay edpy = EGL_NO_DISPLAY;
+    auto get_plat_dpy = reinterpret_cast<PFN_eglGetPlatformDisplayEXT>(
+        eglGetProcAddress("eglGetPlatformDisplayEXT"));
+    if (get_plat_dpy) {
+        edpy = get_plat_dpy(kEGL_PLATFORM_WAYLAND_KHR, wl_display, nullptr);
+    }
+    if (edpy == EGL_NO_DISPLAY) {
+        edpy = eglGetDisplay(static_cast<EGLNativeDisplayType>(wl_display));
+    }
     if (edpy == EGL_NO_DISPLAY) return false;
 
     EGLint major = 0, minor = 0;
     if (!eglInitialize(edpy, &major, &minor)) return false;
-    if (!eglBindAPI(EGL_OPENGL_API)) {
-        eglTerminate(edpy);
-        return false;
-    }
+    if (!eglBindAPI(EGL_OPENGL_API)) return false;
 
     static const EGLint cfg_attribs[] = {
         EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
         EGL_RED_SIZE, 8,
         EGL_GREEN_SIZE, 8,
         EGL_BLUE_SIZE, 8,
-        EGL_ALPHA_SIZE, 8,
+        EGL_ALPHA_SIZE, 0,
         EGL_RENDERABLE_TYPE, EGL_OPENGL_BIT,
         EGL_NONE
     };
     EGLConfig cfg = nullptr;
     EGLint num_cfg = 0;
     if (!eglChooseConfig(edpy, cfg_attribs, &cfg, 1, &num_cfg) || num_cfg < 1) {
-        eglTerminate(edpy);
         return false;
     }
 
@@ -413,23 +484,18 @@ bool GL3LinuxBackend::initialize_wayland(void* wl_display, void* wl_egl_window, 
         };
         ectx = eglCreateContext(edpy, cfg, EGL_NO_CONTEXT, ctx_attribs_30);
     }
-    if (ectx == EGL_NO_CONTEXT) {
-        eglTerminate(edpy);
-        return false;
-    }
+    if (ectx == EGL_NO_CONTEXT) return false;
 
     EGLSurface esurf = eglCreateWindowSurface(
         edpy, cfg, reinterpret_cast<EGLNativeWindowType>(wl_egl_window), nullptr);
     if (esurf == EGL_NO_SURFACE) {
         eglDestroyContext(edpy, ectx);
-        eglTerminate(edpy);
         return false;
     }
 
     if (!eglMakeCurrent(edpy, esurf, esurf, ectx)) {
         eglDestroySurface(edpy, esurf);
         eglDestroyContext(edpy, ectx);
-        eglTerminate(edpy);
         return false;
     }
 

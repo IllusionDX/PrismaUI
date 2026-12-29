@@ -1,6 +1,7 @@
 #if defined(__linux__) && defined(PRISMAUI_HAS_X11)
 
 #include <X11/Xlib.h>
+#include <X11/XKBlib.h>
 #include <X11/Xatom.h>
 #include <X11/Xresource.h>
 #include <X11/Xutil.h>
@@ -253,13 +254,25 @@ bool X11Window::init_common(int dip_w, int dip_h, ::Window parent, bool embedded
     cbs_ = std::move(cbs);
     is_child_ = embedded;
 
+#if defined(__linux__)
+    if (pipe2(wake_pipe_, O_NONBLOCK | O_CLOEXEC) != 0) {
+        wake_pipe_[0] = wake_pipe_[1] = -1;
+    }
+#else
     if (pipe(wake_pipe_) == 0) {
         fcntl(wake_pipe_[0], F_SETFL, O_NONBLOCK);
         fcntl(wake_pipe_[1], F_SETFL, O_NONBLOCK);
+        fcntl(wake_pipe_[0], F_SETFD, FD_CLOEXEC);
+        fcntl(wake_pipe_[1], F_SETFD, FD_CLOEXEC);
     }
+#endif
 
     display_ = XOpenDisplay(nullptr);
     if (!display_) return false;
+    {
+        Bool detectable = False;
+        XkbSetDetectableAutoRepeat(display_, True, &detectable);
+    }
     detect_dpi();
 
     int screen = DefaultScreen(display_);
@@ -283,6 +296,7 @@ bool X11Window::init_common(int dip_w, int dip_h, ::Window parent, bool embedded
     if (!window_) return false;
 
     wm_delete_             = XInternAtom(display_, "WM_DELETE_WINDOW", False);
+    atom_wm_protocols_     = XInternAtom(display_, "WM_PROTOCOLS", False);
     atom_clipboard_        = XInternAtom(display_, "CLIPBOARD", False);
     atom_utf8_             = XInternAtom(display_, "UTF8_STRING", False);
     atom_targets_          = XInternAtom(display_, "TARGETS", False);
@@ -955,6 +969,10 @@ void X11Window::collect_poll_fds(std::vector<int>& out_fds) const {
     }
 }
 
+bool X11Window::has_pending_events() const {
+    return display_ != nullptr && XPending(display_) > 0;
+}
+
 void X11Window::pump_events() {
     if (!display_) return;
     if (wake_pipe_[0] >= 0) {
@@ -986,7 +1004,10 @@ void X11Window::wait_events_timeout(int timeout_ms) {
         fds[1].events = POLLIN;
         nfds = 2;
     }
-    poll(fds, static_cast<nfds_t>(nfds), timeout_ms);
+    int ret = poll(fds, static_cast<nfds_t>(nfds), timeout_ms);
+    if (ret > 0 && (fds[0].revents & (POLLERR | POLLHUP))) {
+        open_ = false;
+    }
 }
 
 void X11Window::init_xinput2() {
@@ -1005,11 +1026,12 @@ void X11Window::init_xinput2() {
 
     scan_xi2_devices();
 
+    // Per XInput 2.x spec, XI_HierarchyChanged may ONLY be selected on RootWindow with XIAllDevices;
+    // selecting it on a client window with XIAllMasterDevices raises an unconditional BadValue error.
     unsigned char mask_bytes[XIMaskLen(XI_LASTEVENT)] = {};
     XISetMask(mask_bytes, XI_ButtonPress);
     XISetMask(mask_bytes, XI_ButtonRelease);
     XISetMask(mask_bytes, XI_Motion);
-    XISetMask(mask_bytes, XI_HierarchyChanged);
 #ifdef XI_TouchBegin
     if (minor >= 2) {
         XISetMask(mask_bytes, XI_TouchBegin);
@@ -1022,6 +1044,14 @@ void X11Window::init_xinput2() {
     evmask.mask_len = sizeof(mask_bytes);
     evmask.mask = mask_bytes;
     XISelectEvents(display_, window_, &evmask, 1);
+
+    unsigned char root_mask_bytes[XIMaskLen(XI_LASTEVENT)] = {};
+    XISetMask(root_mask_bytes, XI_HierarchyChanged);
+    XIEventMask root_mask{};
+    root_mask.deviceid = XIAllDevices;
+    root_mask.mask_len = sizeof(root_mask_bytes);
+    root_mask.mask = root_mask_bytes;
+    XISelectEvents(display_, DefaultRootWindow(display_), &root_mask, 1);
 
     XSelectInput(display_, window_,
                  ExposureMask | StructureNotifyMask | KeyPressMask | KeyReleaseMask |
@@ -1085,21 +1115,21 @@ void X11Window::scan_xi2_devices() {
                 } else if (la.find("wheel") != std::string::npos || la.find("slider") != std::string::npos) {
                     info.tangential_axis = v->number;
                     info.tangential_min = v->min;
-                    info.tangential_max = (v->max > v->min) ? v->max : 1.0;
+                    info.tangential_max = (v->max > v->min) ? v->max : (v->min + 1.0);
                 } else if (la.find("tilt x") != std::string::npos) {
                     info.tilt_x_axis = v->number;
                     info.tilt_x_min = v->min;
-                    info.tilt_x_max = (v->max > v->min) ? v->max : 60.0;
+                    info.tilt_x_max = (v->max > v->min) ? v->max : (v->min + 60.0);
                     info.last_tilt_x = normalize_symmetric_tilt_deg(v->value, info.tilt_x_min, info.tilt_x_max);
                 } else if (la.find("tilt y") != std::string::npos) {
                     info.tilt_y_axis = v->number;
                     info.tilt_y_min = v->min;
-                    info.tilt_y_max = (v->max > v->min) ? v->max : 60.0;
+                    info.tilt_y_max = (v->max > v->min) ? v->max : (v->min + 60.0);
                     info.last_tilt_y = normalize_symmetric_tilt_deg(v->value, info.tilt_y_min, info.tilt_y_max);
                 } else if (la.find("rotation") != std::string::npos || la.find("twist") != std::string::npos) {
                     info.twist_axis = v->number;
                     info.twist_min = v->min;
-                    info.twist_max = (v->max > v->min) ? v->max : 360.0;
+                    info.twist_max = (v->max > v->min) ? v->max : (v->min + 360.0);
                     double norm = (v->value - info.twist_min) / (info.twist_max - info.twist_min);
                     info.last_twist = static_cast<float>(std::clamp(norm * 360.0, 0.0, 360.0));
                 }
@@ -1184,7 +1214,7 @@ void X11Window::handle_xi2_event(const void* cookie_data, int evtype) {
             else if (xie->detail == 3) pe.buttons_mask |= pointer_buttons::Right;
         } else if (evtype == XI_ButtonRelease) {
             if (xie->detail == 1) pe.buttons_mask &= ~pointer_buttons::Left;
-            else if (xie->detail == 2) pe.buttons_mask &= ~pointer_buttons::Barrel;
+            else if (xie->detail == 2 || xie->detail == 8 || xie->detail == 9) pe.buttons_mask &= ~pointer_buttons::Barrel;
             else if (xie->detail == 3) pe.buttons_mask &= ~pointer_buttons::Right;
         }
         if (dev.type == PointerType::Eraser) pe.buttons_mask |= pointer_buttons::Eraser;
@@ -1412,36 +1442,60 @@ void X11Window::handle_event(XEvent& ev) {
             if (cbs_.on_window_focus) cbs_.on_window_focus(true);
             break;
         case FocusOut:
+            set_pointer_lock(false);
+            set_capture(false);
             if (xic_) XUnsetICFocus(xic_);
             if (cbs_.on_window_focus) cbs_.on_window_focus(false);
             break;
         case KeyPress:
         case KeyRelease: {
-            if (xic_ && XFilterEvent(&ev, window_)) break;
-            char buf[64]{};
+            if (xic_ && XFilterEvent(&ev, kX11None)) break;
+            if (ev.type == KeyRelease && XEventsQueued(display_, QueuedAfterReading) > 0) {
+                // Fallback auto-repeat filter when XkbSetDetectableAutoRepeat is unavailable.
+                XEvent next_ev{};
+                XPeekEvent(display_, &next_ev);
+                if (next_ev.type == KeyPress &&
+                    next_ev.xkey.time == ev.xkey.time &&
+                    next_ev.xkey.keycode == ev.xkey.keycode) {
+                    break;
+                }
+            }
+            char stack_buf[64]{};
+            std::string dyn_buf;
+            const char* text_ptr = stack_buf;
             KeySym ks = NoSymbol;
             int n = 0;
+            bool has_keysym = true;
+            bool has_chars = true;
             if (ev.type == KeyPress && xic_) {
                 int lookup_status = 0;
-                n = Xutf8LookupString(xic_, &ev.xkey, buf, static_cast<int>(sizeof(buf) - 1), &ks, &lookup_status);
+                n = Xutf8LookupString(xic_, &ev.xkey, stack_buf, static_cast<int>(sizeof(stack_buf) - 1), &ks, &lookup_status);
+                if (lookup_status == XBufferOverflow && n > 0) {
+                    dyn_buf.resize(static_cast<size_t>(n));
+                    n = Xutf8LookupString(xic_, &ev.xkey, dyn_buf.data(), n, &ks, &lookup_status);
+                    text_ptr = dyn_buf.data();
+                }
+                has_keysym = (lookup_status == XLookupKeySym || lookup_status == XLookupBoth);
+                has_chars  = (lookup_status == XLookupChars || lookup_status == XLookupBoth);
+                if (!has_chars) n = 0;
             } else {
-                n = XLookupString(&ev.xkey, buf, static_cast<int>(sizeof(buf) - 1), &ks, nullptr);
+                n = XLookupString(&ev.xkey, stack_buf, static_cast<int>(sizeof(stack_buf) - 1), &ks, nullptr);
             }
             KeyEvent ke{};
-            ke.key_code = keysym_to_key_code(ks);
+            ke.key_code = has_keysym ? keysym_to_key_code(ks) : 0u;
             ke.pressed = (ev.type == KeyPress);
             ke.mods = x11_mods(ev.xkey.state);
             if (ke.key_code != 0 && cbs_.on_key) cbs_.on_key(ke);
             if (ev.type == KeyPress && !ke.mods.ctrl && !ke.mods.alt && !ke.mods.super && n > 0) {
                 if (cbs_.on_ime_composition && n > 1) {
                     ImeCompositionEvent ice{};
-                    ice.committed_text.assign(buf, static_cast<size_t>(n));
+                    ice.committed_text.assign(text_ptr, static_cast<size_t>(n));
                     ice.committed = true;
                     cbs_.on_ime_composition(ice);
                     if (ice.handled) break;
                 }
                 if (cbs_.on_text_input) {
-                    emit_utf8_text_events(buf, n, cbs_.on_text_input);
+                    emit_utf8_text_events(text_ptr, n, cbs_.on_text_input);
                 }
             }
             break;
@@ -1469,7 +1523,7 @@ void X11Window::handle_event(XEvent& ev) {
                                     reinterpret_cast<const unsigned char*>(targets), 4);
                     reply.property = prop;
                 }
-            } else {
+            } else if (req->selection == atom_clipboard_) {
                 if (req->target == atom_utf8_ || req->target == XA_STRING) {
                     XChangeProperty(display_, req->requestor, prop, req->target, 8, PropModeReplace,
                                     reinterpret_cast<const unsigned char*>(owned_clipboard_.data()),
@@ -1511,7 +1565,8 @@ void X11Window::handle_event(XEvent& ev) {
             break;
         }
         case ClientMessage: {
-            if (static_cast<Atom>(ev.xclient.data.l[0]) == wm_delete_) {
+            if (ev.xclient.message_type == atom_wm_protocols_ &&
+                static_cast<Atom>(ev.xclient.data.l[0]) == wm_delete_) {
                 if (cbs_.on_close_requested && !cbs_.on_close_requested()) {
                     break; // Close vetoed by application
                 }
