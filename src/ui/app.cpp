@@ -190,6 +190,7 @@ struct UiSurface::Impl final : public Window {
 
     float last_dpi_scale = 1.0f;
     bool needs_redraw = true;
+    bool quit_requested = false;
     Status last_status = Status::Ok();
     std::chrono::steady_clock::time_point last_frame_time = std::chrono::steady_clock::now();
     PlatformWindowCallbacks active_cbs{};
@@ -375,8 +376,14 @@ struct UiSurface::Impl final : public Window {
         return plat ? plat->tablet_backend() : TabletBackendMode::WindowsInk;
     }
 
-    void request_redraw() override { needs_redraw = true; }
-    void quit() override { plat->close(); }
+    void request_redraw() override {
+        if (!quit_requested) needs_redraw = true;
+    }
+    void quit() override {
+        quit_requested = true;
+        needs_redraw = false;
+        if (plat) plat->close();
+    }
 
     void drain_tasks() {
         if (drain_ui_tasks() > 0) {
@@ -1340,7 +1347,7 @@ struct UiSurface::Impl final : public Window {
     }
 
     void render_frame() {
-        if (!render_fn || !renderer || !plat) return;
+        if (quit_requested || !render_fn || !renderer || !plat) return;
         drain_tasks();
         needs_redraw = false;
 
@@ -1495,8 +1502,8 @@ int UiSurface::run_loop() {
 }
 
 bool UiSurface::is_open() const { return impl_->plat && impl_->plat->is_open(); }
-bool UiSurface::needs_redraw() const { return impl_->needs_redraw; }
-bool UiSurface::has_active_animations() const { return impl_->transitions.has_active_animations(); }
+bool UiSurface::needs_redraw() const { return !impl_->quit_requested && impl_->needs_redraw; }
+bool UiSurface::has_active_animations() const { return !impl_->quit_requested && impl_->transitions.has_active_animations(); }
 void UiSurface::pump_events() { if (impl_->plat) impl_->plat->pump_events(); }
 void UiSurface::wait_events() { if (impl_->plat) impl_->plat->wait_events(); }
 void UiSurface::wait_events_timeout(int timeout_ms) { if (impl_->plat) impl_->plat->wait_events_timeout(timeout_ms); }
