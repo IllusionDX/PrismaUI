@@ -173,6 +173,10 @@ private:
     Microsoft::WRL::ComPtr<ID3D11SamplerState> point_sampler_;
 
     TextureHandle cpu_upload_tex_{};
+    std::vector<ClipStatePx> scaled_clips_;
+    std::vector<uint32_t> cmd_order_;
+    SceneCoalesceScratch coalesce_scratch_;
+    std::vector<ActiveLayer> active_layers_scratch_;
 };
 
 } // namespace prismaui

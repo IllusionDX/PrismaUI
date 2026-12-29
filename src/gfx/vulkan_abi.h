@@ -205,7 +205,8 @@ enum VkDescriptorType : int32_t {
 };
 
 enum VkVertexInputRate : int32_t {
-    VK_VERTEX_INPUT_RATE_VERTEX = 0
+    VK_VERTEX_INPUT_RATE_VERTEX = 0,
+    VK_VERTEX_INPUT_RATE_INSTANCE = 1
 };
 
 enum VkImageType : int32_t {

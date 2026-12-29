@@ -838,6 +838,7 @@ bool VulkanBackend::create_pipelines() {
 
     auto build_pipe = [&](vk::VkShaderModule vs, vk::VkShaderModule fs,
                           vk::VkPipelineLayout layout, uint32_t stride,
+                          vk::VkVertexInputRate input_rate,
                           const std::vector<vk::VkVertexInputAttributeDescription>& attrs,
                           vk::VkPipeline& out_pipe) -> bool {
         if (out_pipe) {
@@ -857,7 +858,7 @@ bool VulkanBackend::create_pipelines() {
         vk::VkVertexInputBindingDescription bind{};
         bind.binding = 0;
         bind.stride = stride;
-        bind.inputRate = vk::VK_VERTEX_INPUT_RATE_VERTEX;
+        bind.inputRate = input_rate;
 
         vk::VkPipelineVertexInputStateCreateInfo vi{};
         vi.sType = vk::VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
@@ -937,30 +938,34 @@ bool VulkanBackend::create_pipelines() {
 
     bool ok = m_qvs && m_qfs && m_tvs && m_tfs && m_mfs && m_lvs && m_lfs && m_pvs && m_pfs;
     if (ok) {
-        ok &= build_pipe(m_qvs, m_qfs, shared_->no_tex_layout, sizeof(QuadVertex), {
-            {0, 0, vk::VK_FORMAT_R32G32_SFLOAT, offsetof(QuadVertex, pos)},
-            {1, 0, vk::VK_FORMAT_R32G32_SFLOAT, offsetof(QuadVertex, uv)},
-            {2, 0, vk::VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(QuadVertex, rect)},
-            {3, 0, vk::VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(QuadVertex, inner_rect)},
-            {4, 0, vk::VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(QuadVertex, bg_start)},
-            {5, 0, vk::VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(QuadVertex, bg_end)},
-            {6, 0, vk::VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(QuadVertex, border_color)},
-            {7, 0, vk::VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(QuadVertex, radii)},
-            {8, 0, vk::VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(QuadVertex, params)}
+        ok &= build_pipe(m_qvs, m_qfs, shared_->no_tex_layout, sizeof(QuadInstance),
+                         vk::VK_VERTEX_INPUT_RATE_INSTANCE, {
+            {0, 0, vk::VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(QuadInstance, rect)},
+            {1, 0, vk::VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(QuadInstance, inner_rect)},
+            {2, 0, vk::VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(QuadInstance, bg_start)},
+            {3, 0, vk::VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(QuadInstance, bg_end)},
+            {4, 0, vk::VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(QuadInstance, border_color)},
+            {5, 0, vk::VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(QuadInstance, radii)},
+            {6, 0, vk::VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(QuadInstance, params)}
         }, quad_pipe_);
 
         const std::vector<vk::VkVertexInputAttributeDescription> tex_attrs = {
-            {0, 0, vk::VK_FORMAT_R32G32_SFLOAT, offsetof(TexVertex, pos)},
-            {1, 0, vk::VK_FORMAT_R32G32_SFLOAT, offsetof(TexVertex, uv)},
-            {2, 0, vk::VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(TexVertex, tint)},
-            {3, 0, vk::VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(TexVertex, params)}
+            {0, 0, vk::VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(TexInstance, corners01)},
+            {1, 0, vk::VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(TexInstance, corners23)},
+            {2, 0, vk::VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(TexInstance, uv_rect)},
+            {3, 0, vk::VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(TexInstance, tint)},
+            {4, 0, vk::VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(TexInstance, params)}
         };
-        ok &= build_pipe(m_tvs, m_tfs, shared_->tex_layout, sizeof(TexVertex), tex_attrs, tex_pipe_);
-        ok &= build_pipe(m_tvs, m_mfs, shared_->tex_layout, sizeof(TexVertex), tex_attrs, msdf_pipe_);
-        ok &= build_pipe(m_lvs, m_lfs, shared_->no_tex_layout, sizeof(float) * 2, {
+        ok &= build_pipe(m_tvs, m_tfs, shared_->tex_layout, sizeof(TexInstance),
+                         vk::VK_VERTEX_INPUT_RATE_INSTANCE, tex_attrs, tex_pipe_);
+        ok &= build_pipe(m_tvs, m_mfs, shared_->tex_layout, sizeof(TexInstance),
+                         vk::VK_VERTEX_INPUT_RATE_INSTANCE, tex_attrs, msdf_pipe_);
+        ok &= build_pipe(m_lvs, m_lfs, shared_->no_tex_layout, sizeof(float) * 2,
+                         vk::VK_VERTEX_INPUT_RATE_VERTEX, {
             {0, 0, vk::VK_FORMAT_R32G32_SFLOAT, 0}
         }, line_pipe_);
-        ok &= build_pipe(m_pvs, m_pfs, shared_->no_tex_layout, sizeof(MeshVertex), {
+        ok &= build_pipe(m_pvs, m_pfs, shared_->no_tex_layout, sizeof(MeshVertex),
+                         vk::VK_VERTEX_INPUT_RATE_VERTEX, {
             {0, 0, vk::VK_FORMAT_R32G32_SFLOAT, offsetof(MeshVertex, pos)},
             {1, 0, vk::VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(MeshVertex, color)}
         }, mesh_pipe_);
@@ -1442,16 +1447,17 @@ void VulkanBackend::render(const Scene& scene, Color clear_color, float dpi_scal
         return;
     }
 
+    const auto& raw_cmds = scene.commands();
     size_t max_layer_depth = 0;
     size_t cur_layer_depth = 0;
-    for (const auto& cmd : scene.commands()) {
+    for (const auto& cmd : raw_cmds) {
         if (cmd.kind == PrimitiveKind::PushLayer) {
             ++cur_layer_depth;
             max_layer_depth = std::max(max_layer_depth, cur_layer_depth);
         } else if (cmd.kind == PrimitiveKind::PopLayer) {
             if (cur_layer_depth > 0) --cur_layer_depth;
         } else if (cmd.kind == PrimitiveKind::CpuFramebuffer) {
-            const auto& v = cmd.cpu_fb.view;
+            const auto& v = scene.cpu_fb(cmd).view;
             if (v.valid()) {
                 if (!cpu_upload_tex_.valid() || cpu_upload_tex_.width != v.width || cpu_upload_tex_.height != v.height) {
                     vk_->vkDeviceWaitIdle(device_);
@@ -1477,120 +1483,136 @@ void VulkanBackend::render(const Scene& scene, Color clear_color, float dpi_scal
         }
     }
 
-    struct DrawOp {
-        enum Kind { Quad, Tex, Msdf, Line, Mesh, PushL, PopL, Custom } kind = Quad;
-        size_t vb_byte_offset = 0;
-        uint32_t vertex_count = 0;
-        ClipStatePx clip{};
-        vk::VkDescriptorSet desc_set = 0;
-        float line_seg[4]{};
-        float line_col[4]{};
-        float line_thick = 1.0f;
-        float layer_opacity = 1.0f;
-        size_t layer_slot = 0;
-        CustomGpuDrawHandle custom_cb;
-        Rect custom_bounds_px{};
-    };
+    struct ClearDrawOpsGuard {
+        std::vector<DrawOp>& ops;
+        ~ClearDrawOpsGuard() { ops.clear(); }
+    } clear_ops_guard{draw_ops_};
 
-    std::vector<uint8_t> vb_bytes;
-    vb_bytes.reserve(64 * 1024);
-    std::vector<DrawOp> ops;
-    ops.reserve(scene.commands().size());
+    vb_staging_.clear();
+    if (vb_staging_.capacity() < 64 * 1024) vb_staging_.reserve(64 * 1024);
+    draw_ops_.clear();
+    if (draw_ops_.capacity() < raw_cmds.size()) draw_ops_.reserve(raw_cmds.size());
+    active_layers_scratch_.clear();
 
-    auto clip_equal = [](const ClipStatePx& a, const ClipStatePx& b) {
+    const auto& scene_clips = scene.clips();
+    scaled_clips_.resize(scene_clips.size());
+    for (size_t i = 0; i < scene_clips.size(); ++i) {
+        const SceneClip& sc = scene_clips[i];
+        ClipStatePx& cs = scaled_clips_[i];
+        cs.scissor = {sc.scissor.x * dpi_scale, sc.scissor.y * dpi_scale,
+                      sc.scissor.w * dpi_scale, sc.scissor.h * dpi_scale};
+        cs.r0_rect = {sc.clip_rect.x * dpi_scale, sc.clip_rect.y * dpi_scale,
+                      sc.clip_rect.w * dpi_scale, sc.clip_rect.h * dpi_scale};
+        cs.r0_radii = {sc.clip_radii.tl * dpi_scale, sc.clip_radii.tr * dpi_scale,
+                       sc.clip_radii.br * dpi_scale, sc.clip_radii.bl * dpi_scale};
+        cs.r1_rect = {sc.outer_clip_rect.x * dpi_scale, sc.outer_clip_rect.y * dpi_scale,
+                      sc.outer_clip_rect.w * dpi_scale, sc.outer_clip_rect.h * dpi_scale};
+        cs.r1_radii = {sc.outer_clip_radii.tl * dpi_scale, sc.outer_clip_radii.tr * dpi_scale,
+                       sc.outer_clip_radii.br * dpi_scale, sc.outer_clip_radii.bl * dpi_scale};
+    }
+
+    auto clip_equal = [&](uint32_t a_id, uint32_t b_id) noexcept -> bool {
+        if (a_id == b_id) return true;
+        const ClipStatePx& a = scaled_clips_[a_id];
+        const ClipStatePx& b = scaled_clips_[b_id];
         return rect_close(a.scissor, b.scissor) &&
                rect_close(a.r0_rect, b.r0_rect) && corners_close(a.r0_radii, b.r0_radii) &&
                rect_close(a.r1_rect, b.r1_rect) && corners_close(a.r1_radii, b.r1_radii);
     };
 
     auto alloc_verts = [&](const void* data, size_t bytes, size_t align) -> size_t {
-        size_t off = align_up(vb_bytes.size(), align);
-        vb_bytes.resize(off + bytes);
-        std::memcpy(vb_bytes.data() + off, data, bytes);
+        size_t off = align_up(vb_staging_.size(), align);
+        vb_staging_.resize(off + bytes);
+        std::memcpy(vb_staging_.data() + off, data, bytes);
         return off;
     };
 
-    struct ActiveL { size_t slot; float opacity; ClipStatePx parent_clip; };
-    std::vector<ActiveL> active_l;
-    const auto& scene_mesh = scene.mesh_vertices();
+    uint64_t cached_tex_id = 0;
+    const GpuTextureEntry* cached_tex_entry = nullptr;
+    auto lookup_texture = [&](uint64_t id) -> const GpuTextureEntry* {
+        if (id == cached_tex_id && cached_tex_entry) return cached_tex_entry;
+        auto it = shared_->textures.find(id);
+        if (it == shared_->textures.end()) return nullptr;
+        cached_tex_id = id;
+        cached_tex_entry = &it->second;
+        return cached_tex_entry;
+    };
 
-    auto append_tex_quad_pts = [&](const ClipStatePx& cs, vk::VkDescriptorSet ds, bool is_msdf,
+    const auto& scene_mesh = scene.mesh_vertices();
+    scene.build_coalesced_indices(cmd_order_, coalesce_scratch_);
+
+    auto append_tex_quad_pts = [&](uint32_t clip_id, vk::VkDescriptorSet ds, bool is_msdf,
                                    const float xy[4][2],
                                    float u0, float v0, float u1, float v1,
                                    const float tint[4], const float params[4]) {
-        const float tri_xy[6][2] = {
-            {xy[0][0], xy[0][1]}, {xy[1][0], xy[1][1]}, {xy[3][0], xy[3][1]},
-            {xy[1][0], xy[1][1]}, {xy[2][0], xy[2][1]}, {xy[3][0], xy[3][1]}
-        };
-        const float uv[6][2] = {{u0, v0}, {u1, v0}, {u0, v1}, {u1, v0}, {u1, v1}, {u0, v1}};
-        TexVertex tv[6]{};
-        for (int i = 0; i < 6; ++i) {
-            tv[i].pos[0] = tri_xy[i][0]; tv[i].pos[1] = tri_xy[i][1];
-            tv[i].uv[0] = uv[i][0];      tv[i].uv[1] = uv[i][1];
-            std::memcpy(tv[i].tint, tint, sizeof(tv[i].tint));
-            std::memcpy(tv[i].params, params, sizeof(tv[i].params));
-        }
+        TexInstance ti{};
+        ti.corners01[0] = xy[0][0]; ti.corners01[1] = xy[0][1];
+        ti.corners01[2] = xy[1][0]; ti.corners01[3] = xy[1][1];
+        ti.corners23[0] = xy[2][0]; ti.corners23[1] = xy[2][1];
+        ti.corners23[2] = xy[3][0]; ti.corners23[3] = xy[3][1];
+        ti.uv_rect[0] = u0; ti.uv_rect[1] = v0; ti.uv_rect[2] = u1; ti.uv_rect[3] = v1;
+        std::memcpy(ti.tint, tint, sizeof(ti.tint));
+        std::memcpy(ti.params, params, sizeof(ti.params));
+
         DrawOp::Kind k = is_msdf ? DrawOp::Msdf : DrawOp::Tex;
-        if (!ops.empty() && ops.back().kind == k && ops.back().desc_set == ds &&
-            clip_equal(ops.back().clip, cs) &&
-            ops.back().vb_byte_offset + ops.back().vertex_count * sizeof(TexVertex) == vb_bytes.size()) {
-            vb_bytes.resize(vb_bytes.size() + sizeof(tv));
-            std::memcpy(vb_bytes.data() + vb_bytes.size() - sizeof(tv), tv, sizeof(tv));
-            ops.back().vertex_count += 6;
+        if (!draw_ops_.empty() && draw_ops_.back().kind == k && draw_ops_.back().desc_set == ds &&
+            clip_equal(draw_ops_.back().clip_id, clip_id) &&
+            draw_ops_.back().vb_byte_offset +
+                static_cast<size_t>(draw_ops_.back().instance_count) * sizeof(TexInstance) == vb_staging_.size()) {
+            vb_staging_.resize(vb_staging_.size() + sizeof(ti));
+            std::memcpy(vb_staging_.data() + vb_staging_.size() - sizeof(ti), &ti, sizeof(ti));
+            draw_ops_.back().instance_count += 1;
         } else {
-            size_t off = alloc_verts(tv, sizeof(tv), 16);
+            size_t off = alloc_verts(&ti, sizeof(ti), 16);
             DrawOp op{};
             op.kind = k;
+            op.clip_id = clip_id;
             op.vb_byte_offset = off;
             op.vertex_count = 6;
-            op.clip = cs;
+            op.instance_count = 1;
             op.desc_set = ds;
-            ops.push_back(std::move(op));
+            draw_ops_.push_back(std::move(op));
         }
     };
 
-    auto append_tex_quad = [&](const ClipStatePx& cs, vk::VkDescriptorSet ds, bool is_msdf,
+    auto append_tex_quad = [&](uint32_t clip_id, vk::VkDescriptorSet ds, bool is_msdf,
                                float x, float y, float w, float h,
                                float u0, float v0, float u1, float v1,
                                const float tint[4], const float params[4]) {
         const float x1 = x + w, y1 = y + h;
         const float xy[4][2] = {{x, y}, {x1, y}, {x1, y1}, {x, y1}};
-        append_tex_quad_pts(cs, ds, is_msdf, xy, u0, v0, u1, v1, tint, params);
+        append_tex_quad_pts(clip_id, ds, is_msdf, xy, u0, v0, u1, v1, tint, params);
     };
 
-    for (const auto& cmd : scene.commands()) {
-        ClipStatePx cs{};
-        cs.scissor = {cmd.clip.x * dpi_scale, cmd.clip.y * dpi_scale, cmd.clip.w * dpi_scale, cmd.clip.h * dpi_scale};
-        cs.r0_rect = {cmd.clip_rect.x * dpi_scale, cmd.clip_rect.y * dpi_scale, cmd.clip_rect.w * dpi_scale, cmd.clip_rect.h * dpi_scale};
-        cs.r0_radii = {cmd.clip_radii.tl * dpi_scale, cmd.clip_radii.tr * dpi_scale, cmd.clip_radii.br * dpi_scale, cmd.clip_radii.bl * dpi_scale};
-        cs.r1_rect = {cmd.outer_clip_rect.x * dpi_scale, cmd.outer_clip_rect.y * dpi_scale, cmd.outer_clip_rect.w * dpi_scale, cmd.outer_clip_rect.h * dpi_scale};
-        cs.r1_radii = {cmd.outer_clip_radii.tl * dpi_scale, cmd.outer_clip_radii.tr * dpi_scale, cmd.outer_clip_radii.br * dpi_scale, cmd.outer_clip_radii.bl * dpi_scale};
+    for (uint32_t cmd_idx : cmd_order_) {
+        const SceneCommand& cmd = raw_cmds[cmd_idx];
+        const ClipStatePx& cs = scaled_clips_[cmd.clip_id];
 
         if (cmd.kind == PrimitiveKind::PushLayer) {
-            size_t lslot = active_l.size();
+            size_t lslot = active_layers_scratch_.size();
             if (lslot < layer_pool_.size()) {
                 DrawOp op{};
                 op.kind = DrawOp::PushL;
                 op.layer_slot = lslot;
-                ops.push_back(std::move(op));
-                active_l.push_back({lslot, std::clamp(cmd.layer.opacity, 0.0f, 1.0f), cs});
+                draw_ops_.push_back(std::move(op));
+                active_layers_scratch_.push_back({lslot, std::clamp(cmd.layer_opacity, 0.0f, 1.0f), cmd.clip_id});
             }
             continue;
         }
         if (cmd.kind == PrimitiveKind::PopLayer) {
-            if (!active_l.empty()) {
-                ActiveL popped = active_l.back();
-                active_l.pop_back();
+            if (!active_layers_scratch_.empty()) {
+                ActiveLayerState popped = active_layers_scratch_.back();
+                active_layers_scratch_.pop_back();
                 DrawOp op{};
                 op.kind = DrawOp::PopL;
                 op.layer_slot = popped.slot;
                 op.layer_opacity = popped.opacity;
-                ops.push_back(std::move(op));
+                draw_ops_.push_back(std::move(op));
 
-                if (popped.opacity > 0.0f && !popped.parent_clip.scissor.empty()) {
+                if (popped.opacity > 0.0f && !scaled_clips_[popped.parent_clip_id].scissor.empty()) {
                     float tint[4] = {1.0f, 1.0f, 1.0f, popped.opacity};
                     float params[4] = {0.0f, 0.0f, 0.0f, 2.0f};
-                    append_tex_quad(popped.parent_clip, layer_pool_[popped.slot].desc_set, false,
+                    append_tex_quad(popped.parent_clip_id, layer_pool_[popped.slot].desc_set, false,
                                     0.0f, 0.0f, static_cast<float>(width_), static_cast<float>(height_),
                                     0.0f, 0.0f, 1.0f, 1.0f, tint, params);
                 }
@@ -1601,9 +1623,9 @@ void VulkanBackend::render(const Scene& scene, Color clear_color, float dpi_scal
         if (cs.scissor.empty()) continue;
 
         if (cmd.kind == PrimitiveKind::Quad || cmd.kind == PrimitiveKind::Shadow) {
-            float rect[4]{}, inner[4]{}, bg0[4]{}, bg1[4]{}, border[4]{}, radii[4]{}, params[4]{};
+            QuadInstance qi{};
             if (cmd.kind == PrimitiveKind::Quad) {
-                const auto& q = cmd.quad;
+                const auto& q = scene.quad(cmd);
                 float x = q.bounds.x * dpi_scale, y = q.bounds.y * dpi_scale;
                 float w = q.bounds.w * dpi_scale, h = q.bounds.h * dpi_scale;
                 if (q.snap_to_pixel) {
@@ -1613,105 +1635,97 @@ void VulkanBackend::render(const Scene& scene, Color clear_color, float dpi_scal
                     x = rx; y = ry;
                 }
                 if (w <= 0.0f || h <= 0.0f) continue;
-                rect[0] = x; rect[1] = y; rect[2] = w; rect[3] = h;
-                bg0[0] = q.background.r; bg0[1] = q.background.g; bg0[2] = q.background.b; bg0[3] = q.background.a;
-                bg1[0] = q.background_end.r; bg1[1] = q.background_end.g; bg1[2] = q.background_end.b; bg1[3] = q.background_end.a;
-                border[0] = q.border_color.r; border[1] = q.border_color.g; border[2] = q.border_color.b; border[3] = q.border_color.a;
-                radii[0] = q.corner_radii.tr * dpi_scale; radii[1] = q.corner_radii.br * dpi_scale;
-                radii[2] = q.corner_radii.tl * dpi_scale; radii[3] = q.corner_radii.bl * dpi_scale;
-                params[0] = q.border_width > 0.0f
-                                ? (q.snap_to_pixel ? std::max(1.0f, std::round(q.border_width * dpi_scale))
-                                                   : q.border_width * dpi_scale)
-                                : 0.0f;
+                qi.rect[0] = x; qi.rect[1] = y; qi.rect[2] = w; qi.rect[3] = h;
+                qi.bg_start[0] = q.background.r; qi.bg_start[1] = q.background.g;
+                qi.bg_start[2] = q.background.b; qi.bg_start[3] = q.background.a;
+                qi.bg_end[0] = q.background_end.r; qi.bg_end[1] = q.background_end.g;
+                qi.bg_end[2] = q.background_end.b; qi.bg_end[3] = q.background_end.a;
+                qi.border_color[0] = q.border_color.r; qi.border_color[1] = q.border_color.g;
+                qi.border_color[2] = q.border_color.b; qi.border_color[3] = q.border_color.a;
+                qi.radii[0] = q.corner_radii.tr * dpi_scale; qi.radii[1] = q.corner_radii.br * dpi_scale;
+                qi.radii[2] = q.corner_radii.tl * dpi_scale; qi.radii[3] = q.corner_radii.bl * dpi_scale;
+                qi.params[0] = q.border_width > 0.0f
+                                   ? (q.snap_to_pixel ? std::max(1.0f, std::round(q.border_width * dpi_scale))
+                                                      : q.border_width * dpi_scale)
+                                   : 0.0f;
                 if (q.gradient == GradientDirection::Checkerboard) {
-                    inner[0] = q.pattern_offset.x * dpi_scale;
-                    inner[1] = q.pattern_offset.y * dpi_scale;
-                    params[1] = std::max(1.0f, q.pattern_size * dpi_scale);
+                    qi.inner_rect[0] = q.pattern_offset.x * dpi_scale;
+                    qi.inner_rect[1] = q.pattern_offset.y * dpi_scale;
+                    qi.params[1] = std::max(1.0f, q.pattern_size * dpi_scale);
                 }
-                params[3] = static_cast<float>(q.gradient);
+                qi.params[3] = static_cast<float>(q.gradient);
             } else {
-                const auto& s = cmd.shadow;
+                const auto& s = scene.shadow(cmd);
                 float blur = std::max(0.0f, s.shadow.blur * dpi_scale);
                 float spread = s.shadow.spread * dpi_scale;
-                bg0[0] = s.shadow.color.r; bg0[1] = s.shadow.color.g; bg0[2] = s.shadow.color.b; bg0[3] = s.shadow.color.a;
+                qi.bg_start[0] = s.shadow.color.r; qi.bg_start[1] = s.shadow.color.g;
+                qi.bg_start[2] = s.shadow.color.b; qi.bg_start[3] = s.shadow.color.a;
                 if (s.shadow.inset) {
-                    rect[0] = s.bounds.x * dpi_scale; rect[1] = s.bounds.y * dpi_scale;
-                    rect[2] = s.bounds.w * dpi_scale; rect[3] = s.bounds.h * dpi_scale;
-                    inner[0] = (s.bounds.x + s.shadow.offset.x) * dpi_scale + spread;
-                    inner[1] = (s.bounds.y + s.shadow.offset.y) * dpi_scale + spread;
-                    inner[2] = std::max(0.0f, s.bounds.w * dpi_scale - spread * 2.0f);
-                    inner[3] = std::max(0.0f, s.bounds.h * dpi_scale - spread * 2.0f);
-                    radii[0] = std::max(0.0f, s.corner_radii.tr * dpi_scale);
-                    radii[1] = std::max(0.0f, s.corner_radii.br * dpi_scale);
-                    radii[2] = std::max(0.0f, s.corner_radii.tl * dpi_scale);
-                    radii[3] = std::max(0.0f, s.corner_radii.bl * dpi_scale);
-                    params[0] = spread; params[1] = blur; params[2] = 2.0f;
+                    qi.rect[0] = s.bounds.x * dpi_scale; qi.rect[1] = s.bounds.y * dpi_scale;
+                    qi.rect[2] = s.bounds.w * dpi_scale; qi.rect[3] = s.bounds.h * dpi_scale;
+                    qi.inner_rect[0] = (s.bounds.x + s.shadow.offset.x) * dpi_scale + spread;
+                    qi.inner_rect[1] = (s.bounds.y + s.shadow.offset.y) * dpi_scale + spread;
+                    qi.inner_rect[2] = std::max(0.0f, s.bounds.w * dpi_scale - spread * 2.0f);
+                    qi.inner_rect[3] = std::max(0.0f, s.bounds.h * dpi_scale - spread * 2.0f);
+                    qi.radii[0] = std::max(0.0f, s.corner_radii.tr * dpi_scale);
+                    qi.radii[1] = std::max(0.0f, s.corner_radii.br * dpi_scale);
+                    qi.radii[2] = std::max(0.0f, s.corner_radii.tl * dpi_scale);
+                    qi.radii[3] = std::max(0.0f, s.corner_radii.bl * dpi_scale);
+                    qi.params[0] = spread; qi.params[1] = blur; qi.params[2] = 2.0f;
                 } else {
                     float pad = blur * 2.0f + 2.0f;
-                    inner[0] = (s.bounds.x + s.shadow.offset.x) * dpi_scale - spread;
-                    inner[1] = (s.bounds.y + s.shadow.offset.y) * dpi_scale - spread;
-                    inner[2] = std::max(1.0f, s.bounds.w * dpi_scale + spread * 2.0f);
-                    inner[3] = std::max(1.0f, s.bounds.h * dpi_scale + spread * 2.0f);
-                    rect[0] = inner[0] - pad; rect[1] = inner[1] - pad;
-                    rect[2] = inner[2] + pad * 2.0f; rect[3] = inner[3] + pad * 2.0f;
-                    radii[0] = std::max(0.0f, s.corner_radii.tr * dpi_scale + spread);
-                    radii[1] = std::max(0.0f, s.corner_radii.br * dpi_scale + spread);
-                    radii[2] = std::max(0.0f, s.corner_radii.tl * dpi_scale + spread);
-                    radii[3] = std::max(0.0f, s.corner_radii.bl * dpi_scale + spread);
-                    params[1] = blur; params[2] = 1.0f;
+                    qi.inner_rect[0] = (s.bounds.x + s.shadow.offset.x) * dpi_scale - spread;
+                    qi.inner_rect[1] = (s.bounds.y + s.shadow.offset.y) * dpi_scale - spread;
+                    qi.inner_rect[2] = std::max(1.0f, s.bounds.w * dpi_scale + spread * 2.0f);
+                    qi.inner_rect[3] = std::max(1.0f, s.bounds.h * dpi_scale + spread * 2.0f);
+                    qi.rect[0] = qi.inner_rect[0] - pad; qi.rect[1] = qi.inner_rect[1] - pad;
+                    qi.rect[2] = qi.inner_rect[2] + pad * 2.0f; qi.rect[3] = qi.inner_rect[3] + pad * 2.0f;
+                    qi.radii[0] = std::max(0.0f, s.corner_radii.tr * dpi_scale + spread);
+                    qi.radii[1] = std::max(0.0f, s.corner_radii.br * dpi_scale + spread);
+                    qi.radii[2] = std::max(0.0f, s.corner_radii.tl * dpi_scale + spread);
+                    qi.radii[3] = std::max(0.0f, s.corner_radii.bl * dpi_scale + spread);
+                    qi.params[1] = blur; qi.params[2] = 1.0f;
                 }
             }
 
-            const float x0 = rect[0], y0 = rect[1], x1 = rect[0] + rect[2], y1 = rect[1] + rect[3];
-            const float xy[6][2] = {{x0, y0}, {x1, y0}, {x0, y1}, {x1, y0}, {x1, y1}, {x0, y1}};
-            const float uv[6][2] = {{0, 0}, {1, 0}, {0, 1}, {1, 0}, {1, 1}, {0, 1}};
-            QuadVertex qv[6]{};
-            for (int i = 0; i < 6; ++i) {
-                qv[i].pos[0] = xy[i][0]; qv[i].pos[1] = xy[i][1];
-                qv[i].uv[0] = uv[i][0];  qv[i].uv[1] = uv[i][1];
-                std::memcpy(qv[i].rect, rect, sizeof(rect));
-                std::memcpy(qv[i].inner_rect, inner, sizeof(inner));
-                std::memcpy(qv[i].bg_start, bg0, sizeof(bg0));
-                std::memcpy(qv[i].bg_end, bg1, sizeof(bg1));
-                std::memcpy(qv[i].border_color, border, sizeof(border));
-                std::memcpy(qv[i].radii, radii, sizeof(radii));
-                std::memcpy(qv[i].params, params, sizeof(params));
-            }
-            if (!ops.empty() && ops.back().kind == DrawOp::Quad && clip_equal(ops.back().clip, cs) &&
-                ops.back().vb_byte_offset + ops.back().vertex_count * sizeof(QuadVertex) == vb_bytes.size()) {
-                vb_bytes.resize(vb_bytes.size() + sizeof(qv));
-                std::memcpy(vb_bytes.data() + vb_bytes.size() - sizeof(qv), qv, sizeof(qv));
-                ops.back().vertex_count += 6;
+            if (!draw_ops_.empty() && draw_ops_.back().kind == DrawOp::Quad &&
+                clip_equal(draw_ops_.back().clip_id, cmd.clip_id) &&
+                draw_ops_.back().vb_byte_offset +
+                    static_cast<size_t>(draw_ops_.back().instance_count) * sizeof(QuadInstance) == vb_staging_.size()) {
+                vb_staging_.resize(vb_staging_.size() + sizeof(qi));
+                std::memcpy(vb_staging_.data() + vb_staging_.size() - sizeof(qi), &qi, sizeof(qi));
+                draw_ops_.back().instance_count += 1;
             } else {
-                size_t off = alloc_verts(qv, sizeof(qv), 16);
+                size_t off = alloc_verts(&qi, sizeof(qi), 16);
                 DrawOp op{};
                 op.kind = DrawOp::Quad;
+                op.clip_id = cmd.clip_id;
                 op.vb_byte_offset = off;
                 op.vertex_count = 6;
-                op.clip = cs;
-                ops.push_back(std::move(op));
+                op.instance_count = 1;
+                draw_ops_.push_back(std::move(op));
             }
         } else if (cmd.kind == PrimitiveKind::TextureQuad || cmd.kind == PrimitiveKind::MsdfIcon) {
-            bool is_msdf = (cmd.kind == PrimitiveKind::MsdfIcon);
-            const TextureHandle& th = is_msdf ? cmd.msdf_icon.texture : cmd.tex_quad.texture;
-            if (!owns_texture(th)) continue;
-            auto it = shared_->textures.find(th.id);
-            if (it == shared_->textures.end()) continue;
-            bool nearest = is_msdf ? false : cmd.tex_quad.nearest_filter;
-            vk::VkDescriptorSet ds = nearest ? it->second.desc_nearest : it->second.desc_linear;
-            if (!ds) continue;
-
+            const bool is_msdf = (cmd.kind == PrimitiveKind::MsdfIcon);
             if (is_msdf) {
-                const auto& ic = cmd.msdf_icon;
+                const auto& ic = scene.msdf_icon(cmd);
+                if (!owns_texture(ic.texture)) continue;
+                const GpuTextureEntry* te = lookup_texture(ic.texture.id);
+                if (!te || !te->desc_linear) continue;
                 float tint[4] = {ic.tint.r, ic.tint.g, ic.tint.b, ic.tint.a};
-                float params[4] = {ic.px_range, static_cast<float>(it->second.width), static_cast<float>(it->second.height), 1.0f};
-                append_tex_quad(cs, ds, true,
+                float params[4] = {ic.px_range, static_cast<float>(te->width), static_cast<float>(te->height), 1.0f};
+                append_tex_quad(cmd.clip_id, te->desc_linear, true,
                                 ic.bounds.x * dpi_scale, ic.bounds.y * dpi_scale,
                                 ic.bounds.w * dpi_scale, ic.bounds.h * dpi_scale,
                                 ic.uv_rect.x, ic.uv_rect.y, ic.uv_rect.right(), ic.uv_rect.bottom(),
                                 tint, params);
             } else {
-                const auto& tq = cmd.tex_quad;
+                const auto& tq = scene.tex_quad(cmd);
+                if (!owns_texture(tq.texture)) continue;
+                const GpuTextureEntry* te = lookup_texture(tq.texture.id);
+                if (!te) continue;
+                vk::VkDescriptorSet ds = tq.nearest_filter ? te->desc_nearest : te->desc_linear;
+                if (!ds) continue;
                 float tint[4] = {tq.tint.r, tq.tint.g, tq.tint.b, tq.tint.a};
                 float mode = (tq.alpha_mode == AlphaMode::Premultiplied) ? 2.0f : 0.0f;
                 float params[4] = {0, 0, 0, mode};
@@ -1722,11 +1736,11 @@ void VulkanBackend::render(const Scene& scene, Color clear_color, float dpi_scal
                         {tq.quad_pts[2].x * dpi_scale, tq.quad_pts[2].y * dpi_scale},
                         {tq.quad_pts[3].x * dpi_scale, tq.quad_pts[3].y * dpi_scale}
                     };
-                    append_tex_quad_pts(cs, ds, false, xy,
+                    append_tex_quad_pts(cmd.clip_id, ds, false, xy,
                                         tq.uv_rect.x, tq.uv_rect.y, tq.uv_rect.right(), tq.uv_rect.bottom(),
                                         tint, params);
                 } else {
-                    append_tex_quad(cs, ds, false,
+                    append_tex_quad(cmd.clip_id, ds, false,
                                     tq.bounds.x * dpi_scale, tq.bounds.y * dpi_scale,
                                     tq.bounds.w * dpi_scale, tq.bounds.h * dpi_scale,
                                     tq.uv_rect.x, tq.uv_rect.y, tq.uv_rect.right(), tq.uv_rect.bottom(),
@@ -1735,42 +1749,46 @@ void VulkanBackend::render(const Scene& scene, Color clear_color, float dpi_scal
             }
         } else if (cmd.kind == PrimitiveKind::CpuFramebuffer) {
             if (!cpu_upload_tex_.valid()) continue;
-            auto it = shared_->textures.find(cpu_upload_tex_.id);
-            if (it == shared_->textures.end() || !it->second.desc_linear) continue;
+            const GpuTextureEntry* te = lookup_texture(cpu_upload_tex_.id);
+            if (!te || !te->desc_linear) continue;
+            const auto& fb = scene.cpu_fb(cmd);
             float tint[4] = {1, 1, 1, 1};
-            float mode = (cmd.cpu_fb.view.alpha_mode == AlphaMode::Premultiplied) ? 2.0f : 0.0f;
+            float mode = (fb.view.alpha_mode == AlphaMode::Premultiplied) ? 2.0f : 0.0f;
             float params[4] = {0, 0, 0, mode};
-            append_tex_quad(cs, it->second.desc_linear, false,
-                            cmd.cpu_fb.bounds.x * dpi_scale, cmd.cpu_fb.bounds.y * dpi_scale,
-                            cmd.cpu_fb.bounds.w * dpi_scale, cmd.cpu_fb.bounds.h * dpi_scale,
+            append_tex_quad(cmd.clip_id, te->desc_linear, false,
+                            fb.bounds.x * dpi_scale, fb.bounds.y * dpi_scale,
+                            fb.bounds.w * dpi_scale, fb.bounds.h * dpi_scale,
                             0.0f, 0.0f, 1.0f, 1.0f, tint, params);
         } else if (cmd.kind == PrimitiveKind::TriangleMesh) {
-            const uint32_t first = cmd.mesh.first_vertex;
-            const uint32_t cnt = cmd.mesh.vertex_count;
+            const uint32_t first = cmd.payload_index;
+            const uint32_t cnt = cmd.vertex_count;
             if (cnt < 3 || static_cast<size_t>(first) + static_cast<size_t>(cnt) > scene_mesh.size()) continue;
-            std::vector<MeshVertex> mv(cnt);
+            mesh_scratch_.resize(cnt);
             for (uint32_t i = 0; i < cnt; ++i) {
                 const PathVertex& pv = scene_mesh[first + i];
-                mv[i] = {{pv.pos.x * dpi_scale, pv.pos.y * dpi_scale},
-                         {pv.color.r, pv.color.g, pv.color.b, pv.color.a}};
+                mesh_scratch_[i] = {{pv.pos.x * dpi_scale, pv.pos.y * dpi_scale},
+                                    {pv.color.r, pv.color.g, pv.color.b, pv.color.a}};
             }
-            const size_t bytes = mv.size() * sizeof(MeshVertex);
-            if (!ops.empty() && ops.back().kind == DrawOp::Mesh && clip_equal(ops.back().clip, cs) &&
-                ops.back().vb_byte_offset + ops.back().vertex_count * sizeof(MeshVertex) == vb_bytes.size()) {
-                vb_bytes.resize(vb_bytes.size() + bytes);
-                std::memcpy(vb_bytes.data() + vb_bytes.size() - bytes, mv.data(), bytes);
-                ops.back().vertex_count += cnt;
+            const size_t bytes = static_cast<size_t>(cnt) * sizeof(MeshVertex);
+            if (!draw_ops_.empty() && draw_ops_.back().kind == DrawOp::Mesh &&
+                clip_equal(draw_ops_.back().clip_id, cmd.clip_id) &&
+                draw_ops_.back().vb_byte_offset +
+                    static_cast<size_t>(draw_ops_.back().vertex_count) * sizeof(MeshVertex) == vb_staging_.size()) {
+                vb_staging_.resize(vb_staging_.size() + bytes);
+                std::memcpy(vb_staging_.data() + vb_staging_.size() - bytes, mesh_scratch_.data(), bytes);
+                draw_ops_.back().vertex_count += cnt;
             } else {
-                size_t off = alloc_verts(mv.data(), bytes, 16);
+                size_t off = alloc_verts(mesh_scratch_.data(), bytes, 16);
                 DrawOp op{};
                 op.kind = DrawOp::Mesh;
+                op.clip_id = cmd.clip_id;
                 op.vb_byte_offset = off;
                 op.vertex_count = cnt;
-                op.clip = cs;
-                ops.push_back(std::move(op));
+                op.instance_count = 1;
+                draw_ops_.push_back(std::move(op));
             }
         } else if (cmd.kind == PrimitiveKind::Line) {
-            const auto& ln = cmd.line;
+            const auto& ln = scene.line(cmd);
             float ax = ln.p0.x * dpi_scale, ay = ln.p0.y * dpi_scale;
             float bx = ln.p1.x * dpi_scale, by = ln.p1.y * dpi_scale;
             float thick = std::max(1.0f, ln.thickness * dpi_scale);
@@ -1782,45 +1800,49 @@ void VulkanBackend::render(const Scene& scene, Color clear_color, float dpi_scal
 
             DrawOp op{};
             op.kind = DrawOp::Line;
+            op.clip_id = cmd.clip_id;
             op.vb_byte_offset = off;
             op.vertex_count = 6;
-            op.clip = cs;
+            op.instance_count = 1;
             op.line_seg[0] = ax; op.line_seg[1] = ay; op.line_seg[2] = bx; op.line_seg[3] = by;
             op.line_col[0] = ln.color.r; op.line_col[1] = ln.color.g;
             op.line_col[2] = ln.color.b; op.line_col[3] = ln.color.a;
             op.line_thick = thick;
-            ops.push_back(std::move(op));
-        } else if (cmd.kind == PrimitiveKind::CustomGpuDraw && cmd.custom_draw) {
-            DrawOp op{};
-            op.kind = DrawOp::Custom;
-            op.clip = cs;
-            op.custom_cb = cmd.custom_draw;
-            op.custom_bounds_px = {cmd.custom_bounds.x * dpi_scale, cmd.custom_bounds.y * dpi_scale,
-                                   cmd.custom_bounds.w * dpi_scale, cmd.custom_bounds.h * dpi_scale};
-            ops.push_back(std::move(op));
+            draw_ops_.push_back(std::move(op));
+        } else if (cmd.kind == PrimitiveKind::CustomGpuDraw) {
+            const auto& cd = scene.custom_draw(cmd);
+            if (cd.callback) {
+                DrawOp op{};
+                op.kind = DrawOp::Custom;
+                op.clip_id = cmd.clip_id;
+                op.custom_cb = cd.callback;
+                op.custom_bounds_px = {cd.bounds.x * dpi_scale, cd.bounds.y * dpi_scale,
+                                       cd.bounds.w * dpi_scale, cd.bounds.h * dpi_scale};
+                draw_ops_.push_back(std::move(op));
+            }
         }
     }
 
-    while (!active_l.empty()) {
-        ActiveL popped = active_l.back();
-        active_l.pop_back();
+    while (!active_layers_scratch_.empty()) {
+        ActiveLayerState popped = active_layers_scratch_.back();
+        active_layers_scratch_.pop_back();
         DrawOp op{};
         op.kind = DrawOp::PopL;
         op.layer_slot = popped.slot;
         op.layer_opacity = popped.opacity;
-        ops.push_back(std::move(op));
-        if (popped.opacity > 0.0f && !popped.parent_clip.scissor.empty()) {
+        draw_ops_.push_back(std::move(op));
+        if (popped.opacity > 0.0f && !scaled_clips_[popped.parent_clip_id].scissor.empty()) {
             float tint[4] = {1.0f, 1.0f, 1.0f, popped.opacity};
             float params[4] = {0.0f, 0.0f, 0.0f, 2.0f};
-            append_tex_quad(popped.parent_clip, layer_pool_[popped.slot].desc_set, false,
+            append_tex_quad(popped.parent_clip_id, layer_pool_[popped.slot].desc_set, false,
                             0.0f, 0.0f, static_cast<float>(width_), static_cast<float>(height_),
                             0.0f, 0.0f, 1.0f, 1.0f, tint, params);
         }
     }
 
-    if (!vb_bytes.empty()) {
-        if (!ensure_vb_capacity(slot, vb_bytes.size())) return;
-        std::memcpy(slot.vb_mapped, vb_bytes.data(), vb_bytes.size());
+    if (!vb_staging_.empty()) {
+        if (!ensure_vb_capacity(slot, vb_staging_.size())) return;
+        std::memcpy(slot.vb_mapped, vb_staging_.data(), vb_staging_.size());
     }
 
     vk::VkFramebuffer root_fb = headless_fb_;
@@ -1903,18 +1925,20 @@ void VulkanBackend::render(const Scene& scene, Color clear_color, float dpi_scal
 
     float root_ca = clear_color.a > 0.0f ? clear_color.a : 1.0f;
     begin_pass(root_fb, true, {clear_color.r, clear_color.g, clear_color.b, root_ca});
-    std::vector<size_t> fb_stack;
+    fb_stack_scratch_.clear();
+    vk::VkPipeline bound_pipe = 0;
 
-    for (const auto& op : ops) {
+    for (const auto& op : draw_ops_) {
         if (op.kind == DrawOp::PushL) {
             vk_->vkCmdEndRenderPass(slot.cmd);
-            fb_stack.push_back(op.layer_slot);
+            fb_stack_scratch_.push_back(op.layer_slot);
             begin_pass(layer_pool_[op.layer_slot].fb, true, {0, 0, 0, 0});
+            bound_pipe = 0;
             continue;
         }
         if (op.kind == DrawOp::PopL) {
             vk_->vkCmdEndRenderPass(slot.cmd);
-            if (!fb_stack.empty()) fb_stack.pop_back();
+            if (!fb_stack_scratch_.empty()) fb_stack_scratch_.pop_back();
 
             vk::VkImageMemoryBarrier bar{};
             bar.sType = vk::VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
@@ -1932,11 +1956,13 @@ void VulkanBackend::render(const Scene& scene, Color clear_color, float dpi_scal
                 vk::kVK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
                 0, 0, nullptr, 0, nullptr, 1, &bar);
 
-            vk::VkFramebuffer parent_fb = fb_stack.empty() ? root_fb : layer_pool_[fb_stack.back()].fb;
+            vk::VkFramebuffer parent_fb = fb_stack_scratch_.empty() ? root_fb : layer_pool_[fb_stack_scratch_.back()].fb;
             begin_pass(parent_fb, false, {});
+            bound_pipe = 0;
             continue;
         }
 
+        const ClipStatePx& op_clip = scaled_clips_[op.clip_id];
         auto clamp_floor_vk = [](float v, int max_v) noexcept -> int {
             if (!std::isfinite(v)) return 0;
             const double d = std::floor(static_cast<double>(v));
@@ -1951,18 +1977,19 @@ void VulkanBackend::render(const Scene& scene, Color clear_color, float dpi_scal
             if (d >= static_cast<double>(max_v)) return max_v;
             return static_cast<int>(d);
         };
-        int sx0 = clamp_floor_vk(op.clip.scissor.x, width_);
-        int sy0 = clamp_floor_vk(op.clip.scissor.y, height_);
-        int sx1 = clamp_ceil_vk(op.clip.scissor.right(), width_);
-        int sy1 = clamp_ceil_vk(op.clip.scissor.bottom(), height_);
+        int sx0 = clamp_floor_vk(op_clip.scissor.x, width_);
+        int sy0 = clamp_floor_vk(op_clip.scissor.y, height_);
+        int sx1 = clamp_ceil_vk(op_clip.scissor.right(), width_);
+        int sy1 = clamp_ceil_vk(op_clip.scissor.bottom(), height_);
         if (sx1 <= sx0 || sy1 <= sy0) continue;
 
         vk::VkRect2D sc{{sx0, sy0}, {static_cast<uint32_t>(sx1 - sx0), static_cast<uint32_t>(sy1 - sy0)}};
         vk_->vkCmdSetScissor(slot.cmd, 0, 1, &sc);
 
         if (op.kind == DrawOp::Custom) {
-            op.custom_cb(*this, op.custom_bounds_px, op.clip.scissor);
+            op.custom_cb(*this, op.custom_bounds_px, op_clip.scissor);
             vk_->vkCmdSetViewport(slot.cmd, 0, 1, &vp);
+            bound_pipe = 0;
             continue;
         }
 
@@ -1970,45 +1997,51 @@ void VulkanBackend::render(const Scene& scene, Color clear_color, float dpi_scal
         pc.viewport[0] = static_cast<float>(width_);
         pc.viewport[1] = static_cast<float>(height_);
         pc.viewport[2] = op.line_thick;
-        pc.clip_rect[0] = op.clip.r0_rect.x; pc.clip_rect[1] = op.clip.r0_rect.y;
-        pc.clip_rect[2] = op.clip.r0_rect.w; pc.clip_rect[3] = op.clip.r0_rect.h;
-        pc.clip_radii[0] = op.clip.r0_radii.tr; pc.clip_radii[1] = op.clip.r0_radii.br;
-        pc.clip_radii[2] = op.clip.r0_radii.tl; pc.clip_radii[3] = op.clip.r0_radii.bl;
-        pc.outer_clip_rect[0] = op.clip.r1_rect.x; pc.outer_clip_rect[1] = op.clip.r1_rect.y;
-        pc.outer_clip_rect[2] = op.clip.r1_rect.w; pc.outer_clip_rect[3] = op.clip.r1_rect.h;
-        pc.outer_clip_radii[0] = op.clip.r1_radii.tr; pc.outer_clip_radii[1] = op.clip.r1_radii.br;
-        pc.outer_clip_radii[2] = op.clip.r1_radii.tl; pc.outer_clip_radii[3] = op.clip.r1_radii.bl;
+        pc.clip_rect[0] = op_clip.r0_rect.x; pc.clip_rect[1] = op_clip.r0_rect.y;
+        pc.clip_rect[2] = op_clip.r0_rect.w; pc.clip_rect[3] = op_clip.r0_rect.h;
+        pc.clip_radii[0] = op_clip.r0_radii.tr; pc.clip_radii[1] = op_clip.r0_radii.br;
+        pc.clip_radii[2] = op_clip.r0_radii.tl; pc.clip_radii[3] = op_clip.r0_radii.bl;
+        pc.outer_clip_rect[0] = op_clip.r1_rect.x; pc.outer_clip_rect[1] = op_clip.r1_rect.y;
+        pc.outer_clip_rect[2] = op_clip.r1_rect.w; pc.outer_clip_rect[3] = op_clip.r1_rect.h;
+        pc.outer_clip_radii[0] = op_clip.r1_radii.tr; pc.outer_clip_radii[1] = op_clip.r1_radii.br;
+        pc.outer_clip_radii[2] = op_clip.r1_radii.tl; pc.outer_clip_radii[3] = op_clip.r1_radii.bl;
         std::memcpy(pc.extra0, op.line_seg, sizeof(pc.extra0));
         std::memcpy(pc.extra1, op.line_col, sizeof(pc.extra1));
 
         const vk::VkDeviceSize vb_off = static_cast<vk::VkDeviceSize>(op.vb_byte_offset);
         vk_->vkCmdBindVertexBuffers(slot.cmd, 0, 1, &slot.vb, &vb_off);
 
+        auto bind_pipe_if_needed = [&](vk::VkPipeline pipe) {
+            if (bound_pipe != pipe) {
+                vk_->vkCmdBindPipeline(slot.cmd, vk::VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+                bound_pipe = pipe;
+            }
+        };
+
         if (op.kind == DrawOp::Quad) {
-            vk_->vkCmdBindPipeline(slot.cmd, vk::VK_PIPELINE_BIND_POINT_GRAPHICS, quad_pipe_);
+            bind_pipe_if_needed(quad_pipe_);
             vk_->vkCmdPushConstants(slot.cmd, shared_->no_tex_layout,
                                     vk::kVK_SHADER_STAGE_VERTEX_BIT | vk::kVK_SHADER_STAGE_FRAGMENT_BIT,
                                     0, sizeof(pc), &pc);
         } else if (op.kind == DrawOp::Tex || op.kind == DrawOp::Msdf) {
-            vk_->vkCmdBindPipeline(slot.cmd, vk::VK_PIPELINE_BIND_POINT_GRAPHICS,
-                                    op.kind == DrawOp::Msdf ? msdf_pipe_ : tex_pipe_);
+            bind_pipe_if_needed(op.kind == DrawOp::Msdf ? msdf_pipe_ : tex_pipe_);
             vk_->vkCmdBindDescriptorSets(slot.cmd, vk::VK_PIPELINE_BIND_POINT_GRAPHICS,
                                          shared_->tex_layout, 0, 1, &op.desc_set, 0, nullptr);
             vk_->vkCmdPushConstants(slot.cmd, shared_->tex_layout,
                                     vk::kVK_SHADER_STAGE_VERTEX_BIT | vk::kVK_SHADER_STAGE_FRAGMENT_BIT,
                                     0, sizeof(pc), &pc);
         } else if (op.kind == DrawOp::Line) {
-            vk_->vkCmdBindPipeline(slot.cmd, vk::VK_PIPELINE_BIND_POINT_GRAPHICS, line_pipe_);
+            bind_pipe_if_needed(line_pipe_);
             vk_->vkCmdPushConstants(slot.cmd, shared_->no_tex_layout,
                                     vk::kVK_SHADER_STAGE_VERTEX_BIT | vk::kVK_SHADER_STAGE_FRAGMENT_BIT,
                                     0, sizeof(pc), &pc);
         } else if (op.kind == DrawOp::Mesh) {
-            vk_->vkCmdBindPipeline(slot.cmd, vk::VK_PIPELINE_BIND_POINT_GRAPHICS, mesh_pipe_);
+            bind_pipe_if_needed(mesh_pipe_);
             vk_->vkCmdPushConstants(slot.cmd, shared_->no_tex_layout,
                                     vk::kVK_SHADER_STAGE_VERTEX_BIT | vk::kVK_SHADER_STAGE_FRAGMENT_BIT,
                                     0, sizeof(pc), &pc);
         }
-        vk_->vkCmdDraw(slot.cmd, op.vertex_count, 1, 0, 0);
+        vk_->vkCmdDraw(slot.cmd, op.vertex_count, op.instance_count, 0, 0);
         ++last_draw_calls_;
     }
 

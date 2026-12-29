@@ -158,6 +158,11 @@ private:
     std::vector<MeshVertex> mesh_verts_;
     std::vector<LayerFbo> layer_pool_;
 
+    std::vector<ClipStatePx> scaled_clips_;
+    std::vector<uint32_t> cmd_order_;
+    SceneCoalesceScratch coalesce_scratch_;
+    std::vector<ActiveLayer> active_layers_scratch_;
+
     uint64_t next_tex_id_ = 1;
     std::unordered_map<uint64_t, GpuTextureEntry> textures_;
     TextureHandle cpu_upload_tex_{};
