@@ -1484,7 +1484,7 @@ void VulkanBackend::render(const Scene& scene, Color clear_color, float dpi_scal
         float line_thick = 1.0f;
         float layer_opacity = 1.0f;
         size_t layer_slot = 0;
-        CustomGpuDrawCallback custom_cb;
+        CustomGpuDrawHandle custom_cb;
         Rect custom_bounds_px{};
     };
 

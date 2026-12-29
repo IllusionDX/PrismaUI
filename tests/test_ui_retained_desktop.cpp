@@ -130,7 +130,7 @@ TEST_CASE("String IDs, hover style closures, focus and click dispatch", "[ui][di
     const Hitbox* hb = hitboxes.find_by_id(element_id("btn-inc"));
     CHECK(hb != nullptr);
     CHECK(hb->role == Role::Button);
-    CHECK(hb->aria_label == "Increment");
+    CHECK(hb->aria_label() == "Increment");
     CHECK(hb->tab_stop);
 
     // Tab focus traversal cycles between btn-inc and btn-reset
@@ -140,7 +140,7 @@ TEST_CASE("String IDs, hover style closures, focus and click dispatch", "[ui][di
 
     // Click handler fires cleanly
     ClickEvent ce{{20, 20}, {}, false};
-    hb->on_click(ce, win);
+    hb->callbacks().on_click(ce, win);
     CHECK(clicks == 1);
 
     // Paint verifies hover closure applied #4080FF background to btn-inc

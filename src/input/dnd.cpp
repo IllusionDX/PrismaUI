@@ -29,7 +29,7 @@ void DragController::handle_mouse_down(Vec2 pos, Modifiers /*mods*/, const Hitbo
     std::vector<const Hitbox*> stack;
     hitboxes.hits_at(pos, stack);
     for (const Hitbox* hb : stack) {
-        if (hb->on_drag && hb->id != 0) {
+        if (hb->callbacks().on_drag && hb->id != 0) {
             pending_ = true;
             source_id_ = hb->id;
             press_pos_ = pos;
@@ -48,22 +48,25 @@ void DragController::update_drop_target(Vec2 pos, Modifiers mods,
     hitboxes.hits_at(pos, stack);
     std::vector<uint64_t> ids;
     ids.reserve(stack.size());
-    for (const Hitbox* hb : stack) ids.push_back(hb->id);
+    for (const Hitbox* hb : stack) {
+        if (hb->id != 0) ids.push_back(hb->id);
+    }
 
     // Hold a local copy of payload across callbacks in case `on_drag_over` cancels or re-renders.
     DragPayload payload_copy = payload_;
     for (uint64_t id : ids) {
         if (!active_) return;
         const Hitbox* hb = hitboxes.find_by_id(id);
-        if (!hb || (!hb->on_drag_over && !hb->on_drop)) continue;
-        Vec2 local{pos.x - hb->bounds.x, pos.y - hb->bounds.y};
+        if (!hb) continue;
+        auto cbs = hb->shared_callbacks();
+        if (!cbs || (!cbs->on_drag_over && !cbs->on_drop)) continue;
+        const Vec2 local{pos.x - hb->bounds.x, pos.y - hb->bounds.y};
         bool accepted = false;
-        if (hb->on_drag_over) {
-            auto cb = hb->on_drag_over;
+        if (cbs->on_drag_over) {
             DragOverEvent doe{pos, local, payload_copy, mods, false};
-            cb(doe, window);
+            cbs->on_drag_over(doe, window);
             accepted = doe.accepted;
-        } else if (hb->on_drop) {
+        } else if (cbs->on_drop) {
             accepted = true;
         }
         if (accepted && active_) {
@@ -92,10 +95,10 @@ bool DragController::handle_mouse_move(Vec2 pos, bool left_down, Modifiers mods,
         if ((dx * dx + dy * dy) >= (kHysteresisDip * kHysteresisDip)) {
             pending_ = false;
             if (const Hitbox* src = hitboxes.find_by_id(source_id_)) {
-                if (src->on_drag) {
-                    auto on_drag_cb = src->on_drag;
+                auto cbs = src->shared_callbacks();
+                if (cbs && cbs->on_drag) {
                     DragStartEvent dse{press_pos_, pos, mods};
-                    std::optional<DragPayload> maybe_payload = on_drag_cb(dse, window);
+                    std::optional<DragPayload> maybe_payload = cbs->on_drag(dse, window);
                     if (maybe_payload.has_value() && maybe_payload->valid()) {
                         if (maybe_payload->is_external_files()) {
                             FileDragOptions ext_opts{};
@@ -142,12 +145,13 @@ bool DragController::handle_mouse_up(Vec2 pos, Modifiers mods,
     }
 
     update_drop_target(pos, mods, hitboxes, window);
-    std::function<void(DropEvent&, Window&)> drop_cb;
+    std::shared_ptr<const HitboxCallbacks> drop_cbs;
     Vec2 local{};
     if (drop_target_id_ != 0) {
         if (const Hitbox* target = hitboxes.find_by_id(drop_target_id_)) {
-            if (target->on_drop) {
-                drop_cb = target->on_drop;
+            auto cbs = target->shared_callbacks();
+            if (cbs && cbs->on_drop) {
+                drop_cbs = std::move(cbs);
                 local = {pos.x - target->bounds.x, pos.y - target->bounds.y};
             }
         }
@@ -155,9 +159,9 @@ bool DragController::handle_mouse_up(Vec2 pos, Modifiers mods,
 
     DragPayload moved_payload = std::move(payload_);
     reset();
-    if (drop_cb) {
+    if (drop_cbs && drop_cbs->on_drop) {
         DropEvent de{pos, local, moved_payload, mods, false};
-        drop_cb(de, window);
+        drop_cbs->on_drop(de, window);
     }
     return true;
 }

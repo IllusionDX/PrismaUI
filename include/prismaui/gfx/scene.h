@@ -2,9 +2,12 @@
 
 #include <algorithm>
 #include <cmath>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <span>
+#include <type_traits>
 #include <utility>
 #include <vector>
 #include "prismaui/core/types.h"
@@ -116,6 +119,60 @@ struct RoundedClip {
     }
 };
 
+static_assert(std::is_trivially_copyable_v<QuadPrimitive> && std::is_trivially_destructible_v<QuadPrimitive>);
+static_assert(std::is_trivially_copyable_v<ShadowPrimitive> && std::is_trivially_destructible_v<ShadowPrimitive>);
+static_assert(std::is_trivially_copyable_v<TextureQuadPrimitive> && std::is_trivially_destructible_v<TextureQuadPrimitive>);
+static_assert(std::is_trivially_copyable_v<MsdfIconPrimitive> && std::is_trivially_destructible_v<MsdfIconPrimitive>);
+static_assert(std::is_trivially_copyable_v<CpuFramebufferPrimitive> && std::is_trivially_destructible_v<CpuFramebufferPrimitive>);
+static_assert(std::is_trivially_copyable_v<LinePrimitive> && std::is_trivially_destructible_v<LinePrimitive>);
+static_assert(std::is_trivially_copyable_v<TriangleMeshPrimitive> && std::is_trivially_destructible_v<TriangleMeshPrimitive>);
+static_assert(std::is_trivially_copyable_v<LayerPrimitive> && std::is_trivially_destructible_v<LayerPrimitive>);
+static_assert(std::is_trivially_copyable_v<Rect> && std::is_trivially_destructible_v<Rect>);
+
+// Reference-counted wrapper around `CustomGpuDrawCallback` keeping `SceneCommand` compact across
+// toolchains and allowing `RecordedSceneSlice` replays without cloning heap-allocated functors.
+class CustomGpuDrawHandle {
+public:
+    CustomGpuDrawHandle() noexcept = default;
+    CustomGpuDrawHandle(std::nullptr_t) noexcept {}
+
+    CustomGpuDrawHandle(CustomGpuDrawCallback cb) {
+        if (cb) {
+            cb_ = std::make_shared<const CustomGpuDrawCallback>(std::move(cb));
+        }
+    }
+
+    template <typename Fn>
+        requires (!std::same_as<std::remove_cvref_t<Fn>, CustomGpuDrawHandle> &&
+                  !std::same_as<std::remove_cvref_t<Fn>, CustomGpuDrawCallback> &&
+                  std::constructible_from<CustomGpuDrawCallback, Fn>)
+    CustomGpuDrawHandle(Fn&& fn)
+        : CustomGpuDrawHandle(CustomGpuDrawCallback(std::forward<Fn>(fn))) {}
+
+    explicit operator bool() const noexcept {
+        return cb_ != nullptr && static_cast<bool>(*cb_);
+    }
+
+    void operator()(GpuContext& gpu, Rect bounds_px, Rect clip_px) const {
+        if (cb_ && *cb_) {
+            (*cb_)(gpu, bounds_px, clip_px);
+        }
+    }
+
+    operator CustomGpuDrawCallback() const {
+        if (!cb_ || !*cb_) return {};
+        auto shared = cb_;
+        return [shared](GpuContext& gpu, Rect bounds_px, Rect clip_px) {
+            (*shared)(gpu, bounds_px, clip_px);
+        };
+    }
+
+    const std::shared_ptr<const CustomGpuDrawCallback>& shared() const noexcept { return cb_; }
+
+private:
+    std::shared_ptr<const CustomGpuDrawCallback> cb_;
+};
+
 struct SceneCommand {
     PrimitiveKind kind = PrimitiveKind::Quad;
     Rect clip{};                // Intersected axis-aligned scissor in logical DIPs
@@ -123,17 +180,21 @@ struct SceneCommand {
     Corners clip_radii{};       // Primary rounded clip radii in logical DIPs
     Rect outer_clip_rect{};     // Ancestor rounded clip box when nested rounded clips coexist
     Corners outer_clip_radii{}; // Ancestor rounded clip radii
-    QuadPrimitive quad{};
-    ShadowPrimitive shadow{};
-    TextureQuadPrimitive tex_quad{};
-    MsdfIconPrimitive msdf_icon{};
-    CpuFramebufferPrimitive cpu_fb{};
-    LinePrimitive line{};
-    TriangleMeshPrimitive mesh{};
-    LayerPrimitive layer{};
-    CustomGpuDrawCallback custom_draw;
-    Rect custom_bounds{};
+    union {
+        QuadPrimitive quad{};
+        ShadowPrimitive shadow;
+        TextureQuadPrimitive tex_quad;
+        MsdfIconPrimitive msdf_icon;
+        CpuFramebufferPrimitive cpu_fb;
+        LinePrimitive line;
+        TriangleMeshPrimitive mesh;
+        LayerPrimitive layer;
+        Rect custom_bounds;
+    };
+    CustomGpuDrawHandle custom_draw{};
 };
+
+static_assert(sizeof(SceneCommand) <= 256, "SceneCommand must remain compact");
 
 // Cached slice of `SceneCommand`s and `PathVertex` data recorded by a retained `ViewNode`.
 // Vertex indices inside `commands` are stored relative to `mesh_vertices[0]` so the slice can be
@@ -201,7 +262,7 @@ public:
         const float clamped_op = std::clamp(opacity, 0.0f, 1.0f);
         Rect eff_bounds = bounds.empty() ? current_clip() : current_transform().apply_aabb(bounds).intersect(current_clip());
         SceneCommand cmd = make_cmd(PrimitiveKind::PushLayer);
-        cmd.layer = {eff_bounds, clamped_op};
+        std::construct_at(&cmd.layer, LayerPrimitive{eff_bounds, clamped_op});
         commands_.push_back(std::move(cmd));
         ++layer_depth_;
     }
@@ -311,7 +372,7 @@ public:
                 bg_q.border_widths = {};
                 bg_q.border_color = Color::transparent();
                 SceneCommand cmd = make_cmd(PrimitiveKind::Quad);
-                cmd.quad = bg_q;
+                std::construct_at(&cmd.quad, bg_q);
                 commands_.push_back(std::move(cmd));
             }
             const bool has_r = (q.corner_radii.tl > 0.0f || q.corner_radii.tr > 0.0f ||
@@ -325,7 +386,7 @@ public:
                 sq.background_end = q.border_color;
                 sq.snap_to_pixel = q.snap_to_pixel;
                 SceneCommand cmd = make_cmd(PrimitiveKind::Quad);
-                cmd.quad = sq;
+                std::construct_at(&cmd.quad, sq);
                 commands_.push_back(std::move(cmd));
             };
             const Rect b = q.bounds;
@@ -343,7 +404,7 @@ public:
         }
 
         SceneCommand cmd = make_cmd(PrimitiveKind::Quad);
-        cmd.quad = q;
+        std::construct_at(&cmd.quad, q);
         commands_.push_back(std::move(cmd));
     }
 
@@ -361,7 +422,7 @@ public:
             s.shadow.spread *= sc;
         }
         SceneCommand cmd = make_cmd(PrimitiveKind::Shadow);
-        cmd.shadow = s;
+        std::construct_at(&cmd.shadow, s);
         commands_.push_back(std::move(cmd));
     }
 
@@ -374,7 +435,7 @@ public:
         const Affine2D& xf = current_transform();
         if (!xf.is_identity()) bounds = xf.apply_aabb(bounds);
         SceneCommand cmd = make_cmd(PrimitiveKind::TextureQuad);
-        cmd.tex_quad = {bounds, uv_rect, tex, tint, {}, nearest_filter, alpha_mode};
+        std::construct_at(&cmd.tex_quad, TextureQuadPrimitive{bounds, uv_rect, tex, tint, {}, nearest_filter, alpha_mode});
         commands_.push_back(std::move(cmd));
     }
 
@@ -384,7 +445,7 @@ public:
         const Affine2D& xf = current_transform();
         if (!xf.is_identity()) bounds = xf.apply_aabb(bounds);
         SceneCommand cmd = make_cmd(PrimitiveKind::MsdfIcon);
-        cmd.msdf_icon = {bounds, uv_rect, atlas_tex, tint, px_range};
+        std::construct_at(&cmd.msdf_icon, MsdfIconPrimitive{bounds, uv_rect, atlas_tex, tint, px_range});
         commands_.push_back(std::move(cmd));
     }
 
@@ -393,7 +454,7 @@ public:
         const Affine2D& xf = current_transform();
         if (!xf.is_identity()) bounds = xf.apply_aabb(bounds);
         SceneCommand cmd = make_cmd(PrimitiveKind::CpuFramebuffer);
-        cmd.cpu_fb = {bounds, view};
+        std::construct_at(&cmd.cpu_fb, CpuFramebufferPrimitive{bounds, view});
         commands_.push_back(std::move(cmd));
     }
 
@@ -406,7 +467,7 @@ public:
             thickness *= xf.uniform_scale();
         }
         SceneCommand cmd = make_cmd(PrimitiveKind::Line);
-        cmd.line = {p0, p1, color, thickness};
+        std::construct_at(&cmd.line, LinePrimitive{p0, p1, color, thickness});
         commands_.push_back(std::move(cmd));
     }
 
@@ -439,7 +500,7 @@ public:
             return;
         }
         SceneCommand cmd = make_cmd(PrimitiveKind::TriangleMesh);
-        cmd.mesh = {aabb, first, static_cast<uint32_t>(tri_verts)};
+        std::construct_at(&cmd.mesh, TriangleMeshPrimitive{aabb, first, static_cast<uint32_t>(tri_verts)});
         commands_.push_back(std::move(cmd));
     }
 
@@ -466,7 +527,7 @@ public:
             return;
         }
         SceneCommand cmd = make_cmd(PrimitiveKind::TriangleMesh);
-        cmd.mesh = {aabb, first, count};
+        std::construct_at(&cmd.mesh, TriangleMeshPrimitive{aabb, first, count});
         commands_.push_back(std::move(cmd));
     }
 
@@ -493,7 +554,7 @@ public:
             return;
         }
         SceneCommand cmd = make_cmd(PrimitiveKind::TriangleMesh);
-        cmd.mesh = {aabb, first, count};
+        std::construct_at(&cmd.mesh, TriangleMeshPrimitive{aabb, first, count});
         commands_.push_back(std::move(cmd));
     }
 
@@ -502,8 +563,8 @@ public:
         const Affine2D& xf = current_transform();
         if (!xf.is_identity()) bounds = xf.apply_aabb(bounds);
         SceneCommand cmd = make_cmd(PrimitiveKind::CustomGpuDraw);
-        cmd.custom_bounds = bounds;
-        cmd.custom_draw = std::move(cb);
+        std::construct_at(&cmd.custom_bounds, bounds);
+        cmd.custom_draw = CustomGpuDrawHandle(std::move(cb));
         commands_.push_back(std::move(cmd));
     }
 

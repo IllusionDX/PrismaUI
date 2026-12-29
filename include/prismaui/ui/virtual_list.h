@@ -187,8 +187,13 @@ public:
                 hb.parent_id = cx.parent_hitbox_id;
                 hb.bounds = visible;
                 hb.role = Role::Panel;
-                hb.key_context_chain = cx.context_stack;
-                hb.on_mouse_wheel = on_mouse_wheel_;
+                if (!cx.context_stack.empty() || on_mouse_wheel_) {
+                    HitboxCallbacks& cb = hb.ensure_callbacks();
+                    if (!cx.context_stack.empty()) {
+                        cb.key_context_chain = cx.context_stack.to_vector();
+                    }
+                    cb.on_mouse_wheel = on_mouse_wheel_;
+                }
                 cx.hitboxes.insert(std::move(hb));
                 list_hb_id = eff_id;
             }
@@ -199,6 +204,9 @@ public:
         mounted_.reserve(end_idx - first_idx);
         slice_tree_.set_root_font_size(window.root_font_size());
         LayoutContext slice_lcx{slice_tree_, cx.glyphs, cx.dpi_scale, window.image_cache(), window.root_font_size()};
+
+        const size_t base_ctx_depth = cx.context_stack.size();
+        const size_t base_grp_depth = cx.group_stack.size();
 
         for (size_t idx = first_idx; idx < end_idx; ++idx) {
             ElementPtr item_elem;
@@ -231,6 +239,16 @@ public:
                 : Vec2{bounds.x, bounds.y + item_pos_main - scroll_offset_};
             const Rect screen_b{slot_origin.x + local_b.x, slot_origin.y + local_b.y, local_b.w, local_b.h};
 
+            struct ItemPrepaintGuard {
+                PrepaintContext& cx;
+                size_t ctx_depth;
+                size_t grp_depth;
+                ~ItemPrepaintGuard() noexcept {
+                    cx.context_stack.truncate(ctx_depth);
+                    cx.group_stack.truncate(grp_depth);
+                }
+            } row_guard{cx, base_ctx_depth, base_grp_depth};
+
             PrepaintContext item_pcx{
                 slice_tree_,
                 cx.hitboxes,
@@ -243,10 +261,10 @@ public:
                 cx.glyphs,
                 cx.dpi_scale,
                 list_hb_id,
-                cx.context_stack,
+                cx.context_stack.borrow(),
                 cx.deferred_queue,
                 cx.viewport_rect,
-                cx.group_stack
+                cx.group_stack.borrow()
             };
             item_elem->prepaint(screen_b, window, item_pcx);
             mounted_.push_back({idx, std::move(item_elem), screen_b, slot_origin});
@@ -263,12 +281,21 @@ public:
             scene.paint_quad(q);
         }
 
+        const size_t base_grp_depth = cx.group_stack.size();
         scene.push_clip(bounds, corners_);
         for (auto& m : mounted_) {
             if (m.bounds.bottom() < bounds.y || m.bounds.y > bounds.bottom() ||
                 m.bounds.right() < bounds.x || m.bounds.x > bounds.right()) {
                 continue;
             }
+            struct ItemPaintGuard {
+                PaintContext& cx;
+                size_t grp_depth;
+                ~ItemPaintGuard() noexcept {
+                    cx.group_stack.truncate(grp_depth);
+                }
+            } row_guard{cx, base_grp_depth};
+
             PaintContext item_cx{
                 slice_tree_,
                 cx.gpu,
@@ -283,7 +310,7 @@ public:
                 cx.active_drop_target_id,
                 cx.vectors,
                 cx.images,
-                cx.group_stack
+                cx.group_stack.borrow()
             };
             m.element->paint(m.bounds, scene, item_cx);
         }

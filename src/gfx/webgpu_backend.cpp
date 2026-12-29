@@ -631,7 +631,7 @@ void WebGPUBackend::render(const Scene& scene, Color clear_color, float dpi_scal
         ClipStatePx clip{};
         uint64_t tex_id = 0;
         bool nearest = false;
-        CustomGpuDrawCallback custom_cb;
+        CustomGpuDrawHandle custom_cb;
         Rect custom_bounds_px{};
     };
     std::vector<DrawOp> ops;

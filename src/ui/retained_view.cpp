@@ -187,8 +187,8 @@ void RetainedViewElement::prepaint(Rect bounds, Window& window, PrepaintContext&
         (rec->contains_hitbox_id(cx.focused_id) || rec->contains_hitbox_id(rec->last_focused_id));
     const bool context_changed =
         (cx.parent_hitbox_id != rec->last_parent_hitbox_id) ||
-        (cx.context_stack != rec->last_context_stack) ||
-        (cx.group_stack != rec->last_group_stack);
+        !(cx.context_stack == rec->last_context_stack) ||
+        !(cx.group_stack == rec->last_group_stack);
 
     if (!rec->hitboxes_valid || mouse_changed_here || focus_changed_here || context_changed) {
         HitboxRegistry local_hb;
@@ -201,35 +201,49 @@ void RetainedViewElement::prepaint(Rect bounds, Window& window, PrepaintContext&
             local_clip = local_vp.intersect(parent_local_clip);
         }
 
-        PrepaintContext local_pcx{
-            rec->local_layout,
-            local_hb,
-            mouse_local,
-            cx.captured_id,
-            cx.focused_id,
-            cx.focus_visible,
-            local_clip,
-            {0.0f, 0.0f},
-            cx.glyphs,
-            cx.dpi_scale,
-            cx.parent_hitbox_id,
-            cx.context_stack,
-            cx.deferred_queue,
-            {cx.viewport_rect.x - bounds.x, cx.viewport_rect.y - bounds.y,
-             cx.viewport_rect.w, cx.viewport_rect.h},
-            cx.group_stack
-        };
+        const size_t saved_ctx_depth = cx.context_stack.size();
+        const size_t saved_grp_depth = cx.group_stack.size();
+        {
+            struct SubtreePrepaintGuard {
+                PrepaintContext& cx;
+                size_t ctx_depth;
+                size_t grp_depth;
+                ~SubtreePrepaintGuard() noexcept {
+                    cx.context_stack.truncate(ctx_depth);
+                    cx.group_stack.truncate(grp_depth);
+                }
+            } subtree_guard{cx, saved_ctx_depth, saved_grp_depth};
 
-        Rect root_local_bounds = rec->local_layout.bounds(rec->local_root_id);
-        rec->cached_root->prepaint(root_local_bounds, window, local_pcx);
+            PrepaintContext local_pcx{
+                rec->local_layout,
+                local_hb,
+                mouse_local,
+                cx.captured_id,
+                cx.focused_id,
+                cx.focus_visible,
+                local_clip,
+                {0.0f, 0.0f},
+                cx.glyphs,
+                cx.dpi_scale,
+                cx.parent_hitbox_id,
+                cx.context_stack.borrow(),
+                cx.deferred_queue,
+                {cx.viewport_rect.x - bounds.x, cx.viewport_rect.y - bounds.y,
+                 cx.viewport_rect.w, cx.viewport_rect.h},
+                cx.group_stack.borrow()
+            };
+
+            Rect root_local_bounds = rec->local_layout.bounds(rec->local_root_id);
+            rec->cached_root->prepaint(root_local_bounds, window, local_pcx);
+        }
 
         rec->cached_local_hitboxes = local_hb.all();
         rec->had_mouse_inside = mouse_inside;
         rec->last_mouse_local = mouse_local;
         rec->last_focused_id = cx.focused_id;
         rec->last_parent_hitbox_id = cx.parent_hitbox_id;
-        rec->last_context_stack = cx.context_stack;
-        rec->last_group_stack = cx.group_stack;
+        rec->last_context_stack.assign(cx.context_stack.begin(), cx.context_stack.end());
+        rec->last_group_stack.assign(cx.group_stack.begin(), cx.group_stack.end());
         rec->hitboxes_valid = true;
 
         if (mouse_changed_here || focus_changed_here) {
@@ -280,27 +294,38 @@ void RetainedViewElement::paint(Rect bounds, Scene& scene, PaintContext& cx) {
     const size_t vert_start = scene.mesh_vertices().size();
     const size_t pre_start = scene.pre_pass_callbacks().size();
 
-    PaintContext local_paint_cx{
-        rec->local_layout,
-        cx.gpu,
-        cx.dpi_scale,
-        cx.mouse_pos,
-        cx.dt,
-        cx.transitions,
-        cx.glyphs,
-        bounds.origin(),
-        cx.hitboxes,
-        cx.deferred_queue,
-        cx.active_drop_target_id,
-        cx.vectors,
-        cx.images,
-        cx.group_stack
-    };
+    const size_t saved_grp_depth = cx.group_stack.size();
+    {
+        struct SubtreePaintGuard {
+            PaintContext& cx;
+            size_t grp_depth;
+            ~SubtreePaintGuard() noexcept {
+                cx.group_stack.truncate(grp_depth);
+            }
+        } subtree_guard{cx, saved_grp_depth};
 
-    Rect root_bounds = rec->local_layout.bounds(rec->local_root_id);
-    root_bounds.x += bounds.x;
-    root_bounds.y += bounds.y;
-    rec->cached_root->paint(root_bounds, scene, local_paint_cx);
+        PaintContext local_paint_cx{
+            rec->local_layout,
+            cx.gpu,
+            cx.dpi_scale,
+            cx.mouse_pos,
+            cx.dt,
+            cx.transitions,
+            cx.glyphs,
+            bounds.origin(),
+            cx.hitboxes,
+            cx.deferred_queue,
+            cx.active_drop_target_id,
+            cx.vectors,
+            cx.images,
+            cx.group_stack.borrow()
+        };
+
+        Rect root_bounds = rec->local_layout.bounds(rec->local_root_id);
+        root_bounds.x += bounds.x;
+        root_bounds.y += bounds.y;
+        rec->cached_root->paint(root_bounds, scene, local_paint_cx);
+    }
 
     rec->cached_scene_slice = scene.capture_slice(cmd_start, vert_start, pre_start, bounds.origin());
     rec->dirty_flags &= static_cast<uint8_t>(~ViewDirty_Paint);
