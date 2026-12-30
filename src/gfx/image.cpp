@@ -42,7 +42,7 @@ bool validate_dimensions(int w, int h, int max_dim, size_t& out_rgba_bytes) noex
     return true;
 }
 
-#ifdef PRISMAUI_HAS_IMAGE_CODECS
+#if defined(PRISMAUI_HAS_IMAGE_CODECS) && !defined(PRISMAUI_USE_EXTERNAL_WEBP)
 // ThorVG's static WebP decoder outputs premultiplied `MODE_rgbA`; convert to canonical straight RGBA8.
 void unpremultiply_rgba8_in_place(uint8_t* rgba, size_t pixel_count) noexcept {
     for (size_t i = 0; i < pixel_count; ++i) {
@@ -341,15 +341,23 @@ StatusOr<DecodedImage> decode_image(std::span<const uint8_t> bytes,
         int w = 0, h = 0;
         uint8_t* raw = WebPDecodeRGBA(bytes.data(), bytes.size(), &w, &h);
         if (!raw || w != info.width || h != info.height) {
+#ifdef PRISMAUI_USE_EXTERNAL_WEBP
+            WebPFree(raw);
+#else
             std::free(raw);
+#endif
             return Status::error(StatusCode::InvalidArgument, "Failed to decode WebP payload");
         }
         out.rgba8.assign(raw, raw + rgba_bytes);
+#ifdef PRISMAUI_USE_EXTERNAL_WEBP
+        WebPFree(raw);
+#else
         std::free(raw);
         if (out.has_alpha) {
             unpremultiply_rgba8_in_place(out.rgba8.data(),
                                          static_cast<size_t>(out.width) * static_cast<size_t>(out.height));
         }
+#endif
         return out;
     }
 

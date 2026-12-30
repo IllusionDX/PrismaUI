@@ -226,9 +226,16 @@ if (PRISMAUI_ENABLE_THORVG)
         target_link_libraries(prismaui PRIVATE thorvg::thorvg)
         target_compile_definitions(prismaui PRIVATE PRISMAUI_HAS_THORVG PRISMAUI_HAS_IMAGE_CODECS)
         if (DEFINED PRISMAUI_THORVG_SRC_DIR)
-            set_source_files_properties(src/gfx/image.cpp PROPERTIES
-                INCLUDE_DIRECTORIES "${CMAKE_CURRENT_BINARY_DIR}/thorvg_gen;${PRISMAUI_THORVG_SRC_DIR}/common;${PRISMAUI_THORVG_SRC_DIR}/modules/png/static;${PRISMAUI_THORVG_SRC_DIR}/modules/jpg/static;${PRISMAUI_THORVG_SRC_DIR}/modules/webp/static"
-            )
+            if (PRISMAUI_USE_EXTERNAL_WEBP)
+                target_compile_definitions(prismaui PRIVATE PRISMAUI_USE_EXTERNAL_WEBP)
+                set_source_files_properties(src/gfx/image.cpp PROPERTIES
+                    INCLUDE_DIRECTORIES "${CMAKE_CURRENT_BINARY_DIR}/thorvg_gen;${PRISMAUI_THORVG_SRC_DIR}/common;${PRISMAUI_THORVG_SRC_DIR}/modules/png/static;${PRISMAUI_THORVG_SRC_DIR}/modules/jpg/static"
+                )
+            else()
+                set_source_files_properties(src/gfx/image.cpp PROPERTIES
+                    INCLUDE_DIRECTORIES "${CMAKE_CURRENT_BINARY_DIR}/thorvg_gen;${PRISMAUI_THORVG_SRC_DIR}/common;${PRISMAUI_THORVG_SRC_DIR}/modules/png/static;${PRISMAUI_THORVG_SRC_DIR}/modules/jpg/static;${PRISMAUI_THORVG_SRC_DIR}/modules/webp/static"
+                )
+            endif()
         endif()
     endif()
 endif()

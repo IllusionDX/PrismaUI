@@ -39,12 +39,20 @@ if (thorvg_ADDED)
     file(GLOB TVG_LOTTIE_SRCS     "${TVG_SRC}/modules/lottie/*.cpp")
     file(GLOB TVG_PNG_SRCS        "${TVG_SRC}/modules/png/static/*.cpp")
     file(GLOB TVG_JPG_SRCS        "${TVG_SRC}/modules/jpg/static/*.cpp")
-    file(GLOB TVG_WEBP_SRCS
-        "${TVG_SRC}/modules/webp/static/*.cpp"
-        "${TVG_SRC}/modules/webp/static/dec/*.cpp"
-        "${TVG_SRC}/modules/webp/static/dsp/*.cpp"
-        "${TVG_SRC}/modules/webp/static/utils/*.cpp"
-    )
+    if (TARGET webp)
+        set(PRISMAUI_USE_EXTERNAL_WEBP TRUE)
+        set(TVG_WEBP_SRCS "${TVG_SRC}/modules/webp/external/tvgWebpLoader.cpp")
+        set(TVG_WEBP_INCLUDE_DIR "${TVG_SRC}/modules/webp/external")
+    else()
+        set(PRISMAUI_USE_EXTERNAL_WEBP FALSE)
+        file(GLOB TVG_WEBP_SRCS
+            "${TVG_SRC}/modules/webp/static/*.cpp"
+            "${TVG_SRC}/modules/webp/static/dec/*.cpp"
+            "${TVG_SRC}/modules/webp/static/dsp/*.cpp"
+            "${TVG_SRC}/modules/webp/static/utils/*.cpp"
+        )
+        set(TVG_WEBP_INCLUDE_DIR "${TVG_SRC}/modules/webp/static")
+    endif()
 
     # ThorVG v1.1.4 defines unsized global `operator new` / `operator delete` at the bottom of
     # `tvgInitializer.cpp` without C++14/C++20 sized `operator delete(void*, size_t)` or aligned overloads,
@@ -86,8 +94,12 @@ if (thorvg_ADDED)
             "${TVG_SRC}/modules/lottie/rapidjson"
             "${TVG_SRC}/modules/png/static"
             "${TVG_SRC}/modules/jpg/static"
-            "${TVG_SRC}/modules/webp/static"
+            "${TVG_WEBP_INCLUDE_DIR}"
     )
+
+    if (PRISMAUI_USE_EXTERNAL_WEBP)
+        target_link_libraries(thorvg_static PUBLIC webp)
+    endif()
 
     target_compile_definitions(thorvg_static
         PUBLIC
