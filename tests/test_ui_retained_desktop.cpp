@@ -747,5 +747,66 @@ TEST_CASE("RetainedView prepaint delivers window-space bounds matching mouse eve
     CHECK_NEAR(view->last_local_pick.y, 40.0f, 0.01f);
 }
 
+TEST_CASE("RetainedView namespaces anonymous hitbox auto-IDs to prevent cross-tree hover collisions",
+          "[ui][retained_view][hover]") {
+    using namespace prismaui;
+
+    struct AnonSwatchView final : public RetainedView {
+        ElementPtr render(Window&) override {
+            // Anonymous interactive child (no explicit `.id(...)`) inside a RetainedView.
+            return div().size_full().p(10.0f).child(
+                div().w(40).h(40).bg(rgb(0x111113)).hover_border(rgb(0xFFFFFF)).cursor_pointer()
+            ).into_any();
+        }
+    };
+
+    SoftwareBackend soft;
+    soft.resize(400, 200);
+    HeadlessWindow win(soft.gpu());
+    auto v1 = win.create_view<AnonSwatchView>();
+    auto v2 = win.create_view<AnonSwatchView>();
+
+    // Outer anonymous container with hover/cursor so the root HitboxRegistry allocates auto-ID #1.
+    auto run_hover_at = [&](Vec2 mouse_pos, HitboxRegistry& out_hb) {
+        out_hb.clear();
+        LayoutTree layout;
+        DeferredOverlayQueue deferred;
+        auto root = div().w(400).h(200).flex().flex_row()
+            .bg(rgb(0x18181C)).hover_bg(rgb(0x1A1A20)) // Root anonymous auto-ID #1
+            .child(div().w(120).h(120).child(win.retained_view(v1).size_full()))
+            .child(div().w(120).h(120).child(win.retained_view(v2).size_full()))
+            .into_any();
+        LayoutContext lcx{layout};
+        LayoutNodeId rid = root->request_layout(kInvalidLayoutNode, lcx);
+        layout.compute(rid, {400.0f, 200.0f});
+        PrepaintContext pcx{layout, out_hb, mouse_pos, 0, 0, false,
+                            {0.0f, 0.0f, 400.0f, 200.0f}, {0.0f, 0.0f},
+                            nullptr, 1.0f, 0, {}, &deferred, {0.0f, 0.0f, 400.0f, 200.0f}};
+        root->prepaint(layout.bounds(rid), win, pcx);
+        out_hb.resolve_hover(mouse_pos, 0);
+    };
+
+    // Hovering empty area of outer anonymous container (300, 100) must NOT hover v1's or v2's anonymous child.
+    HitboxRegistry hb;
+    run_hover_at({300.0f, 100.0f}, hb);
+    const Hitbox* outer_hb = hb.top_hit({300.0f, 100.0f});
+    const Hitbox* v1_swatch = hb.top_hit({25.0f, 25.0f});
+    const Hitbox* v2_swatch = hb.top_hit({145.0f, 25.0f});
+    REQUIRE(outer_hb != nullptr);
+    REQUIRE(v1_swatch != nullptr);
+    REQUIRE(v2_swatch != nullptr);
+    CHECK(outer_hb->id != v1_swatch->id);
+    CHECK(outer_hb->id != v2_swatch->id);
+    CHECK(v1_swatch->id != v2_swatch->id);
+    CHECK(hb.is_hovered(outer_hb->id));
+    CHECK(!hb.is_hovered(v1_swatch->id));
+    CHECK(!hb.is_hovered(v2_swatch->id));
+
+    // Hovering v1's swatch must hover ONLY v1's swatch, not v2's swatch.
+    run_hover_at({25.0f, 25.0f}, hb);
+    CHECK(hb.is_hovered(v1_swatch->id));
+    CHECK(!hb.is_hovered(v2_swatch->id));
+}
+
 
 
