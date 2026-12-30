@@ -94,6 +94,7 @@ public:
 
         bool hitboxes_valid = false;
         bool had_mouse_inside = false;
+        Vec2 last_origin{-1e9f, -1e9f};
         Vec2 last_mouse_local{-1e9f, -1e9f};
         uint64_t last_focused_id = 0;
         uint64_t last_parent_hitbox_id = 0;

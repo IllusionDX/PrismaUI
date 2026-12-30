@@ -643,4 +643,109 @@ TEST_CASE("Desktop primitives: timers, close veto, clipboard image and popup men
 #endif
 }
 
+TEST_CASE("RetainedView prepaint delivers window-space bounds matching mouse events across panel moves", "[ui][retained_view]") {
+    using namespace prismaui;
+
+    struct PickWidgetView final : public RetainedView {
+        Rect last_prepaint_bounds{};
+        Vec2 last_local_pick{-1.0f, -1.0f};
+        int hits = 0;
+
+        ElementPtr render(Window&) override {
+            const uint64_t hid = element_id("retained-pick-canvas");
+            return div().size_full().p(10.0f).child(
+                canvas(
+                    [this, hid](Rect b, Window&, PrepaintContext& cx) {
+                        last_prepaint_bounds = b;
+                        Hitbox hb{};
+                        hb.id = hid;
+                        hb.bounds = b.intersect(cx.clip_rect);
+                        auto& cb = hb.ensure_callbacks();
+                        cb.on_mouse_down = [this, b](MouseDownEvent& ev) {
+                            if (b.contains(ev.position)) {
+                                last_local_pick = {ev.position.x - b.x, ev.position.y - b.y};
+                                ++hits;
+                                ev.handled = true;
+                            }
+                        };
+                        cx.hitboxes.insert(std::move(hb));
+                    },
+                    nullptr
+                ).size_full()
+            ).into_any();
+        }
+    };
+
+    SoftwareBackend soft;
+    soft.resize(600, 400);
+    HeadlessWindow win(soft.gpu());
+    auto view_h = win.create_view<PickWidgetView>();
+    auto* view = win.get_view(view_h);
+    REQUIRE(view != nullptr);
+
+    auto run_frame = [&](float panel_x, float panel_y, HitboxRegistry& out_hb) {
+        out_hb.clear();
+        LayoutTree layout;
+        DeferredOverlayQueue deferred;
+        Scene scene;
+        auto root = div().w(600).h(400).child(
+            div().absolute().left(panel_x).top(panel_y).w(200).h(150).child(
+                win.retained_view(view_h).size_full()
+            )
+        ).into_any();
+        LayoutContext lcx{layout};
+        LayoutNodeId rid = root->request_layout(kInvalidLayoutNode, lcx);
+        layout.compute(rid, {600.0f, 400.0f});
+        PrepaintContext pcx{layout, out_hb, {0.0f, 0.0f}, 0, 0, false,
+                            {0.0f, 0.0f, 600.0f, 400.0f}, {0.0f, 0.0f},
+                            nullptr, 1.0f, 0, {}, &deferred, {0.0f, 0.0f, 600.0f, 400.0f}};
+        root->prepaint(layout.bounds(rid), win, pcx);
+        PaintContext paint_cx{layout, soft.gpu()};
+        paint_cx.hitboxes = &out_hb;
+        paint_cx.deferred_queue = &deferred;
+        root->paint(layout.bounds(rid), scene, paint_cx);
+    };
+
+    // Panel docked on the right at (320, 80); inner canvas is inset by 10 px -> (330, 90, 180, 130).
+    HitboxRegistry hb1;
+    run_frame(320.0f, 80.0f, hb1);
+    CHECK_NEAR(view->last_prepaint_bounds.x, 330.0f, 0.01f);
+    CHECK_NEAR(view->last_prepaint_bounds.y, 90.0f, 0.01f);
+    CHECK_NEAR(view->last_prepaint_bounds.w, 180.0f, 0.01f);
+    CHECK_NEAR(view->last_prepaint_bounds.h, 130.0f, 0.01f);
+
+    const Hitbox* target1 = hb1.top_hit({375.0f, 140.0f});
+    REQUIRE(target1 != nullptr);
+    REQUIRE(target1->id == element_id("retained-pick-canvas"));
+    MouseDownEvent down1{};
+    down1.position = {375.0f, 140.0f};
+    down1.button = MouseButton::Left;
+    target1->callbacks().on_mouse_down(down1);
+    CHECK(down1.handled);
+    CHECK(view->hits == 1);
+    CHECK_NEAR(view->last_local_pick.x, 45.0f, 0.01f);
+    CHECK_NEAR(view->last_local_pick.y, 50.0f, 0.01f);
+
+    // Move panel (e.g. dock splitter dragged) without invalidating subtree:
+    // render/layout stay memoized (count == 1), while prepaint updates captured bounds to new origin.
+    HitboxRegistry hb2;
+    run_frame(140.0f, 120.0f, hb2);
+    CHECK(view->render_count() == 1);
+    CHECK(view->layout_count() == 1);
+    CHECK_NEAR(view->last_prepaint_bounds.x, 150.0f, 0.01f);
+    CHECK_NEAR(view->last_prepaint_bounds.y, 130.0f, 0.01f);
+
+    const Hitbox* target2 = hb2.top_hit({200.0f, 170.0f});
+    REQUIRE(target2 != nullptr);
+    MouseDownEvent down2{};
+    down2.position = {200.0f, 170.0f};
+    down2.button = MouseButton::Left;
+    target2->callbacks().on_mouse_down(down2);
+    CHECK(down2.handled);
+    CHECK(view->hits == 2);
+    CHECK_NEAR(view->last_local_pick.x, 50.0f, 0.01f);
+    CHECK_NEAR(view->last_local_pick.y, 40.0f, 0.01f);
+}
+
+
 

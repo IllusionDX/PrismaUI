@@ -176,6 +176,10 @@ void RetainedViewElement::prepaint(Rect bounds, Window& window, PrepaintContext&
         ++rec->layout_count;
     }
 
+    const Rect eff_clip = clip_ ? cx.clip_rect.intersect(bounds) : cx.clip_rect;
+    const bool origin_changed =
+        std::fabs(bounds.x - rec->last_origin.x) > 0.01f ||
+        std::fabs(bounds.y - rec->last_origin.y) > 0.01f;
     const bool mouse_inside = bounds.contains(cx.mouse_pos);
     const Vec2 mouse_local = {cx.mouse_pos.x - bounds.x, cx.mouse_pos.y - bounds.y};
     const bool mouse_changed_here =
@@ -190,16 +194,9 @@ void RetainedViewElement::prepaint(Rect bounds, Window& window, PrepaintContext&
         !(cx.context_stack == rec->last_context_stack) ||
         !(cx.group_stack == rec->last_group_stack);
 
-    if (!rec->hitboxes_valid || mouse_changed_here || focus_changed_here || context_changed) {
+    if (!rec->hitboxes_valid || origin_changed || mouse_changed_here || focus_changed_here || context_changed) {
         HitboxRegistry local_hb;
-        const Rect local_vp{0.0f, 0.0f, bounds.w, bounds.h};
-        Rect local_clip = clip_ ? local_vp : Rect{cx.clip_rect.x - bounds.x, cx.clip_rect.y - bounds.y,
-                                                  cx.clip_rect.w, cx.clip_rect.h};
-        if (clip_) {
-            Rect parent_local_clip{cx.clip_rect.x - bounds.x, cx.clip_rect.y - bounds.y,
-                                   cx.clip_rect.w, cx.clip_rect.h};
-            local_clip = local_vp.intersect(parent_local_clip);
-        }
+        const Rect prepaint_clip = clip_ ? bounds : eff_clip;
 
         const size_t saved_ctx_depth = cx.context_stack.size();
         const size_t saved_grp_depth = cx.group_stack.size();
@@ -214,30 +211,35 @@ void RetainedViewElement::prepaint(Rect bounds, Window& window, PrepaintContext&
                 }
             } subtree_guard{cx, saved_ctx_depth, saved_grp_depth};
 
+            // Prepaint in window coordinates using `bounds.origin()` (matching `paint()`) so
+            // child elements and custom `canvas()` callbacks capture true window-space rects
+            // that align with `Mouse*Event::position` and `PointerEvent::sample.position`.
             PrepaintContext local_pcx{
                 rec->local_layout,
                 local_hb,
-                mouse_local,
+                cx.mouse_pos,
                 cx.captured_id,
                 cx.focused_id,
                 cx.focus_visible,
-                local_clip,
-                {0.0f, 0.0f},
+                prepaint_clip,
+                bounds.origin(),
                 cx.glyphs,
                 cx.dpi_scale,
                 cx.parent_hitbox_id,
                 cx.context_stack.borrow(),
                 cx.deferred_queue,
-                {cx.viewport_rect.x - bounds.x, cx.viewport_rect.y - bounds.y,
-                 cx.viewport_rect.w, cx.viewport_rect.h},
+                cx.viewport_rect,
                 cx.group_stack.borrow()
             };
 
-            Rect root_local_bounds = rec->local_layout.bounds(rec->local_root_id);
-            rec->cached_root->prepaint(root_local_bounds, window, local_pcx);
+            Rect root_bounds = rec->local_layout.bounds(rec->local_root_id);
+            root_bounds.x += bounds.x;
+            root_bounds.y += bounds.y;
+            rec->cached_root->prepaint(root_bounds, window, local_pcx);
         }
 
         rec->cached_local_hitboxes = local_hb.all();
+        rec->last_origin = bounds.origin();
         rec->had_mouse_inside = mouse_inside;
         rec->last_mouse_local = mouse_local;
         rec->last_focused_id = cx.focused_id;
@@ -251,14 +253,11 @@ void RetainedViewElement::prepaint(Rect bounds, Window& window, PrepaintContext&
         }
     }
 
-    const Rect eff_clip = clip_ ? cx.clip_rect.intersect(bounds) : cx.clip_rect;
     for (const Hitbox& src_hb : rec->cached_local_hitboxes) {
-        Hitbox translated = src_hb;
-        translated.bounds.x += bounds.x;
-        translated.bounds.y += bounds.y;
-        translated.bounds = translated.bounds.intersect(eff_clip);
-        if (!translated.bounds.empty()) {
-            cx.hitboxes.insert(std::move(translated));
+        Hitbox clipped = src_hb;
+        clipped.bounds = clipped.bounds.intersect(eff_clip);
+        if (!clipped.bounds.empty()) {
+            cx.hitboxes.insert(std::move(clipped));
         }
     }
 }
