@@ -196,6 +196,7 @@ void RetainedViewElement::prepaint(Rect bounds, Window& window, PrepaintContext&
 
     if (!rec->hitboxes_valid || origin_changed || mouse_changed_here || focus_changed_here || context_changed) {
         HitboxRegistry local_hb;
+        local_hb.set_auto_id_namespace(view_id_);
         const Rect prepaint_clip = clip_ ? bounds : eff_clip;
 
         const size_t saved_ctx_depth = cx.context_stack.size();

@@ -346,8 +346,15 @@ public:
         next_auto_id_ = 1;
     }
 
+    void set_auto_id_namespace(uint64_t ns_seed) noexcept {
+        // Bit 63 marks auto-generated IDs; bits [62:32] isolate each RetainedView namespace
+        // from the root tree (ns_seed == 0) and sibling RetainedViews.
+        auto_id_prefix_ = 0x8000000000000000ull | ((ns_seed & 0x7FFFFFFFull) << 32);
+        next_auto_id_ = 1;
+    }
+
     uint64_t allocate_auto_id() {
-        return 0x8000000000000000ull | (next_auto_id_++);
+        return auto_id_prefix_ | (next_auto_id_++ & 0xFFFFFFFFull);
     }
 
     void insert(Hitbox hb) {
@@ -545,6 +552,7 @@ private:
     std::unordered_map<uint64_t, size_t> index_by_id_;
     std::unordered_set<uint64_t> hovered_ids_;
     std::unordered_set<uint64_t> hovered_ancestor_ids_;
+    uint64_t auto_id_prefix_ = 0x8000000000000000ull;
     uint64_t next_auto_id_ = 1;
 };
 
