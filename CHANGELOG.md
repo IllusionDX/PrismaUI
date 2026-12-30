@@ -29,6 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Contribution & `CHANGELOG.md` `[Unreleased]` Policy (`CONTRIBUTING.md`, `AGENTS.md`, `CI`)**: Added `CONTRIBUTING.md`, documented mandatory `## [Unreleased]` changelog entries without premature version bumps in `AGENTS.md`, and added an automated pull-request CI check enforcing `CHANGELOG.md` `[Unreleased]` updates.
 
 ### Fixed
+- **Reuse Host `libwebp` Target in ThorVG & `ImageDecoder` (`cmake/ThorVG.cmake`, `CMakeLists.txt`, `src/gfx/image.cpp`)** (`e9c08db`): Switched `thorvg_static` to ThorVG's `modules/webp/external/tvgWebpLoader.cpp` and linked against the host `webp` target whenever `TARGET webp` is already defined in the parent build, eliminating duplicate-symbol linker collisions (`LNK2005`) with `libwebp` and handling straight-alpha `WebPDecodeRGBA` + `WebPFree` in `image.cpp` when using external `libwebp`.
 - **macOS Build & Cross-Platform `key::Super` Modifier Constant (`actions.h`, `CocoaWindow`, `X11Window`, `WaylandWindow`, `WasmWindow`)**: Defined `prismaui::key::Super` (`0x5B`) to fix the macOS `CocoaWindow` `flagsChanged:` compilation failure and unified Super/Meta modifier keycode translation across Cocoa, X11, Wayland, and WebAssembly.
 
 ## [0.1.2] - 2026-12-29
