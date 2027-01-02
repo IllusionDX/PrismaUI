@@ -573,10 +573,21 @@ void WaylandWindow::on_pointer_enter(uint32_t serial, wl_surface* surf, wl_fixed
     pointer_in_main_surface_ = (surf != nullptr && surf == surface_);
     if (!pointer_in_main_surface_) return;
     last_pointer_enter_serial_ = serial;
-    last_mouse_ = {static_cast<float>(wl_fixed_to_double(sx)),
-                   static_cast<float>(wl_fixed_to_double(sy))};
+    Vec2 pos{static_cast<float>(wl_fixed_to_double(sx)),
+             static_cast<float>(wl_fixed_to_double(sy))};
+    last_mouse_ = pos;
     has_last_mouse_ = true;
     apply_wayland_cursor();
+    if (cbs_.on_mouse_move) {
+        MouseMoveEvent ev{};
+        ev.position = pos;
+        ev.delta = {};
+        ev.left_down   = (buttons_mask_ & pointer_buttons::Left) != 0;
+        ev.right_down  = (buttons_mask_ & pointer_buttons::Right) != 0;
+        ev.middle_down = (buttons_mask_ & pointer_buttons::Middle) != 0;
+        ev.mods = mods_;
+        cbs_.on_mouse_move(ev);
+    }
 }
 
 void WaylandWindow::on_pointer_leave(wl_surface* surf) {

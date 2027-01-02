@@ -277,6 +277,11 @@ uint32_t cocoa_pressed_buttons_mask() {
     }
 }
 
+- (void)mouseEntered:(NSEvent*)ev {
+    if (!self.owner) return;
+    self.owner->dispatch_mouse_move([self localPos:ev], cocoa_pressed_buttons_mask(), cocoa_mods(ev.modifierFlags));
+}
+
 - (void)mouseExited:(NSEvent*)ev {
     _tabletInProximity = NO;
     if (!self.owner) return;

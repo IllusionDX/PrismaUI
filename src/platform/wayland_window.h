@@ -211,6 +211,8 @@ private:
     bool has_last_mouse_ = false;
     Modifiers mods_{};
     PlatformWindowCallbacks cbs_{};
+
+    friend struct WaylandWindowTestAccess;
 };
 
 } // namespace prismaui

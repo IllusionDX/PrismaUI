@@ -808,5 +808,142 @@ TEST_CASE("RetainedView namespaces anonymous hitbox auto-IDs to prevent cross-tr
     CHECK(!hb.is_hovered(v2_swatch->id));
 }
 
+TEST_CASE("Pointer enter activates hover immediately and leave sentinel clears stuck hover",
+          "[ui][hover][regression]") {
+    using namespace prismaui;
+    SoftwareBackend backend;
+    backend.resize(240, 80);
+    HeadlessWindow win(backend);
+    MockFontRasterizer mock;
+    GlyphCache cache(mock, backend.gpu(), 256);
+
+    WindowOptions wopts{};
+    wopts.width = 240;
+    wopts.height = 80;
+    wopts.visible = false;
+    wopts.backend = PreferredBackend::Software;
+
+    auto build_tree = [&]() {
+        return div().size_full().flex().flex_row()
+            .child(div().id("enter-btn-a").w(80).h(40).bg(rgb(0x202020)).hover_bg(rgb(0x4080FF)))
+            .child(div().id("enter-btn-b").w(80).h(40).bg(rgb(0x202020)).hover_bg(rgb(0x4080FF)))
+            .into_any();
+    };
+
+    UiSurface surf;
+    if (!surf.create_standalone(wopts, [&](Window&) -> ElementPtr { return build_tree(); })) {
+        SUCCEED("Headless platform window unavailable on this host");
+        return;
+    }
+
+    auto eval_hover = [&]() {
+        auto root = build_tree();
+        LayoutTree layout;
+        LayoutContext lcx{layout, &cache, 1.0f};
+        auto rid = root->request_layout(kInvalidLayoutNode, lcx);
+        layout.compute(rid, {240, 80});
+        HitboxRegistry hb;
+        const Vec2 pos = surf.window()->mouse_position();
+        PrepaintContext pcx{layout, hb, pos, 0, 0, false};
+        root->prepaint(layout.bounds(rid), win, pcx);
+        hb.resolve_hover(pos, 0);
+        return std::pair<bool, bool>{
+            hb.is_hovered(element_id("enter-btn-a")),
+            hb.is_hovered(element_id("enter-btn-b"))
+        };
+    };
+
+    auto move = [&](Vec2 pos) {
+        PointerEvent ev{};
+        ev.pointer_id = 0;
+        ev.pointer_type = PointerType::Mouse;
+        ev.action = PointerAction::Move;
+        ev.is_primary = true;
+        ev.sample.position = pos;
+        ev.coalesced.push_back(ev.sample);
+        surf.dispatch_pointer_event(ev);
+        surf.render_frame();
+    };
+
+    // Simulate direct pointer entry (zero delta, like EnterNotify / on_pointer_enter / mouseEntered:)
+    move({40.0f, 20.0f});
+    auto [a1, b1] = eval_hover();
+    CHECK(a1);
+    CHECK(!b1);
+
+    // Simulate pointer leave sentinel (like LeaveNotify / on_pointer_leave / mouseExited:)
+    move({-10000.0f, -10000.0f});
+    auto [a2, b2] = eval_hover();
+    CHECK(!a2);
+    CHECK(!b2);
+
+    // Direct re-entry onto btn-b activates hover immediately without extra motion
+    move({120.0f, 20.0f});
+    auto [a3, b3] = eval_hover();
+    CHECK(!a3);
+    CHECK(b3);
+}
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+TEST_CASE("Win32 HTMAXBUTTON forwards WM_NCMOUSEMOVE hover and clears on WM_NCMOUSELEAVE",
+          "[platform][win32][hover][regression]") {
+    using namespace prismaui;
+
+    WindowOptions wopts{};
+    wopts.width = 240;
+    wopts.height = 80;
+    wopts.visible = false;
+    wopts.decorations = WindowDecorations::ClientSide;
+    wopts.backend = PreferredBackend::Software;
+
+    UiSurface surf;
+    if (!surf.create_standalone(wopts, [&](Window&) -> ElementPtr {
+            return div().size_full().flex().flex_row().justify_end()
+                .child(div().id("win32-max-btn").w(40).h(32).bg(rgb(0x202020))
+                           .window_control(WindowControlArea::Maximize)
+                           .hover_bg(rgb(0x4080FF)))
+                .into_any();
+        })) {
+        SUCCEED("Headless platform window unavailable on this host");
+        return;
+    }
+
+    surf.render_frame();
+    HWND hwnd = static_cast<HWND>(surf.window()->native_window_handle());
+    REQUIRE(hwnd != nullptr);
+
+    const float dpi = surf.window()->dpi_scale();
+    POINT pt{static_cast<LONG>(220.0f * dpi), static_cast<LONG>(16.0f * dpi)};
+    ClientToScreen(hwnd, &pt);
+    const LPARAM lparam = MAKELPARAM(static_cast<short>(pt.x), static_cast<short>(pt.y));
+
+    // Client-side Maximize control must still report HTMAXBUTTON for Windows 11 Snap Layouts.
+    const LRESULT hit = SendMessageW(hwnd, WM_NCHITTEST, 0, lparam);
+    CHECK(hit == HTMAXBUTTON);
+
+    // WM_NCMOUSEMOVE with HTMAXBUTTON must update mouse_position() to the maximize button.
+    SendMessageW(hwnd, WM_NCMOUSEMOVE, HTMAXBUTTON, lparam);
+    const Vec2 pos_enter = surf.window()->mouse_position();
+    CHECK(pos_enter.x == Catch::Approx(220.0f).margin(2.0f));
+    CHECK(pos_enter.y == Catch::Approx(16.0f).margin(2.0f));
+
+    // WM_NCMOUSELEAVE while the OS cursor is outside the hidden window must clear hover via sentinel.
+    POINT cur{};
+    RECT rc{};
+    const bool cursor_inside = GetCursorPos(&cur) && ScreenToClient(hwnd, &cur) &&
+                               GetClientRect(hwnd, &rc) && PtInRect(&rc, cur);
+    SendMessageW(hwnd, WM_NCMOUSELEAVE, 0, 0);
+    if (!cursor_inside) {
+        const Vec2 pos_leave = surf.window()->mouse_position();
+        CHECK(pos_leave.x < -1000.0f);
+        CHECK(pos_leave.y < -1000.0f);
+    }
+}
+#endif
+
 
 

@@ -271,6 +271,7 @@ if (PRISMAUI_BUILD_TESTS)
         tests/test_text_input_actions.cpp
         tests/test_gfx_scene_backends.cpp
         tests/test_ui_retained_desktop.cpp
+        tests/test_platform_hover.cpp
         tests/test_hardened_invariants.cpp
         tests/test_tablet_input.cpp
         tests/test_software_simd.cpp
@@ -278,6 +279,13 @@ if (PRISMAUI_BUILD_TESTS)
         tests/test_grid_group_rem_checkerboard.cpp
     )
     target_link_libraries(prismaui_tests PRIVATE prismaui Catch2::Catch2WithMain)
+    target_include_directories(prismaui_tests PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        $<TARGET_PROPERTY:prismaui,INCLUDE_DIRECTORIES>
+    )
+    target_compile_definitions(prismaui_tests PRIVATE
+        $<TARGET_PROPERTY:prismaui,COMPILE_DEFINITIONS>
+    )
 
     if (MSVC)
         target_compile_options(prismaui_tests PRIVATE /W4 /permissive- /utf-8)

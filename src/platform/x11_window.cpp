@@ -286,7 +286,8 @@ bool X11Window::init_common(int dip_w, int dip_h, ::Window parent, bool embedded
 
     XSetWindowAttributes swa{};
     swa.event_mask = ExposureMask | StructureNotifyMask | KeyPressMask | KeyReleaseMask |
-                     ButtonPressMask | ButtonReleaseMask | PointerMotionMask | FocusChangeMask |
+                     ButtonPressMask | ButtonReleaseMask | PointerMotionMask |
+                     EnterWindowMask | LeaveWindowMask | FocusChangeMask |
                      PropertyChangeMask;
     swa.background_pixmap = kX11None;
 
@@ -1059,7 +1060,7 @@ void X11Window::init_xinput2() {
 
     XSelectInput(display_, window_,
                  ExposureMask | StructureNotifyMask | KeyPressMask | KeyReleaseMask |
-                 FocusChangeMask | PropertyChangeMask);
+                 EnterWindowMask | LeaveWindowMask | FocusChangeMask | PropertyChangeMask);
     xi2_active_ = true;
 #endif
 }
@@ -1439,6 +1440,37 @@ void X11Window::handle_event(XEvent& ev) {
             mme.right_down  = (ev.xmotion.state & Button3Mask) != 0;
             mme.mods = x11_mods(ev.xmotion.state);
             if (cbs_.on_mouse_move) cbs_.on_mouse_move(mme);
+            break;
+        }
+        case EnterNotify: {
+            if (ev.xcrossing.mode == NotifyGrab || ev.xcrossing.mode == NotifyUngrab) break;
+            if (ev.xcrossing.detail == NotifyInferior) break;
+            if (pointer_locked_) break;
+            Vec2 pos{ev.xcrossing.x / dpi_scale_, ev.xcrossing.y / dpi_scale_};
+            last_mouse_ = pos;
+            has_last_mouse_ = true;
+            if (cbs_.on_mouse_move) {
+                MouseMoveEvent mme{};
+                mme.position = pos;
+                mme.delta = {};
+                mme.left_down   = (ev.xcrossing.state & Button1Mask) != 0;
+                mme.middle_down = (ev.xcrossing.state & Button2Mask) != 0;
+                mme.right_down  = (ev.xcrossing.state & Button3Mask) != 0;
+                mme.mods = x11_mods(ev.xcrossing.state);
+                cbs_.on_mouse_move(mme);
+            }
+            break;
+        }
+        case LeaveNotify: {
+            if (ev.xcrossing.mode == NotifyGrab || ev.xcrossing.mode == NotifyUngrab) break;
+            if (ev.xcrossing.detail == NotifyInferior) break;
+            if (!pointer_locked_ && cbs_.on_mouse_move) {
+                MouseMoveEvent mme{};
+                mme.position = {-10000.0f, -10000.0f};
+                mme.delta = {};
+                mme.mods = x11_mods(ev.xcrossing.state);
+                cbs_.on_mouse_move(mme);
+            }
             break;
         }
         case FocusIn:
