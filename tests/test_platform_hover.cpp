@@ -54,7 +54,7 @@ TEST_CASE("X11Window subscribes to Enter/Leave masks and handles EnterNotify/Lea
     enter_ev.xcrossing.x = 32;
     enter_ev.xcrossing.y = 14;
     XSendEvent(win.x11_display(), win.x11_window(), False, EnterWindowMask, &enter_ev);
-    XFlush(win.x11_display());
+    XSync(win.x11_display(), False);
     for (int i = 0; i < 10 && move_count < 1; ++i) win.pump_events();
     REQUIRE(move_count == 1);
     CHECK(last_pos.x == Catch::Approx(32.0f / win.dpi_scale()).margin(0.5f));
@@ -68,7 +68,7 @@ TEST_CASE("X11Window subscribes to Enter/Leave masks and handles EnterNotify/Lea
     grab_leave.xcrossing.mode = NotifyGrab;
     grab_leave.xcrossing.detail = NotifyAncestor;
     XSendEvent(win.x11_display(), win.x11_window(), False, LeaveWindowMask, &grab_leave);
-    XFlush(win.x11_display());
+    XSync(win.x11_display(), False);
     for (int i = 0; i < 5; ++i) win.pump_events();
     CHECK(move_count == 1);
 
@@ -80,7 +80,7 @@ TEST_CASE("X11Window subscribes to Enter/Leave masks and handles EnterNotify/Lea
     leave_ev.xcrossing.mode = NotifyNormal;
     leave_ev.xcrossing.detail = NotifyAncestor;
     XSendEvent(win.x11_display(), win.x11_window(), False, LeaveWindowMask, &leave_ev);
-    XFlush(win.x11_display());
+    XSync(win.x11_display(), False);
     for (int i = 0; i < 10 && move_count < 2; ++i) win.pump_events();
     REQUIRE(move_count == 2);
     CHECK(last_pos.x < -1000.0f);

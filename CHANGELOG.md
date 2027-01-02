@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+_No unreleased changes yet._
+
+## [0.1.3] - 2027-01-02
+
 ### Changed
 - **Precompiled D3D11 DXBC Shaders (`D3D11Backend`, `d3d11_shaders_dxbc.h`)** (`04963e4`): Embedded `fxc /O3`-compiled DXBC bytecode for all 10 `D3D11Backend` vertex/pixel shaders and input layouts, eliminating ~115 ms of runtime `D3DCompile` startup overhead and removing the runtime `d3dcompiler` dependency.
 - **Side-Pooled 2D Grid Templates, Trivially Destructible `FlexStyle` / `LayoutTree::Node`, Reusable Layout Scratch Buffers & Per-Node Measurement Memoization (`FlexStyle`, `LayoutTree`, `Div`)**: Extracted `grid_template_columns` and `grid_template_rows` out of `FlexStyle` into a capacity-reusing side pool on `LayoutTree` indexed by `int32_t grid_spec_id` (and into `DivColdData` on `Div`), making `FlexStyle` (`272 B` to `212 B`) and `LayoutTree::Node` (`328 B` to `280 B`) trivially copyable and trivially destructible for `O(1)` destructor-free `LayoutTree::clear()` and shrinking `Div` from `456 B` to `400 B` (`1,752 B` to `400 B` cumulative, -77.2%); replaced per-container temporary heap allocations across `measure_grid`, `arrange_grid`, `resolve_grid_placements`, `compute_grid_tracks`, `compute_track_offsets`, and `arrange_pass` with depth-indexed reusable `GridScratch` and `FlexScratch` pools for zero steady-state layout heap allocations; and added epoch-guarded per-node measurement memoization normalizing fixed/independent axes to skip redundant subtree re-measurements across multi-pass 2D Grid and Flex Wrap layout.
@@ -82,7 +86,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Zero-Copy GPU Interop**: Shared `GpuContext` supporting `RGBA16F`, `RGBA8`, and `BGRA8` textures and render targets, `enqueue_gpu_pre_pass` hooks, `import_native_texture`, and multi-window `SharedGpuDevice`.
 - **Typography & Desktop OS Integration**: Native font shaping and rasterization via DirectWrite (Windows), CoreText (macOS), FreeType2 + Fontconfig + HarfBuzz (Linux), and Canvas 2D (WebAssembly), LRU subpixel/color glyph atlas, custom client-side titlebars with Win32 Aero Snap / Windows 11 Snap Layouts, window close veto, event-loop timers at 0% idle CPU, text/image clipboard, native file dialogs, and macOS `NSMenu`.
 
-[Unreleased]: https://github.com/IllusionDX/PrismaUI/compare/v0.1.2...HEAD
+[Unreleased]: https://github.com/IllusionDX/PrismaUI/compare/v0.1.3...HEAD
+[0.1.3]: https://github.com/IllusionDX/PrismaUI/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/IllusionDX/PrismaUI/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/IllusionDX/PrismaUI/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/IllusionDX/PrismaUI/releases/tag/v0.1.0

@@ -2,8 +2,8 @@
 
 #define PRISMAUI_VERSION_MAJOR 0
 #define PRISMAUI_VERSION_MINOR 1
-#define PRISMAUI_VERSION_PATCH 2
-#define PRISMAUI_VERSION_STRING "0.1.2"
+#define PRISMAUI_VERSION_PATCH 3
+#define PRISMAUI_VERSION_STRING "0.1.3"
 
 #include "prismaui/core/animation.h"
 #include "prismaui/core/arena.h"
