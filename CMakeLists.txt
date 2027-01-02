@@ -271,6 +271,7 @@ if (PRISMAUI_BUILD_TESTS)
         tests/test_text_input_actions.cpp
         tests/test_gfx_scene_backends.cpp
         tests/test_ui_retained_desktop.cpp
+        tests/test_platform_hover.cpp
         tests/test_hardened_invariants.cpp
         tests/test_tablet_input.cpp
         tests/test_software_simd.cpp
