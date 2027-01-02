@@ -2183,6 +2183,47 @@ LRESULT Win32Window::handle_msg(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             }
             break;
 
+        case WM_NCMOUSEMOVE:
+            if (!is_child_ && decorations_ == WindowDecorations::ClientSide &&
+                wParam == HTMAXBUTTON && cbs_.on_mouse_move) {
+                if (!tracking_nc_mouse_leave_) {
+                    TRACKMOUSEEVENT tme{};
+                    tme.cbSize = sizeof(tme);
+                    tme.dwFlags = TME_LEAVE | TME_NONCLIENT;
+                    tme.hwndTrack = hwnd;
+                    if (TrackMouseEvent(&tme)) {
+                        tracking_nc_mouse_leave_ = true;
+                    }
+                }
+                POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+                ScreenToClient(hwnd, &pt);
+                MouseMoveEvent ev{};
+                ev.position = {pt.x / dpi_scale_, pt.y / dpi_scale_};
+                ev.delta = {};
+                ev.mods = read_modifiers();
+                cbs_.on_mouse_move(ev);
+            }
+            break;
+
+        case WM_NCMOUSELEAVE: {
+            tracking_nc_mouse_leave_ = false;
+            if (!is_child_ && decorations_ == WindowDecorations::ClientSide &&
+                GetCapture() != hwnd && !pointer_locked_ && cbs_.on_mouse_move) {
+                POINT pt{};
+                RECT rc{};
+                const bool still_inside = GetCursorPos(&pt) && ScreenToClient(hwnd, &pt) &&
+                                          GetClientRect(hwnd, &rc) && PtInRect(&rc, pt);
+                if (!still_inside) {
+                    MouseMoveEvent ev{};
+                    ev.position = {-10000.0f, -10000.0f};
+                    ev.delta = {};
+                    ev.mods = read_modifiers();
+                    cbs_.on_mouse_move(ev);
+                }
+            }
+            break;
+        }
+
         case WM_NCHITTEST:
             if (!is_child_ && decorations_ == WindowDecorations::ClientSide) {
                 POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
