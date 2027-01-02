@@ -101,6 +101,7 @@ private:
     bool wintab_enabled_ = false;
     bool wintab_in_proximity_ = false;
     bool tracking_mouse_leave_ = false;
+    bool tracking_nc_mouse_leave_ = false;
     bool cursor_hidden_ = false;
     bool releasing_capture_ = false;
     uint32_t held_mouse_buttons_ = 0;
